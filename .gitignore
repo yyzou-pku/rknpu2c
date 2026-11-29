@@ -1,0 +1,22 @@
+# Pixi environment
+.pixi/
+
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+*.dylib
+
+# Model & compiled outputs
+models/
+*.rknn
+*.onnx
+*.npy
+
+# Python / editor / OS
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.DS_Store
