@@ -61,3 +61,31 @@ pub fn compile_graph_to_rknn(
     emit_rknn_v1004(&sched, target, out_rknn, fp16_io)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::{DType, GraphOp, QuantParam, TensorRole};
+
+    #[test]
+    #[ignore]
+    fn emit_spatial_slice_silicon_test() {
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor {
+            scale: 1.0 / 127.0,
+            zp: 0,
+        };
+        let x = g.add_tensor("x".to_string(), vec![1, 48, 1, 320], DType::Int8, q.clone(), TensorRole::Input, None);
+        let y = g.add_tensor("y".to_string(), vec![1, 48, 1, 40], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+        g.add_node(
+            "slice_h3".to_string(),
+            GraphOp::SpatialSlice { start: 120, len: 40 },
+            vec![x],
+            vec![y],
+        );
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        compile_graph_to_rknn(&mut g, &target, Path::new("/tmp/test_slice.rknn"), false, false).unwrap();
+    }
+}

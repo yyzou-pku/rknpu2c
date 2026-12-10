@@ -82,6 +82,7 @@ pub fn emit_rknn_v1004(
             ScheduledOpKind::MaxPool(_) => "MaxPool".to_string(),
             ScheduledOpKind::Concat(_) => "Concat".to_string(),
             ScheduledOpKind::SpatialConcat(_) => "SpatialConcat".to_string(),
+            ScheduledOpKind::SpatialSlice(_) => "SpatialSlice".to_string(),
             ScheduledOpKind::AtomTranspose(_) => "AtomTranspose".to_string(),
             ScheduledOpKind::SpatialCrop2D(_) => "SpatialCrop2D".to_string(),
             ScheduledOpKind::SpatialScatter2D(_) => "SpatialScatter2D".to_string(),

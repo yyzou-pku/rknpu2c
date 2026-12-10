@@ -121,6 +121,13 @@ pub struct SpatialScatter2DDesc {
     pub tile_w: u32,
 }
 
+/// Spatial Slice hardware parameters (extracting `len` atoms at offset `start` per surface).
+pub struct SpatialSliceDesc {
+    pub start: u32,
+    pub len: u32,
+    pub src_surf: u32,
+}
+
 /// Strongly-typed per-operator hardware descriptor in Level 3 Schedule IR.
 pub enum ScheduledOpKind {
     Conv(ConvDesc),
@@ -128,6 +135,7 @@ pub enum ScheduledOpKind {
     MaxPool(PoolDesc),
     Concat(ConcatDesc),
     SpatialConcat(SpatialConcatDesc),
+    SpatialSlice(SpatialSliceDesc),
     AtomTranspose(AtomTransposeDesc),
     SpatialCrop2D(SpatialCrop2DDesc),
     SpatialScatter2D(SpatialScatter2DDesc),
@@ -433,6 +441,18 @@ fn lower_engine_node(
                         in_widths,
                         scales,
                         zps,
+                    }),
+                ));
+            }
+            DpuOp::SpatialSlice { start, len } => {
+                let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+                let src_surf = io.input_height * io.input_width;
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::SpatialSlice(SpatialSliceDesc {
+                        start: *start,
+                        len: *len,
+                        src_surf,
                     }),
                 ));
             }

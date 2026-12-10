@@ -4,7 +4,9 @@
 //! - AvgPool -> kh x kw Depthwise Conv
 //! - ResizeNearest(scale=4 or 8) -> chained 2x ResizeNearest nodes
 
-use crate::ir::graph::{ActKind, DType, Graph, GraphNode, GraphOp, NodeId, QuantParam, TensorRole};
+use crate::ir::graph::{
+    ActKind, DType, Graph, GraphNode, GraphOp, NodeId, QuantParam, TensorId, TensorRole,
+};
 use crate::pass::GraphPass;
 use crate::target::TargetSpec;
 use anyhow::Result;
@@ -542,6 +544,139 @@ impl GraphPass for CanonicalizePass {
             }
             graph.nodes = new_nodes;
             graph.rebuild_use_def();
+        }
+
+        // 0a-pre. Batch contiguous independent `Softmax { axis: 1 }` heads (e.g. MHA Attention
+        // [1, C, L] x H) into a single `SpatialConcat -> Softmax -> SpatialSlice` group so all H
+        // heads share one ReduceMax + Sub + Exp + ReduceSum/Recip + Mul pipeline.
+        {
+            let has_sm1 = graph
+                .nodes
+                .iter()
+                .any(|n| !n.dead && matches!(n.op, GraphOp::Softmax { axis: 1 }));
+            if has_sm1 {
+                let old_nodes = std::mem::take(&mut graph.nodes);
+                let mut new_nodes = Vec::with_capacity(old_nodes.len() + 16);
+                let mut i = 0usize;
+                while i < old_nodes.len() {
+                    let is_batchable = |node: &GraphNode, g: &Graph| -> Option<(usize, usize)> {
+                        if node.dead || !matches!(node.op, GraphOp::Softmax { axis: 1 }) {
+                            return None;
+                        }
+                        let x_sh = &g.tensors[node.inputs[0].0].shape;
+                        if x_sh.len() == 3 && x_sh[0] == 1 && x_sh[2] <= 2048 {
+                            Some((x_sh[1], x_sh[2]))
+                        } else if x_sh.len() == 4 && x_sh[0] == 1 && x_sh[2] == 1 && x_sh[3] <= 2048 {
+                            Some((x_sh[1], x_sh[3]))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((c0, l0)) = is_batchable(&old_nodes[i], graph) {
+                        let x0_t = &graph.tensors[old_nodes[i].inputs[0].0];
+                        let y0_t = &graph.tensors[old_nodes[i].outputs[0].0];
+                        let x0_dtype = x0_t.dtype;
+                        let x0_quant = x0_t.quant.clone();
+                        let y0_dtype = y0_t.dtype;
+                        let y0_quant = y0_t.quant.clone();
+
+                        let mut j = i + 1;
+                        let mut tot_l = l0;
+                        let mut seen_outs = vec![old_nodes[i].outputs[0]];
+                        while j < old_nodes.len() {
+                            let Some((cj, lj)) = is_batchable(&old_nodes[j], graph) else {
+                                break;
+                            };
+                            let xj_t = &graph.tensors[old_nodes[j].inputs[0].0];
+                            let yj_t = &graph.tensors[old_nodes[j].outputs[0].0];
+                            if cj != c0
+                                || tot_l + lj > 2048
+                                || xj_t.dtype != x0_dtype
+                                || xj_t.quant != x0_quant
+                                || yj_t.dtype != y0_dtype
+                                || yj_t.quant != y0_quant
+                                || seen_outs.contains(&old_nodes[j].inputs[0])
+                            {
+                                break;
+                            }
+                            tot_l += lj;
+                            seen_outs.push(old_nodes[j].outputs[0]);
+                            j += 1;
+                        }
+
+                        if j - i >= 2 {
+                            let base_name = old_nodes[i].name.clone();
+                            let in_tids: Vec<TensorId> =
+                                old_nodes[i..j].iter().map(|n| n.inputs[0]).collect();
+                            let out_tids: Vec<TensorId> =
+                                old_nodes[i..j].iter().map(|n| n.outputs[0]).collect();
+                            let lens: Vec<usize> = old_nodes[i..j]
+                                .iter()
+                                .map(|n| is_batchable(n, graph).unwrap().1)
+                                .collect();
+
+                            let cat_tid = graph.add_tensor(
+                                format!("{base_name}_bcat"),
+                                vec![1, c0, tot_l],
+                                x0_dtype,
+                                x0_quant,
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{base_name}_bcat"),
+                                op: GraphOp::Concat { axis: 2 },
+                                inputs: in_tids,
+                                outputs: vec![cat_tid],
+                                dead: false,
+                            });
+
+                            let sm_tid = graph.add_tensor(
+                                format!("{base_name}_bsm"),
+                                vec![1, c0, tot_l],
+                                y0_dtype,
+                                y0_quant,
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{base_name}_bsm"),
+                                op: GraphOp::Softmax { axis: 1 },
+                                inputs: vec![cat_tid],
+                                outputs: vec![sm_tid],
+                                dead: false,
+                            });
+
+                            let mut off = 0u32;
+                            for (hi, (&ot, &lh)) in out_tids.iter().zip(lens.iter()).enumerate() {
+                                new_nodes.push(GraphNode {
+                                    id: NodeId(new_nodes.len()),
+                                    name: format!("{base_name}_bslice_{hi}"),
+                                    op: GraphOp::SpatialSlice {
+                                        start: off,
+                                        len: lh as u32,
+                                    },
+                                    inputs: vec![sm_tid],
+                                    outputs: vec![ot],
+                                    dead: false,
+                                });
+                                off += lh as u32;
+                            }
+                            changed = true;
+                            i = j;
+                            continue;
+                        }
+                    }
+                    let mut n = old_nodes[i].clone();
+                    n.id = NodeId(new_nodes.len());
+                    new_nodes.push(n);
+                    i += 1;
+                }
+                graph.nodes = new_nodes;
+                graph.rebuild_use_def();
+            }
         }
 
         // 0a. Lower GraphOp::Softmax into ReduceMax -> Sub -> Exp LUT -> ReduceSum/AvgPool + Recip LUT -> Mul.
@@ -2396,14 +2531,18 @@ impl GraphPass for CanonicalizePass {
                             });
                         } else {
                             while cur_c > 1 {
-                                if cur_c >= 32 && cur_c % 32 == 0 {
-                                    let half = cur_c / 2;
-                                    let out_tid = if half == 1 {
+                                if cur_c >= 32 {
+                                    // Idempotent overlapping surface fold: max(cur[0..out_c], cur[shift..cur_c])
+                                    // where shift = floor(cur_c / 32) * 16 >= 16 is 16-channel surface-aligned
+                                    // and [0..out_c) U [shift..cur_c) == [0..cur_c) with zero padding channels read.
+                                    let shift = (cur_c / 2) & !15;
+                                    let out_c = cur_c - shift;
+                                    let out_tid = if out_c == 1 {
                                         final_out
                                     } else {
                                         graph.add_tensor(
                                             format!("{}_rmax_s{step}", n.name),
-                                            make_shape(half),
+                                            make_shape(out_c),
                                             x_dtype,
                                             x_quant.clone(),
                                             TensorRole::Intermediate,
@@ -2415,14 +2554,14 @@ impl GraphPass for CanonicalizePass {
                                         name: format!("{}_rmax_s{step}", n.name),
                                         op: GraphOp::Max {
                                             a_ch_offset: 0,
-                                            b_ch_offset: half as u32,
+                                            b_ch_offset: shift as u32,
                                         },
                                         inputs: vec![cur_tid, cur_tid],
                                         outputs: vec![out_tid],
                                         dead: false,
                                     });
                                     cur_tid = out_tid;
-                                    cur_c = half;
+                                    cur_c = out_c;
                                 } else {
                                     let half = cur_c / 2;
                                     let rem = cur_c - half; // rem >= half >= 1

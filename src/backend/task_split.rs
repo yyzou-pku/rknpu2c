@@ -91,6 +91,18 @@ pub fn split_tasks_f3(
             }
             return tasks;
         }
+        ScheduledOpKind::SpatialSlice(ss) => {
+            return vec![SplitTask {
+                num: 0,
+                input_width: ss.len,
+                input_height: 1,
+                output_width: ss.len,
+                output_height: 1,
+                input_offset: ss.start * FEATURE_ATOMIC_SIZE,
+                output_offset: 0,
+                ..Default::default()
+            }];
+        }
         ScheduledOpKind::AtomTranspose(at) => {
             // 13-bit channel field caps each task at 512 surfaces (8192 channels).
             let mut tasks = Vec::new();

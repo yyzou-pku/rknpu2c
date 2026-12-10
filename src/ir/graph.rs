@@ -34,7 +34,7 @@ impl DType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum QuantParam {
     None,
     PerTensor {
@@ -467,6 +467,12 @@ pub enum GraphOp {
         grid_w: u32,
         tile_h: u32,
         tile_w: u32,
+    },
+    /// DPU spatial slice along flattened H*W atoms: extracts `len` contiguous atoms starting at
+    /// `start` from each 16-channel NC1HWC2 surface (`[1, C, 1, W_in]` -> `[1, C, 1, len]`).
+    SpatialSlice {
+        start: u32,
+        len: u32,
     },
 }
 

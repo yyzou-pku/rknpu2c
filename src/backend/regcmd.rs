@@ -6,7 +6,7 @@ use crate::ir::engine::{EwBroadcast, LutSpec};
 use crate::ir::graph::ActKind;
 use crate::ir::schedule::{
     is_fc_3x3_rgb, is_fc_4x4_rgb, AtomTransposeDesc, ConcatDesc, ConvDesc, EwDesc, PoolDesc,
-    ScheduledOpKind, SpatialConcatDesc, TensorIoMeta,
+    ScheduledOpKind, SpatialConcatDesc, SpatialSliceDesc, TensorIoMeta,
 };
 
 // ---------------------------------------------------------------------------
@@ -946,6 +946,79 @@ fn emit_spatial_concat(
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
 }
 
+fn emit_spatial_slice(
+    io: &TensorIoMeta,
+    ss: &SpatialSliceDesc,
+    task: &SplitTask,
+    addrs: &RegCmdAddrs,
+    regs: &mut Vec<u64>,
+) {
+    let bw = ss.len;
+    let bh = 1u32;
+    let c = io.output_channels;
+    let dst_surf = bw * bh;
+    let surf_notch = ss.src_surf.saturating_sub(bw * bh);
+
+    r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
+    r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
+    r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
+    r_dpu(regs, 0x4010, DPU_FMT_I8_TO_I8);
+    r_dpu(regs, 0x4014, 0);
+    r_dpu(regs, 0x4018, addrs.output_addr + task.output_offset);
+    r_dpu(regs, 0x401c, dst_surf);
+    r_dpu(regs, 0x4020, bw - 1);
+    r_dpu(regs, 0x4024, bh - 1);
+    r_dpu(regs, 0x4028, 0);
+    r_dpu(regs, 0x402c, c - 1);
+    r_dpu(regs, 0x4030, ((c - 1) << 16) | DPU_WDMA_BURST16);
+    r_dpu(regs, 0x4034, ((bh - 1) << 16) | (bw - 1));
+    r_dpu(regs, 0x4038, DPU_BS_CFG_BYPASS);
+    r_dpu(regs, 0x403c, 0);
+    r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
+    r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
+    r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4080, 0);
+    r_dpu(regs, 0x4084, 1);
+    r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40ac, 0);
+    r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
+    r_dpu(regs, 0x40b4, 0);
+    r_dpu(regs, 0x40b8, 0);
+    r_dpu(regs, 0x40bc, 0);
+    r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
+    r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+    r_rdma(regs, 0x500c, bw - 1);
+    r_rdma(regs, 0x5010, bh - 1);
+    r_rdma(regs, 0x5014, c - 1);
+    r_rdma(regs, 0x5018, addrs.input_addr + task.input_offset);
+    for r in [0x501c, 0x5020, 0x5024, 0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+    r_rdma(regs, 0x5034, RDMA_ERDMA_DISABLE);
+    r_rdma(regs, 0x5038, 0);
+    r_rdma(regs, 0x5040, 0);
+    r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
+    r_rdma(regs, 0x5048, 0);
+    r_rdma(regs, 0x504c, surf_notch);
+    r_rdma(regs, 0x5064, 0);
+    r_rdma(regs, 0x506c, 0);
+    r_rdma(regs, 0x5078, 0);
+    r_rdma(regs, 0x507c, 0);
+    emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
+}
+
 fn emit_atom_transpose(
     at: &AtomTransposeDesc,
     task: &SplitTask,
@@ -1593,6 +1666,7 @@ pub fn emit_regcmd_f3(
         ScheduledOpKind::MaxPool(pool) => emit_maxpool(io, pool, task, addrs, &mut regs),
         ScheduledOpKind::Concat(concat) => emit_concat(io, concat, task, addrs, &mut regs),
         ScheduledOpKind::SpatialConcat(sc) => emit_spatial_concat(io, sc, task, addrs, &mut regs),
+        ScheduledOpKind::SpatialSlice(ss) => emit_spatial_slice(io, ss, task, addrs, &mut regs),
         ScheduledOpKind::AtomTranspose(at) => emit_atom_transpose(at, task, addrs, &mut regs),
         ScheduledOpKind::SpatialCrop2D(crop) => emit_spatial_crop_2d(io, crop, addrs, &mut regs),
         ScheduledOpKind::SpatialScatter2D(sc) => emit_spatial_scatter_2d(io, sc, task, addrs, &mut regs),

@@ -250,6 +250,10 @@ pub enum DpuOp {
     },
     Concat,
     SpatialConcat,
+    SpatialSlice {
+        start: u32,
+        len: u32,
+    },
     AtomTranspose {
         s_in: Vec<u32>,
         p_in: u32,

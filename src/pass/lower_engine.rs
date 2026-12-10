@@ -843,6 +843,24 @@ pub fn lower_graph_to_engine(
                     tile_plan: TilePlan::Full,
                 });
             }
+            GraphOp::SpatialSlice { start, len } => {
+                let x = tid_to_sid[&n.inputs[0]];
+                let y = tid_to_sid[&n.outputs[0]];
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(DpuOp::SpatialSlice {
+                        start: *start,
+                        len: *len,
+                    }),
+                    ppu: None,
+                    inputs: vec![x],
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
+            }
             other => bail!("Cannot lower uncanonicalized GraphOp {:?} to Engine IR", other),
         }
     }
