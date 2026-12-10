@@ -558,6 +558,13 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
             continue;
         }
         let all_non_float_out = !n.output.is_empty()
+            && !n.input.iter().any(|i| {
+                let c = canonical_act(i);
+                shapes.contains_key(c.as_str())
+                    || shapes.contains_key(i.as_str())
+                    || dq_by_out.contains_key(i.as_str())
+                    || q_by_in.contains_key(i.as_str())
+            })
             && n.output.iter().all(|o| {
                 let c = canonical_act(o);
                 !shapes.contains_key(c.as_str())
