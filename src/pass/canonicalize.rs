@@ -544,6 +544,25 @@ impl GraphPass for CanonicalizePass {
         if has_softmax {
             let old_nodes = std::mem::take(&mut graph.nodes);
             let mut new_nodes = Vec::with_capacity(old_nodes.len() + 32);
+            // Group contiguous independent `Softmax { axis: 1 }` heads by stage
+            // (all ReduceMax+Sub -> all Exp -> all Recip -> all Mul) so `LutCanonicalizePass`
+            // deduplicates Exp/Recip LutInit across all heads (16 -> 2 LutInits per block).
+            let mut sm_pre: Vec<GraphNode> = Vec::new();
+            let mut sm_exp: Vec<GraphNode> = Vec::new();
+            let mut sm_inv: Vec<GraphNode> = Vec::new();
+            let mut sm_mul: Vec<GraphNode> = Vec::new();
+            let flush_sm = |new_nodes: &mut Vec<GraphNode>,
+                            sm_pre: &mut Vec<GraphNode>,
+                            sm_exp: &mut Vec<GraphNode>,
+                            sm_inv: &mut Vec<GraphNode>,
+                            sm_mul: &mut Vec<GraphNode>| {
+                for buf in [sm_pre, sm_exp, sm_inv, sm_mul] {
+                    for mut gn in buf.drain(..) {
+                        gn.id = NodeId(new_nodes.len());
+                        new_nodes.push(gn);
+                    }
+                }
+            };
             for n in old_nodes {
                 if !n.dead {
                     if let GraphOp::Softmax { axis } = n.op {
@@ -578,8 +597,8 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Intermediate,
                                 None,
                             );
-                            new_nodes.push(GraphNode {
-                                id: NodeId(new_nodes.len()),
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
                                 name: format!("{}_sm_max", n.name),
                                 op: GraphOp::ReduceMax { axis: 1 },
                                 inputs: vec![x_tid],
@@ -596,8 +615,8 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Intermediate,
                                 None,
                             );
-                            new_nodes.push(GraphNode {
-                                id: NodeId(new_nodes.len()),
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
                                 name: format!("{}_sm_sub", n.name),
                                 op: GraphOp::Sub,
                                 inputs: vec![x_tid, m_tid],
@@ -638,8 +657,8 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Intermediate,
                                 None,
                             );
-                            new_nodes.push(GraphNode {
-                                id: NodeId(new_nodes.len()),
+                            sm_exp.push(GraphNode {
+                                id: NodeId(0),
                                 name: format!("{}_sm_exp", n.name),
                                 op: GraphOp::Conv {
                                     stride: [1, 1],
@@ -686,8 +705,8 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Intermediate,
                                 None,
                             );
-                            new_nodes.push(GraphNode {
-                                id: NodeId(new_nodes.len()),
+                            sm_inv.push(GraphNode {
+                                id: NodeId(0),
                                 name: format!("{}_sm_inv", n.name),
                                 op: GraphOp::Conv {
                                     stride: [1, 1],
@@ -702,8 +721,8 @@ impl GraphPass for CanonicalizePass {
                             });
 
                             // 5. y = Mul(e, inv_s)
-                            new_nodes.push(GraphNode {
-                                id: NodeId(new_nodes.len()),
+                            sm_mul.push(GraphNode {
+                                id: NodeId(0),
                                 name: format!("{}_sm_mul", n.name),
                                 op: GraphOp::Mul,
                                 inputs: vec![e_tid, inv_tid],
@@ -715,6 +734,7 @@ impl GraphPass for CanonicalizePass {
                         } else if (x_sh.len() == 3 && axis == 2)
                             || (x_sh.len() == 4 && axis == 3 && x_sh[2] == 1)
                         {
+                            flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
                             // Full-spatial Softmax over S (3D [1, C, S] or 4D [1, C, 1, W]).
                             let c_dim = x_sh[1];
                             let (h_dim, w_dim) = if x_sh.len() == 3 {
@@ -915,10 +935,12 @@ impl GraphPass for CanonicalizePass {
                         }
                     }
                 }
+                flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
                 let mut node = n;
                 node.id = NodeId(new_nodes.len());
                 new_nodes.push(node);
             }
+            flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
             graph.nodes = new_nodes;
             graph.rebuild_use_def();
         }

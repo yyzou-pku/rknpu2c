@@ -1027,38 +1027,130 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                                 .ok()
                                 .map(|(sc, zp)| QuantParam::PerTensor { scale: sc, zp })
                                 .unwrap_or_else(|| x_quant.clone());
+                            // If `x_tid` was produced by a 1x1 QKV projection Conv (`ln_out -> 3*H*D`),
+                            // slice its weights & bias directly into each head's `[D, base_ic, 1, 1]` Conv!
+                            // This eliminates the intermediate `[1, 3*H*D, 1, L]` Conv + requantization and
+                            // shrinks every head projection's IC by 3x (e.g. 360 -> 120).
+                            let fused_qkv_src = graph.tensors[x_tid.0].producer.and_then(|pid| {
+                                let pnode = &graph.nodes[pid.0];
+                                if matches!(
+                                    pnode.op,
+                                    GraphOp::Conv {
+                                        group: 1,
+                                        act: ActKind::None,
+                                        stride: [1, 1],
+                                        pads: [0, 0, 0, 0],
+                                        ..
+                                    }
+                                ) && pnode.inputs.len() >= 3
+                                {
+                                    let wt = &graph.tensors[pnode.inputs[1].0];
+                                    let bt = &graph.tensors[pnode.inputs[2].0];
+                                    if wt.shape.len() == 4
+                                        && wt.shape[0] == c_in
+                                        && wt.shape[2] == 1
+                                        && wt.shape[3] == 1
+                                        && wt.const_data.is_some()
+                                        && bt.const_data.is_some()
+                                    {
+                                        return Some((
+                                            pnode.inputs[0],
+                                            pnode.inputs[1],
+                                            pnode.inputs[2],
+                                            wt.shape[1],
+                                        ));
+                                    }
+                                }
+                                None
+                            });
                             let ws = 1.0f32 / 127.0f32;
                             let mut heads = Vec::with_capacity(h_dim);
                             for hi in 0..h_dim {
                                 let ch_base = (st * h_dim + hi) * d_dim;
-                                let mut w_data = vec![0u8; d_dim * c_in];
-                                for j in 0..d_dim {
-                                    w_data[j * c_in + (ch_base + j)] = 127i8 as u8;
-                                }
-                                let w_tid = graph.add_tensor(
-                                    format!("{node_name}_qkv{st}_h{hi}_w"),
-                                    vec![d_dim, c_in, 1, 1],
-                                    DType::Int8,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![ws; d_dim],
-                                        zps: vec![0; d_dim],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(w_data),
-                                );
-                                let b_tid = graph.add_tensor(
-                                    format!("{node_name}_qkv{st}_h{hi}_b"),
-                                    vec![d_dim],
-                                    DType::Int32,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![in_sc * ws; d_dim],
-                                        zps: vec![0; d_dim],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(vec![0u8; d_dim * 4]),
-                                );
+                                let (conv_in, w_tid, b_tid) =
+                                    if let Some((base_x, base_w, base_b, base_ic)) = fused_qkv_src {
+                                        let bw_raw = graph.tensors[base_w.0]
+                                            .const_data
+                                            .as_deref()
+                                            .unwrap()
+                                            [ch_base * base_ic..(ch_base + d_dim) * base_ic]
+                                            .to_vec();
+                                        let bb_raw = graph.tensors[base_b.0]
+                                            .const_data
+                                            .as_deref()
+                                            .unwrap()
+                                            [ch_base * 4..(ch_base + d_dim) * 4]
+                                            .to_vec();
+                                        let (w_sc, w_zp) = match &graph.tensors[base_w.0].quant {
+                                            QuantParam::PerChannel { scales, zps, .. } => (
+                                                scales[ch_base..ch_base + d_dim].to_vec(),
+                                                zps[ch_base..ch_base + d_dim].to_vec(),
+                                            ),
+                                            _ => (vec![ws; d_dim], vec![0; d_dim]),
+                                        };
+                                        let (b_sc, b_zp) = match &graph.tensors[base_b.0].quant {
+                                            QuantParam::PerChannel { scales, zps, .. } => (
+                                                scales[ch_base..ch_base + d_dim].to_vec(),
+                                                zps[ch_base..ch_base + d_dim].to_vec(),
+                                            ),
+                                            _ => (vec![in_sc * ws; d_dim], vec![0; d_dim]),
+                                        };
+                                        let w_t = graph.add_tensor(
+                                            format!("{node_name}_qkv{st}_h{hi}_w"),
+                                            vec![d_dim, base_ic, 1, 1],
+                                            DType::Int8,
+                                            QuantParam::PerChannel {
+                                                axis: 0,
+                                                scales: w_sc,
+                                                zps: w_zp,
+                                            },
+                                            TensorRole::Constant,
+                                            Some(bw_raw),
+                                        );
+                                        let b_t = graph.add_tensor(
+                                            format!("{node_name}_qkv{st}_h{hi}_b"),
+                                            vec![d_dim],
+                                            DType::Int32,
+                                            QuantParam::PerChannel {
+                                                axis: 0,
+                                                scales: b_sc,
+                                                zps: b_zp,
+                                            },
+                                            TensorRole::Constant,
+                                            Some(bb_raw),
+                                        );
+                                        (base_x, w_t, b_t)
+                                    } else {
+                                        let mut w_data = vec![0u8; d_dim * c_in];
+                                        for j in 0..d_dim {
+                                            w_data[j * c_in + (ch_base + j)] = 127i8 as u8;
+                                        }
+                                        let w_t = graph.add_tensor(
+                                            format!("{node_name}_qkv{st}_h{hi}_w"),
+                                            vec![d_dim, c_in, 1, 1],
+                                            DType::Int8,
+                                            QuantParam::PerChannel {
+                                                axis: 0,
+                                                scales: vec![ws; d_dim],
+                                                zps: vec![0; d_dim],
+                                            },
+                                            TensorRole::Constant,
+                                            Some(w_data),
+                                        );
+                                        let b_t = graph.add_tensor(
+                                            format!("{node_name}_qkv{st}_h{hi}_b"),
+                                            vec![d_dim],
+                                            DType::Int32,
+                                            QuantParam::PerChannel {
+                                                axis: 0,
+                                                scales: vec![in_sc * ws; d_dim],
+                                                zps: vec![0; d_dim],
+                                            },
+                                            TensorRole::Constant,
+                                            Some(vec![0u8; d_dim * 4]),
+                                        );
+                                        (x_tid, w_t, b_t)
+                                    };
                                 let h_tid = graph.add_tensor(
                                     format!("{out_cname}_h{hi}"),
                                     vec![1, d_dim, l_dim],
@@ -1076,7 +1168,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                                         dilation: [1, 1],
                                         act: ActKind::None,
                                     },
-                                    vec![x_tid, w_tid, b_tid],
+                                    vec![conv_in, w_tid, b_tid],
                                     vec![h_tid],
                                 );
                                 heads.push(h_tid);
