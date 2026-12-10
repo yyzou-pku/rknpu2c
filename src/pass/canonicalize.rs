@@ -93,7 +93,12 @@ impl GraphPass for CanonicalizePass {
                             scale: inv_sc,
                             zp: -128,
                         };
-                        let norm_sc = 12.0f32 / 127.0;
+                        // Normalized z-score `norm = (x - mu) / std` can reach `sqrt(C)` on
+                        // Transformer massive-activation channels (e.g. CLIP ViT-B/32 C=768 hits
+                        // -25.87; Whisper C=512 hits -16.24). Scale `norm_max` with `sqrt(C)` so
+                        // dominant channels are never clipped.
+                        let norm_max = (c_dim as f32).sqrt().clamp(12.0, 28.0);
+                        let norm_sc = norm_max / 127.0;
                         let norm_quant = QuantParam::PerTensor {
                             scale: norm_sc,
                             zp: 0,

@@ -234,7 +234,7 @@ impl ActKind {
                 Some((x_max, 1.0, 0.0, 0.0))
             }
             ActKind::HardSwish => Some((3.50, self.eval(3.50), 1.0, 0.0)),
-            ActKind::Sigmoid => Some((8.00, 1.0, 0.0, 0.0)),
+            ActKind::Sigmoid => Some((12.00, 1.0, 0.0, 0.0)),
             ActKind::Clip { min_bits, max_bits } => {
                 let lo = f32::from_bits(min_bits) as f64;
                 let hi = f32::from_bits(max_bits) as f64;
