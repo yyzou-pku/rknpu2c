@@ -124,11 +124,18 @@ pub fn split_tasks_f3(
             return tasks;
         }
         ScheduledOpKind::Conv(c) if c.is_deconv => {
-            // Native CNA 2x2 stride-2 deconvolution, row-window tiled by CBUF budget
+            // Native CNA 2x2 stride-2 deconvolution, row-window tiled by CBUF budget.
             let cbuf_entries_per_bank = 512u32;
+            let cbuf_banks = target.cbuf_banks as u32;
+            let wt_bytes = c.weights_width * c.weights_height * io.input_channels * io.output_channels;
+            let wt_banks = (wt_bytes.div_ceil(CBUF_ENTRY_SIZE).div_ceil(cbuf_entries_per_bank) + 1).clamp(2, 4);
+            let data_banks = if target.soc == SocKind::Rv1126b {
+                (cbuf_banks - wt_banks).clamp(4, 6)
+            } else {
+                5
+            };
             let eps = entries_per_slice(io.input_width, io.input_channels);
-            let usable_entries =
-                (if target.soc == SocKind::Rv1126b { 4 } else { 5 }) * cbuf_entries_per_bank;
+            let usable_entries = data_banks * cbuf_entries_per_bank;
             let max_iwin = (usable_entries / eps.max(1)).max(1).min(io.input_height);
             let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
             let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
@@ -148,8 +155,8 @@ pub fn split_tasks_f3(
                     output_offset: (in_start * c.stride_y) * line_out,
                     cbuf_input_row_start: 0,
                     cbuf_reuse_row: 0,
-                    input_banks: 4,
-                    weights_banks: 4,
+                    input_banks: data_banks,
+                    weights_banks: wt_banks,
                     pad_top: 1,
                     pad_bottom: 1,
                     pad_left: 1,
@@ -165,16 +172,19 @@ pub fn split_tasks_f3(
     let cbuf_entries_per_bank = 512u32;
     let cbuf_banks = target.cbuf_banks as u32;
     let eps = entries_per_slice(io.input_width, io.input_channels);
-    let in_banks_req = (eps * io.input_height).div_ceil(cbuf_entries_per_bank);
-    let mut wt_bytes = conv.weights_width * conv.weights_height * io.input_channels;
-    if !conv.depthwise {
-        wt_bytes *= io.output_channels;
+    let mut wt_bytes = conv.weights_width * conv.weights_height * align_up(io.input_channels as usize, 16) as u32;
+    if conv.depthwise {
+        wt_bytes *= 2;
+    } else {
+        wt_bytes *= align_up(io.output_channels as usize, 32) as u32;
     }
     let wt_entries = wt_bytes.div_ceil(CBUF_ENTRY_SIZE);
-    let wt_banks_req = wt_entries.div_ceil(cbuf_entries_per_bank) + 1;
-
-    let (avail_in_banks, avail_wt_banks) = if wt_banks_req + 1 < cbuf_banks {
-        (cbuf_banks - wt_banks_req, wt_banks_req)
+    let wt_banks_need = (wt_entries.div_ceil(cbuf_entries_per_bank) + 1).clamp(2, 4);
+    let (avail_in_banks, avail_wt_banks) = if target.soc == SocKind::Rv1126b {
+        let d = (cbuf_banks - wt_banks_need).clamp(4, 6);
+        (d, cbuf_banks - d)
+    } else if wt_banks_need + 1 < cbuf_banks {
+        (cbuf_banks - wt_banks_need, wt_banks_need)
     } else {
         (7, cbuf_banks.saturating_sub(7))
     };
@@ -256,8 +266,22 @@ pub fn split_tasks_f3(
         return tasks;
     }
 
-    let usable_entries =
-        (if target.soc == SocKind::Rv1126b { 4 } else { 5 }) * cbuf_entries_per_bank;
+    let total_data_banks = if target.soc == SocKind::Rv1126b {
+        avail_in_banks
+    } else {
+        10
+    };
+    let usable_entries = if target.soc == SocKind::Rv1126b {
+        // Reserve 1 bank for CBUF overlap reuse when tiling; if the whole tensor fits in
+        // total_data_banks, allow single-task execution without splitting.
+        if eps * io.input_height <= total_data_banks * cbuf_entries_per_bank {
+            total_data_banks * cbuf_entries_per_bank
+        } else {
+            (total_data_banks - 1).max(4) * cbuf_entries_per_bank
+        }
+    } else {
+        5 * cbuf_entries_per_bank
+    };
     let over_budget = eps * io.input_height > usable_entries;
     let is_mbnet_fc = io.input_channels <= 4
         && !conv.depthwise
@@ -276,8 +300,7 @@ pub fn split_tasks_f3(
         let kh = conv.weights_height;
         let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
         let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
-        let total_entries =
-            (if target.soc == SocKind::Rv1126b { 5 } else { 10 }) * cbuf_entries_per_bank;
+        let total_entries = total_data_banks * cbuf_entries_per_bank;
 
         let mut tasks = Vec::new();
         let mut out_start = 0u32;
@@ -348,8 +371,8 @@ pub fn split_tasks_f3(
         output_offset: 0,
         cbuf_input_row_start: 0,
         cbuf_reuse_row: 0,
-        input_banks: in_banks_req,
-        weights_banks: cbuf_banks.saturating_sub(in_banks_req),
+        input_banks: avail_in_banks,
+        weights_banks: avail_wt_banks,
         pad_top,
         pad_bottom,
         pad_left,

@@ -1008,6 +1008,123 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         }
     }
 
+    // Unify single-use Concat branch (scale, zp) with Concat output (scale, zp) when the
+    // scale ratio is reasonable (<= 4x). This enables zero-copy Concat buffer aliasing on
+    // NPU without clipping (Concat's range already covers all branches) and eliminates
+    // multi-MB DDR-to-DDR copy tasks.
+    {
+        let mut prod_of: HashMap<&str, usize> = HashMap::new();
+        let mut use_cnt: HashMap<&str, usize> = HashMap::new();
+        for (idx, n) in g.node.iter().enumerate() {
+            for o in &n.output {
+                if !o.is_empty() {
+                    prod_of.insert(o.as_str(), idx);
+                }
+            }
+            for i in &n.input {
+                if !i.is_empty() {
+                    *use_cnt.entry(i.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        let g_ins: HashSet<&str> = g.input.iter().map(|v| v.name()).collect();
+        let g_outs: HashSet<&str> = g.output.iter().map(|v| v.name()).collect();
+
+        for node in &g.node {
+            if node.op_type() != "Concat" {
+                continue;
+            }
+            let Some(out_name) = node.output.first().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(&out_qp) = act_qparams.get(out_name.as_str()) else {
+                continue;
+            };
+            for inp in &node.input {
+                if inp.is_empty() || g_ins.contains(inp.as_str()) || g_outs.contains(inp.as_str()) {
+                    continue;
+                }
+                let Some(&in_qp) = act_qparams.get(inp.as_str()) else {
+                    continue;
+                };
+                if in_qp.0 <= 0.0 || out_qp.0 < in_qp.0 * 0.98 || out_qp.0 > in_qp.0 * 4.0 {
+                    continue;
+                }
+                // Walk backwards through single-use non-requantizing ops (Resize/MaxPool/etc.)
+                // to the requantizing producer (Conv/Relu/Add/etc.).
+                let mut chain: Vec<String> = Vec::new();
+                let mut cur = inp.as_str();
+                let mut ok = true;
+                while !cur.is_empty() {
+                    if g_ins.contains(cur) || g_outs.contains(cur) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(&pi) = prod_of.get(cur) else {
+                        ok = false;
+                        break;
+                    };
+                    let pnode = &g.node[pi];
+                    let is_passthrough = matches!(
+                        pnode.op_type(),
+                        "MaxPool"
+                            | "Resize"
+                            | "Reshape"
+                            | "Transpose"
+                            | "Flatten"
+                            | "Squeeze"
+                            | "Unsqueeze"
+                    );
+                    let uses = use_cnt.get(cur).copied().unwrap_or(0);
+                    if is_passthrough {
+                        if uses != 1 {
+                            ok = false;
+                            break;
+                        }
+                        chain.push(cur.to_string());
+                        cur = pnode.input.first().map(|s| s.as_str()).unwrap_or("");
+                    } else {
+                        if uses == 1 {
+                            chain.push(cur.to_string());
+                        } else {
+                            ok = false;
+                        }
+                        break;
+                    }
+                }
+                if ok {
+                    for tname in chain {
+                        act_qparams.insert(tname, out_qp);
+                    }
+                }
+            }
+        }
+        // Re-propagate non-requantizing ops in case an upstream multi-use producer was unified.
+        for node in &g.node {
+            if matches!(
+                node.op_type(),
+                "MaxPool"
+                    | "Resize"
+                    | "Reshape"
+                    | "Transpose"
+                    | "Flatten"
+                    | "Squeeze"
+                    | "Unsqueeze"
+                    | "Split"
+            ) {
+                if let Some(in0) = node.input.first() {
+                    if let Some(&qp) = act_qparams.get(in0) {
+                        for out in &node.output {
+                            if !out.is_empty() {
+                                act_qparams.insert(out.clone(), qp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Track which activation tensors already have Q->DQ inserted (tensor_name -> dq_name)
     let mut act_dq_name: HashMap<String, String> = HashMap::new();
     let mut qdq_nodes: Vec<proto::NodeProto> = Vec::new();

@@ -1046,16 +1046,24 @@ fn emit_conv_normal(
             let dw_split = capped || dw || is_deconv;
             let oc_pad = align_up(oc as usize, 2) as u32;
             let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
+            let data_banks = if dw_split {
+                task.input_banks.clamp(5, 6)
+            } else {
+                task.input_banks.clamp(4, 6)
+            };
+            let wt_banks = 8u32.saturating_sub(data_banks).max(1);
             // Weight reuse across tiled tasks (0x1038[31]) is only safe when the full weight
             // tensor fits inside the CBUF weight banks without ring-buffer wrap-around.
-            let can_reuse_wt = wnum > 0 && wt_bytes <= 128 * 1024;
+            let can_reuse_wt = wnum > 0 && wt_bytes <= wt_banks * 64 * 1024;
+            let cbuf_con1 = 0x4000_0000 | (data_banks << 8) | data_banks;
+            let cbuf_addr_base = data_banks << 26;
             r_cna(regs, 0x100c, if dw { CNA_CONV_CON1_DW } else { CNA_CONV_CON1_NORMAL });
             r_cna(regs, 0x1010, CNA_CBUF_CON0_NORMAL);
             r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
             r_cna(
                 regs,
                 0x1018,
-                (if dw_split { CNA_CBUF_CON1_SPLIT_OR_DW } else { CNA_CBUF_CON1_NORMAL })
+                cbuf_con1
                     | if task.cbuf_input_row_start > 0 { CNA_CBUF_CON1_REUSE_FLAG } else { 0 },
             );
             r_cna(regs, 0x101c, wt_bytes);
@@ -1070,7 +1078,7 @@ fn emit_conv_normal(
             r_cna(
                 regs,
                 0x1040,
-                (if dw_split { CNA_CBUF_ADDR_SPLIT_OR_DW } else { CNA_CBUF_ADDR_NORMAL })
+                cbuf_addr_base
                     | if wnum > 0 { task.cbuf_input_row_start * surf } else { 0 },
             );
             r_cna(regs, 0x1044, (inw << 16) | surf);
