@@ -57,6 +57,8 @@ pub fn emit_rknn_v1004(
                     ActKind::HardSigmoid { .. } => format!("{base}+HardSigmoid"),
                     ActKind::HardSwish => format!("{base}+HardSwish"),
                     ActKind::Sigmoid => format!("{base}+Sigmoid"),
+                    ActKind::Clip { .. } => format!("{base}+Clip"),
+                    ActKind::LeakyRelu { .. } => format!("{base}+LeakyRelu"),
                 }
             }
             ScheduledOpKind::Elementwise(e) => {

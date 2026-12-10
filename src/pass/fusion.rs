@@ -69,6 +69,14 @@ impl GraphPass for ActivationFusionPass {
                 GraphOp::HardSigmoid { alpha, beta } if is_conv_none => {
                     Some(ActKind::hard_sigmoid(alpha, beta))
                 }
+                GraphOp::Clip { min, max } if is_conv_none => {
+                    if min == 0.0 && max >= 1e6 {
+                        Some(ActKind::Relu)
+                    } else {
+                        Some(ActKind::clip(min, max))
+                    }
+                }
+                GraphOp::LeakyRelu { alpha } if is_conv_none => Some(ActKind::leaky_relu(alpha)),
                 GraphOp::Sigmoid => Some(ActKind::Sigmoid),
                 _ => None,
             };

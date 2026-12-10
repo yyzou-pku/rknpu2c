@@ -108,20 +108,67 @@ pub fn make_value_info(name: String, shape: &[usize], elem_type: i32) -> proto::
 }
 
 // ---------------------------------------------------------------------------
-// Step 1: Pure-Rust ONNX preprocessing (static shape, strip Identity, fold BN/bias)
+// Step 1: Pure-Rust ONNX preprocessing (static shape, strip Identity, fold Constant/BN/bias)
 // ---------------------------------------------------------------------------
-pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option<&[usize]>) -> Result<()> {
-    for op in &mut model.opset_import {
-        let dom = op.domain();
-        if (dom.is_empty() || dom == "ai.onnx") && op.version() < 13 {
-            op.version = Some(13);
+fn constant_node_to_initializer(n: &proto::NodeProto) -> Option<proto::TensorProto> {
+    let out = n.output.first()?.clone();
+    for a in &n.attribute {
+        match a.name() {
+            "value" => {
+                if let Some(mut t) = a.t.clone() {
+                    t.name = Some(out);
+                    return Some(t);
+                }
+            }
+            "value_float" => {
+                return Some(make_f32_tensor(out, vec![], &[a.f()]));
+            }
+            "value_floats" => {
+                return Some(make_f32_tensor(out, vec![a.floats.len() as i64], &a.floats));
+            }
+            "value_int" => {
+                return Some(proto::TensorProto {
+                    dims: vec![],
+                    data_type: Some(7), // INT64
+                    name: Some(out),
+                    int64_data: vec![a.i()],
+                    ..Default::default()
+                });
+            }
+            "value_ints" => {
+                return Some(proto::TensorProto {
+                    dims: vec![a.ints.len() as i64],
+                    data_type: Some(7), // INT64
+                    name: Some(out),
+                    int64_data: a.ints.clone(),
+                    ..Default::default()
+                });
+            }
+            _ => {}
         }
     }
+    None
+}
 
+pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option<&[usize]>) -> Result<()> {
+    // Preserve the original opset version during preprocessing so tract-onnx
+    // interprets opset < 13 nodes (e.g. Unsqueeze/Slice/Split with attributes)
+    // using their original schema. Opset is upgraded to >= 13 only when emitting QDQ.
     let g = model
         .graph
         .as_mut()
         .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
+
+    // Strip initializers duplicated in graph.input (common in ONNX IR < 4 and Paddle2ONNX exports)
+    // so graph.input[0] is always a true runtime activation input.
+    {
+        let init_names: HashSet<String> = g
+            .initializer
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect();
+        g.input.retain(|vi| !init_names.contains(vi.name()));
+    }
 
     if let Some(shape) = override_shape {
         if let Some(in0) = g.input.first_mut() {
@@ -135,7 +182,7 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
         }
     }
 
-    // 1. Strip Identity nodes
+    // 1. Strip Identity nodes and fold Constant nodes into graph initializers
     let mut alias: HashMap<String, String> = HashMap::new();
     let old_nodes = std::mem::take(&mut g.node);
     let mut new_nodes = Vec::with_capacity(old_nodes.len());
@@ -149,6 +196,12 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
             alias.insert(n.output[0].clone(), n.input[0].clone());
             continue;
         }
+        if n.op_type() == "Constant" {
+            if let Some(tp) = constant_node_to_initializer(&n) {
+                g.initializer.push(tp);
+                continue;
+            }
+        }
         new_nodes.push(n);
     }
     g.node = new_nodes;
@@ -158,23 +211,27 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
         }
     }
 
-    // 2. Fold Conv + BatchNormalization and Conv/ConvTranspose + Add(const bias)
+    // 2. Fold Conv + BatchNormalization / Add(const) / Mul(const) to fixed point
     let mut init_map: HashMap<String, proto::TensorProto> = g
         .initializer
         .iter()
         .map(|t| (t.name().to_string(), t.clone()))
         .collect();
-    let mut users: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, n) in g.node.iter().enumerate() {
-        for inp in &n.input {
-            users.entry(inp.clone()).or_default().push(idx);
-        }
-    }
-
     let mut dead = vec![false; g.node.len()];
     let mut extra_inits: Vec<proto::TensorProto> = Vec::new();
 
-    for i in 0..g.node.len() {
+    for _round in 0..4 {
+        let mut users: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, n) in g.node.iter().enumerate() {
+            if dead[idx] {
+                continue;
+            }
+            for inp in &n.input {
+                users.entry(inp.clone()).or_default().push(idx);
+            }
+        }
+        let mut round_changed = false;
+        for i in 0..g.node.len() {
         if dead[i] {
             continue;
         }
@@ -247,10 +304,10 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
                     }
                     g.node[i].output[0] = g.node[u_idx].output[0].clone();
                     dead[u_idx] = true;
+                    round_changed = true;
                 }
             }
         } else if (op_type == "Conv" || op_type == "ConvTranspose")
-            && g.node[i].input.len() == 2
             && g.node[u_idx].op_type() == "Add"
             && g.node[u_idx].input.len() == 2
         {
@@ -260,16 +317,99 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
                 g.node[u_idx].input[0].clone()
             };
             if let Some(b_tp) = init_map.get(&other) {
+                let w_tp_opt = init_map.get(&g.node[i].input[1]);
                 let b_arr = extract_f32(b_tp);
-                let new_b_name = format!("{}_folded_b", g.node[i].name());
-                let b_new_tp =
-                    make_f32_tensor(new_b_name.clone(), vec![b_arr.len() as i64], &b_arr);
-                init_map.insert(new_b_name.clone(), b_new_tp.clone());
-                extra_inits.push(b_new_tp);
-                g.node[i].input.push(new_b_name);
-                g.node[i].output[0] = g.node[u_idx].output[0].clone();
-                dead[u_idx] = true;
+                let oc = w_tp_opt
+                    .map(|w| {
+                        if op_type == "ConvTranspose" && w.dims.len() >= 2 {
+                            w.dims[1] as usize
+                        } else {
+                            w.dims[0] as usize
+                        }
+                    })
+                    .unwrap_or(b_arr.len());
+                if b_arr.len() == oc || b_arr.len() == 1 {
+                    let mut b_new = if g.node[i].input.len() > 2 {
+                        init_map
+                            .get(&g.node[i].input[2])
+                            .map(extract_f32)
+                            .unwrap_or_else(|| vec![0.0; oc])
+                    } else {
+                        vec![0.0; oc]
+                    };
+                    for c in 0..oc {
+                        b_new[c] += if b_arr.len() == 1 { b_arr[0] } else { b_arr[c] };
+                    }
+                    let new_b_name = format!("{}_folded_b_{i}", g.node[i].name());
+                    let b_new_tp =
+                        make_f32_tensor(new_b_name.clone(), vec![oc as i64], &b_new);
+                    init_map.insert(new_b_name.clone(), b_new_tp.clone());
+                    extra_inits.push(b_new_tp);
+                    if g.node[i].input.len() > 2 {
+                        g.node[i].input[2] = new_b_name;
+                    } else {
+                        g.node[i].input.push(new_b_name);
+                    }
+                    g.node[i].output[0] = g.node[u_idx].output[0].clone();
+                    dead[u_idx] = true;
+                    round_changed = true;
+                }
             }
+        } else if op_type == "Conv"
+            && g.node[u_idx].op_type() == "Mul"
+            && g.node[u_idx].input.len() == 2
+        {
+            let other = if g.node[u_idx].input[0] == out_name {
+                g.node[u_idx].input[1].clone()
+            } else {
+                g.node[u_idx].input[0].clone()
+            };
+            if let (Some(c_tp), Some(w_tp)) =
+                (init_map.get(&other), init_map.get(&g.node[i].input[1]))
+            {
+                let c_arr = extract_f32(c_tp);
+                let w_dims = w_tp.dims.clone();
+                let oc = w_dims[0] as usize;
+                if c_arr.len() == 1 || c_arr.len() == oc {
+                    let mut w_new = extract_f32(w_tp);
+                    let stride_c = w_new.len() / oc.max(1);
+                    for c in 0..oc {
+                        let s = if c_arr.len() == 1 { c_arr[0] } else { c_arr[c] };
+                        let base = c * stride_c;
+                        for k in 0..stride_c {
+                            w_new[base + k] *= s;
+                        }
+                    }
+                    let new_w_name = format!("{}_mulf_{i}", g.node[i].input[1]);
+                    let w_new_tp = make_f32_tensor(new_w_name.clone(), w_dims, &w_new);
+                    init_map.insert(new_w_name.clone(), w_new_tp.clone());
+                    extra_inits.push(w_new_tp);
+                    g.node[i].input[1] = new_w_name;
+
+                    if g.node[i].input.len() > 2 {
+                        if let Some(b_tp) = init_map.get(&g.node[i].input[2]) {
+                            let mut b_new = extract_f32(b_tp);
+                            for c in 0..oc.min(b_new.len()) {
+                                let s = if c_arr.len() == 1 { c_arr[0] } else { c_arr[c] };
+                                b_new[c] *= s;
+                            }
+                            let new_b_name = format!("{}_mulf_b_{i}", g.node[i].name());
+                            let b_new_tp =
+                                make_f32_tensor(new_b_name.clone(), vec![oc as i64], &b_new);
+                            init_map.insert(new_b_name.clone(), b_new_tp.clone());
+                            extra_inits.push(b_new_tp);
+                            g.node[i].input[2] = new_b_name;
+                        }
+                    }
+                    g.node[i].output[0] = g.node[u_idx].output[0].clone();
+                    dead[u_idx] = true;
+                    round_changed = true;
+                }
+            }
+        }
+        }
+        if !round_changed {
+            break;
         }
     }
 
@@ -280,6 +420,73 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
         keep_idx += 1;
         k
     });
+
+    // 3. Lower any remaining standalone BatchNormalization (e.g. pre-activation BN in ResNet-v2)
+    // into an exact 1x1 depthwise Conv (group = C) with folded scale & bias.
+    let mut bn_extra_inits: Vec<proto::TensorProto> = Vec::new();
+    for (idx, n) in g.node.iter_mut().enumerate() {
+        if n.op_type() != "BatchNormalization" || n.input.len() < 5 {
+            continue;
+        }
+        if !n.input[1..5].iter().all(|k| init_map.contains_key(k)) {
+            continue;
+        }
+        let gamma = extract_f32(&init_map[&n.input[1]]);
+        let beta = extract_f32(&init_map[&n.input[2]]);
+        let mean = extract_f32(&init_map[&n.input[3]]);
+        let var = extract_f32(&init_map[&n.input[4]]);
+        let oc = gamma.len();
+        if oc == 0 || beta.len() != oc || mean.len() != oc || var.len() != oc {
+            continue;
+        }
+        let eps = n
+            .attribute
+            .iter()
+            .find(|a| a.name() == "epsilon")
+            .map_or(1e-5f32, |a| a.f());
+        let mut w_new = vec![0.0f32; oc];
+        let mut b_new = vec![0.0f32; oc];
+        for c in 0..oc {
+            let sc = gamma[c] / (var[c] + eps).sqrt();
+            w_new[c] = sc;
+            b_new[c] = beta[c] - mean[c] * sc;
+        }
+        let w_name = format!("bn_dw_{idx}_w");
+        let b_name = format!("bn_dw_{idx}_b");
+        bn_extra_inits.push(make_f32_tensor(w_name.clone(), vec![oc as i64, 1, 1, 1], &w_new));
+        bn_extra_inits.push(make_f32_tensor(b_name.clone(), vec![oc as i64], &b_new));
+
+        let x_in = n.input[0].clone();
+        n.op_type = Some("Conv".to_string());
+        n.input = vec![x_in, w_name, b_name];
+        n.attribute = vec![
+            proto::AttributeProto {
+                name: Some("group".to_string()),
+                i: Some(oc as i64),
+                r#type: Some(2), // INT
+                ..Default::default()
+            },
+            proto::AttributeProto {
+                name: Some("kernel_shape".to_string()),
+                ints: vec![1, 1],
+                r#type: Some(7), // INTS
+                ..Default::default()
+            },
+            proto::AttributeProto {
+                name: Some("strides".to_string()),
+                ints: vec![1, 1],
+                r#type: Some(7),
+                ..Default::default()
+            },
+            proto::AttributeProto {
+                name: Some("pads".to_string()),
+                ints: vec![0, 0, 0, 0],
+                r#type: Some(7),
+                ..Default::default()
+            },
+        ];
+    }
+    g.initializer.extend(bn_extra_inits);
 
     Ok(())
 }
@@ -713,7 +920,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         .as_mut()
         .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
 
-    let init_map: HashMap<String, proto::TensorProto> = g
+    let mut init_map: HashMap<String, proto::TensorProto> = g
         .initializer
         .iter()
         .map(|t| (t.name().to_string(), t.clone()))
@@ -736,8 +943,55 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
     }
 
     let orig_nodes = std::mem::take(&mut g.node);
-    for mut node in orig_nodes {
-        let op = node.op_type().to_string();
+    // Preserve standard 5-node GELU subgraphs (Div -> Erf -> Add -> Mul -> Mul) for onnx.rs GELU fusion.
+    let mut gelu_protected_nodes: HashSet<usize> = HashSet::new();
+    {
+        let mut prod_of: HashMap<&str, usize> = HashMap::new();
+        let mut users_of: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, n) in orig_nodes.iter().enumerate() {
+            for o in &n.output {
+                prod_of.insert(o.as_str(), idx);
+            }
+            for i in &n.input {
+                users_of.entry(i.as_str()).or_default().push(idx);
+            }
+        }
+        for (idx, n) in orig_nodes.iter().enumerate() {
+            if n.op_type() != "Erf" {
+                continue;
+            }
+            gelu_protected_nodes.insert(idx);
+            if let Some(inp) = n.input.first() {
+                if let Some(&div_i) = prod_of.get(inp.as_str()) {
+                    gelu_protected_nodes.insert(div_i);
+                }
+            }
+            if let Some(erf_out) = n.output.first() {
+                if let Some(add_users) = users_of.get(erf_out.as_str()) {
+                    for &add_i in add_users {
+                        gelu_protected_nodes.insert(add_i);
+                        if let Some(add_out) = orig_nodes[add_i].output.first() {
+                            if let Some(m1_users) = users_of.get(add_out.as_str()) {
+                                for &m1_i in m1_users {
+                                    gelu_protected_nodes.insert(m1_i);
+                                    if let Some(m1_out) = orig_nodes[m1_i].output.first() {
+                                        if let Some(m2_users) = users_of.get(m1_out.as_str()) {
+                                            for &m2_i in m2_users {
+                                                gelu_protected_nodes.insert(m2_i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut dw_const_idx = 0usize;
+    for (orig_idx, mut node) in orig_nodes.into_iter().enumerate() {
+        let mut op = node.op_type().to_string();
 
         // Wire activation inputs to their DequantizeLinear outputs
         let input_count = node.input.len();
@@ -748,6 +1002,85 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
             }
             if let Some(dq) = act_dq_name.get(&inp) {
                 node.input[idx] = dq.clone();
+            }
+        }
+
+        // Rewrite standalone Add/Mul/Div(4D_act, scalar_or_per_ch_const) into exact 1x1 DWConv
+        // (excluding Erf-based GELU subgraphs).
+        let is_gelu_part = gelu_protected_nodes.contains(&orig_idx);
+        if !is_gelu_part
+            && matches!(op.as_str(), "Add" | "Mul" | "Div")
+            && node.input.len() == 2
+        {
+            let a_is_init = init_map.contains_key(&node.input[0]);
+            let b_is_init = init_map.contains_key(&node.input[1]);
+            if a_is_init ^ b_is_init && !(op == "Div" && a_is_init) {
+                let (act_in, const_in) = if b_is_init {
+                    (node.input[0].clone(), node.input[1].clone())
+                } else {
+                    (node.input[1].clone(), node.input[0].clone())
+                };
+                let act_raw = act_in
+                    .strip_suffix("_DequantizeLinear_Output")
+                    .unwrap_or(&act_in);
+                if let Some(sh) = calib.shapes.get(act_raw) {
+                    if sh.len() == 4 {
+                        let c = sh[1];
+                        let c_arr = extract_f32(&init_map[&const_in]);
+                        if c_arr.len() == 1 || c_arr.len() == c {
+                            let mut w_vals = vec![1.0f32; c];
+                            let mut b_vals = vec![0.0f32; c];
+                            for ch in 0..c {
+                                let cv = if c_arr.len() == 1 { c_arr[0] } else { c_arr[ch] };
+                                match op.as_str() {
+                                    "Add" => b_vals[ch] = cv,
+                                    "Mul" => w_vals[ch] = cv,
+                                    "Div" => w_vals[ch] = if cv.abs() > 1e-12 { 1.0 / cv } else { 0.0 },
+                                    _ => {}
+                                }
+                            }
+                            let w_name = format!("ew_const_dw_{dw_const_idx}_w");
+                            let b_name = format!("ew_const_dw_{dw_const_idx}_b");
+                            dw_const_idx += 1;
+                            let w_tp = make_f32_tensor(w_name.clone(), vec![c as i64, 1, 1, 1], &w_vals);
+                            let b_tp = make_f32_tensor(b_name.clone(), vec![c as i64], &b_vals);
+                            init_map.insert(w_name.clone(), w_tp.clone());
+                            init_map.insert(b_name.clone(), b_tp.clone());
+                            extra_inits.push(w_tp);
+                            extra_inits.push(b_tp);
+
+                            node.op_type = Some("Conv".to_string());
+                            node.input = vec![act_in, w_name, b_name];
+                            node.attribute = vec![
+                                proto::AttributeProto {
+                                    name: Some("group".to_string()),
+                                    i: Some(c as i64),
+                                    r#type: Some(2),
+                                    ..Default::default()
+                                },
+                                proto::AttributeProto {
+                                    name: Some("kernel_shape".to_string()),
+                                    ints: vec![1, 1],
+                                    r#type: Some(7),
+                                    ..Default::default()
+                                },
+                                proto::AttributeProto {
+                                    name: Some("strides".to_string()),
+                                    ints: vec![1, 1],
+                                    r#type: Some(7),
+                                    ..Default::default()
+                                },
+                                proto::AttributeProto {
+                                    name: Some("pads".to_string()),
+                                    ints: vec![0, 0, 0, 0],
+                                    r#type: Some(7),
+                                    ..Default::default()
+                                },
+                            ];
+                            op = "Conv".to_string();
+                        }
+                    }
+                }
             }
         }
 
@@ -934,6 +1267,14 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
             .unwrap_or(out.name());
         if let Some(shape) = calib.shapes.get(raw) {
             *out = make_value_info(out.name().to_string(), shape, 1);
+        }
+    }
+
+    // Upgrade opset to >= 13 for emitted QDQ nodes (QuantizeLinear/DequantizeLinear axis attr)
+    for op in &mut model.opset_import {
+        let dom = op.domain();
+        if (dom.is_empty() || dom == "ai.onnx") && op.version() < 13 {
+            op.version = Some(13);
         }
     }
 

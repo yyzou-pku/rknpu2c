@@ -68,6 +68,10 @@ pub enum ActKind {
     HardSigmoid { alpha_bits: u32, beta_bits: u32 },
     HardSwish,
     Sigmoid,
+    /// Clamped activation: clamp(x, min, max) (e.g. ReLU6 = Clip(0, 6)).
+    Clip { min_bits: u32, max_bits: u32 },
+    /// LeakyReLU: x if x >= 0 else alpha * x.
+    LeakyRelu { alpha_bits: u32 },
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -92,6 +96,21 @@ impl ActKind {
         }
     }
 
+    #[inline]
+    pub fn clip(min: f32, max: f32) -> Self {
+        Self::Clip {
+            min_bits: min.to_bits(),
+            max_bits: max.to_bits(),
+        }
+    }
+
+    #[inline]
+    pub fn leaky_relu(alpha: f32) -> Self {
+        Self::LeakyRelu {
+            alpha_bits: alpha.to_bits(),
+        }
+    }
+
     pub fn eval(self, x: f64) -> f64 {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
@@ -103,6 +122,15 @@ impl ActKind {
             }
             ActKind::HardSwish => x * (x / 6.0 + 0.5).clamp(0.0, 1.0),
             ActKind::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+            ActKind::Clip { min_bits, max_bits } => {
+                let lo = f32::from_bits(min_bits) as f64;
+                let hi = f32::from_bits(max_bits) as f64;
+                x.clamp(lo, hi)
+            }
+            ActKind::LeakyRelu { alpha_bits } => {
+                let a = f32::from_bits(alpha_bits) as f64;
+                if x >= 0.0 { x } else { a * x }
+            }
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
         }
@@ -124,6 +152,16 @@ impl ActKind {
             }
             ActKind::HardSwish => Some((3.50, self.eval(3.50), 1.0, 0.0)),
             ActKind::Sigmoid => Some((8.00, 1.0, 0.0, 0.0)),
+            ActKind::Clip { min_bits, max_bits } => {
+                let lo = f32::from_bits(min_bits) as f64;
+                let hi = f32::from_bits(max_bits) as f64;
+                let bound = lo.abs().max(hi.abs()).max(1.0);
+                Some((bound, bound, 0.0, 0.0))
+            }
+            ActKind::LeakyRelu { alpha_bits } => {
+                let a = f32::from_bits(alpha_bits) as f64;
+                Some((8.0, 8.0, 1.0, a))
+            }
             ActKind::None | ActKind::Relu => None,
         }
     }
@@ -163,6 +201,20 @@ pub enum GraphOp {
     HardSigmoid {
         alpha: f32,
         beta: f32,
+    },
+    Clip {
+        min: f32,
+        max: f32,
+    },
+    LeakyRelu {
+        alpha: f32,
+    },
+    Split {
+        axis: i32,
+        splits: Vec<usize>,
+    },
+    ReduceSum {
+        axis: i32,
     },
     ConvTranspose {
         stride: [u32; 2],

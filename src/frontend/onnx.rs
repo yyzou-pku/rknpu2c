@@ -360,8 +360,55 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
         }
     }
 
+    // Pre-scan dead shape-computation subgraphs (Shape -> Gather/Unsqueeze/Concat/Cast -> Reshape.shape / Resize.sizes)
+    // since all tensor shapes are already statically resolved.
+    let mut shape_only_tensors: HashSet<String> = HashSet::new();
+    let mut shape_only_nodes: HashSet<usize> = HashSet::new();
+    for (idx, n) in og.node.iter().enumerate() {
+        let op = n.op_type();
+        if op == "Shape" {
+            shape_only_nodes.insert(idx);
+            for o in &n.output {
+                shape_only_tensors.insert(o.clone());
+            }
+        } else if matches!(
+            op,
+            "Gather"
+                | "Unsqueeze"
+                | "Squeeze"
+                | "Slice"
+                | "Concat"
+                | "Cast"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "Div"
+                | "Equal"
+        ) && !n.input.is_empty()
+            && n.input.iter().any(|i| shape_only_tensors.contains(i))
+            && n.input
+                .iter()
+                .all(|i| i.is_empty() || shape_only_tensors.contains(i) || inits.contains_key(i.as_str()))
+        {
+            shape_only_nodes.insert(idx);
+            for o in &n.output {
+                shape_only_tensors.insert(o.clone());
+            }
+        }
+    }
+
+    // Track zero-cost layout aliases (e.g. Flatten / Reshape [1, C, 1, 1] <-> [1, C]).
+    let mut alias_map: HashMap<String, String> = HashMap::new();
+    let resolve_alias = |raw: &str, alias_map: &HashMap<String, String>| -> String {
+        let mut cur = canonical_act(raw);
+        while let Some(next) = alias_map.get(&cur) {
+            cur = next.clone();
+        }
+        cur
+    };
+
     for (node_idx, n) in og.node.iter().enumerate() {
-        if gelu_skip_nodes.contains(&node_idx) {
+        if gelu_skip_nodes.contains(&node_idx) || shape_only_nodes.contains(&node_idx) {
             continue;
         }
         if let Some(x_raw) = gelu_emit_at.get(&node_idx) {
@@ -435,7 +482,8 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 );
             }
             "Gemm" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let w = get_quant_const(&mut graph, &n.input[1], true)?;
                 let b = get_quant_const(&mut graph, &n.input[2], false)?;
@@ -443,9 +491,56 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 graph.add_node(node_name, GraphOp::Gemm { trans_b }, vec![x, w, b], vec![y]);
             }
             "ReduceMean" | "GlobalAveragePool" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 graph.add_node(node_name, GraphOp::GlobalAvgPool, vec![x], vec![y]);
+            }
+            "ReduceSum" => {
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let raw_axis = if let Some(ax_in) = n.input.get(1).filter(|s| !s.is_empty()) {
+                    inits
+                        .get(ax_in.as_str())
+                        .and_then(|tp| extract_ints(tp).first().copied())
+                        .unwrap_or(1)
+                } else {
+                    *attr_ints(n, "axes", &[1]).first().unwrap_or(&1) as i32
+                };
+                let rank = graph.tensors[x.0].shape.len() as i32;
+                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
+                graph.add_node(node_name, GraphOp::ReduceSum { axis }, vec![x], vec![y]);
+            }
+            "Flatten" | "Reshape" | "Squeeze" | "Unsqueeze" => {
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let in_sh = &graph.tensors[x.0].shape;
+                let out_raw = &n.output[0];
+                let out_cname = canonical_act(out_raw);
+                let out_sh = shapes
+                    .get(out_cname.as_str())
+                    .or_else(|| shapes.get(out_raw.as_str()))
+                    .cloned()
+                    .unwrap_or_default();
+                let is_trivial = in_sh == &out_sh
+                    || (in_sh.len() == 4
+                        && in_sh[2] == 1
+                        && in_sh[3] == 1
+                        && out_sh == vec![in_sh[0], in_sh[1]])
+                    || (out_sh.len() == 4
+                        && out_sh[2] == 1
+                        && out_sh[3] == 1
+                        && in_sh == &vec![out_sh[0], out_sh[1]]);
+                if is_trivial {
+                    alias_map.insert(out_cname, x_name);
+                } else {
+                    bail!(
+                        "Unsupported non-trivial {ot} from {:?} to {:?} (node {node_name})",
+                        in_sh,
+                        out_sh
+                    );
+                }
             }
             "Add" => {
                 let a = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
@@ -475,6 +570,70 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 let alpha = attr_float(n, "alpha", 0.2);
                 let beta = attr_float(n, "beta", 0.5);
                 graph.add_node(node_name, GraphOp::HardSigmoid { alpha, beta }, vec![x], vec![y]);
+            }
+            "Clip" => {
+                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let mut min_v = attr_float(n, "min", f32::NEG_INFINITY);
+                let mut max_v = attr_float(n, "max", f32::INFINITY);
+                if let Some(m_in) = n.input.get(1).filter(|s| !s.is_empty()) {
+                    if let Some(tp) = inits.get(m_in.as_str()) {
+                        if let Some(&v) = extract_floats(tp).first() {
+                            min_v = v;
+                        }
+                    }
+                }
+                if let Some(m_in) = n.input.get(2).filter(|s| !s.is_empty()) {
+                    if let Some(tp) = inits.get(m_in.as_str()) {
+                        if let Some(&v) = extract_floats(tp).first() {
+                            max_v = v;
+                        }
+                    }
+                }
+                graph.add_node(
+                    node_name,
+                    GraphOp::Clip { min: min_v, max: max_v },
+                    vec![x],
+                    vec![y],
+                );
+            }
+            "LeakyRelu" => {
+                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let alpha = attr_float(n, "alpha", 0.01);
+                graph.add_node(node_name, GraphOp::LeakyRelu { alpha }, vec![x], vec![y]);
+            }
+            "Split" => {
+                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let mut outs = Vec::with_capacity(n.output.len());
+                for o in &n.output {
+                    outs.push(get_act(&mut graph, o, TensorRole::Intermediate)?);
+                }
+                let raw_axis = attr_int(n, "axis", 0) as i32;
+                let rank = graph.tensors[x.0].shape.len() as i32;
+                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
+                let mut splits: Vec<usize> = if let Some(sp_in) = n.input.get(1).filter(|s| !s.is_empty()) {
+                    if let Some(tp) = inits.get(sp_in.as_str()) {
+                        extract_ints(tp).into_iter().map(|v| v as usize).collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    attr_ints(n, "split", &[]).into_iter().map(|v| v as usize).collect()
+                };
+                if splits.is_empty() && !outs.is_empty() {
+                    let dim = graph.tensors[x.0].shape[axis as usize];
+                    let n_out = outs.len();
+                    let base = dim / n_out;
+                    let rem = dim % n_out;
+                    splits = (0..n_out).map(|i| base + usize::from(i < rem)).collect();
+                }
+                graph.add_node(
+                    node_name,
+                    GraphOp::Split { axis, splits },
+                    vec![x],
+                    outs,
+                );
             }
             "ConvTranspose" => {
                 let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
