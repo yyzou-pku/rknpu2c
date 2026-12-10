@@ -90,7 +90,7 @@ impl GraphPass for CanonicalizePass {
                             zp: -128,
                         };
                         let rsqrt_x_max = (sq_max / 8.0).max(1e-6);
-                        let rsqrt_y_max = (32.0 / xc_max)
+                        let rsqrt_y_max = (96.0 / xc_max)
                             .min(1.0 / eps.max(1e-12).sqrt())
                             .max(1e-4);
                         let inv_sc = rsqrt_y_max / 255.0;
