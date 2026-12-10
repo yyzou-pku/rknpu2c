@@ -1,6 +1,5 @@
 //! Pure Rust RKNN v0x1004 binary container and FlatBuffer config exporter.
 
-use std::ffi::{c_char, CStr};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -390,55 +389,4 @@ pub fn write_rknn_v1004(
         64 + declared_size
     );
     Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn rknpu2c_write_rknn_v1004(
-    out_path: *const c_char,
-    tasks_ptr: *const u8,
-    task_size: u32,
-    total_tasks: u32,
-    regcmd_ptr: *const u8,
-    regcmd_size: u32,
-    misc_ptr: *const u8,
-    misc_size: u32,
-    weight_ptr: *const u8,
-    weight_size: u32,
-    internal_size: u32,
-    io_ptr: *const RknnIoFfi,
-    io_count: u32,
-) -> i32 {
-    let path_str = match CStr::from_ptr(out_path).to_str() {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
-    let tasks = std::slice::from_raw_parts(tasks_ptr, task_size as usize);
-    let regcmd = std::slice::from_raw_parts(regcmd_ptr, regcmd_size as usize);
-    let misc = std::slice::from_raw_parts(misc_ptr, misc_size as usize);
-    let weight = std::slice::from_raw_parts(weight_ptr, weight_size as usize);
-    let io_list = std::slice::from_raw_parts(io_ptr, io_count as usize);
-
-    let fp16_io = std::env::var_os("ROCKET_FP16_IO").is_some();
-    let in_name = std::env::var("ROCKET_IN_NAME").unwrap_or_else(|_| "x".to_string());
-    let out_name = std::env::var("ROCKET_OUT_NAME").unwrap_or_else(|_| "linear_1".to_string());
-
-    match write_rknn_v1004(
-        Path::new(path_str),
-        tasks,
-        total_tasks,
-        regcmd,
-        misc,
-        weight,
-        internal_size,
-        io_list,
-        fp16_io,
-        &in_name,
-        &out_name,
-    ) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("[rknpu2c-open] ERROR writing {}: {e}", path_str);
-            -1
-        }
-    }
 }

@@ -1,23 +1,11 @@
 //! Pure Rust RV1126B / RK3576 (F2/F3) CBUF banking and row-window task splitter.
 
 use crate::backend::coefs::align_up;
+use crate::ir::schedule::{ConvDesc, ScheduledOpKind, TensorIoMeta};
 use crate::target::{SocKind, TargetSpec};
 
 pub const FEATURE_ATOMIC_SIZE: u32 = 16;
 pub const CBUF_ENTRY_SIZE: u32 = 128;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpKind {
-    Conv2d,
-    ConvTranspose,
-    Add,
-    Mul,
-    MaxPool,
-    Concat,
-    Resize,
-    LutInit,
-    Fp16ToI8,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct SplitTask {
@@ -39,30 +27,6 @@ pub struct SplitTask {
     pub pad_right: u32,
 }
 
-pub struct SplitOpInfo {
-    pub op_kind: OpKind,
-    pub input_width: u32,
-    pub input_height: u32,
-    pub input_channels: u32,
-    pub output_width: u32,
-    pub output_height: u32,
-    pub output_channels: u32,
-    pub weights_width: u32,
-    pub weights_height: u32,
-    pub stride_y: u32,
-    pub stride_x: u32,
-    pub padding_same: bool,
-    pub depthwise: bool,
-    pub pytorch_pad: bool,
-    pub pool_kw: u32,
-    pub pool_stride: u32,
-    pub pool_pad_top: u32,
-    pub pool_pad_bottom: u32,
-    pub pool_pad_left: u32,
-    pub pool_pad_right: u32,
-    pub concat_channels: Vec<u32>,
-}
-
 pub fn entries_per_slice(in_w: u32, in_c: u32) -> u32 {
     let atomics_per_entry = CBUF_ENTRY_SIZE / FEATURE_ATOMIC_SIZE;
     let total_c_atomics = in_c.div_ceil(FEATURE_ATOMIC_SIZE);
@@ -76,13 +40,13 @@ pub fn entries_per_slice(in_w: u32, in_c: u32) -> u32 {
     int_c_entries + frac_c_entries
 }
 
-fn calc_explicit_padding(op: &SplitOpInfo) -> (u32, u32, u32, u32) {
-    if op.padding_same && op.weights_width > 1 {
-        let pad_w = ((op.output_width - 1) * op.stride_x + op.weights_width)
-            .saturating_sub(op.input_width);
-        let pad_h = ((op.output_height - 1) * op.stride_y + op.weights_height)
-            .saturating_sub(op.input_height);
-        if op.pytorch_pad {
+fn calc_explicit_padding(io: &TensorIoMeta, conv: &ConvDesc, pytorch_pad: bool) -> (u32, u32, u32, u32) {
+    if conv.padding_same && conv.weights_width > 1 {
+        let pad_w = ((io.output_width - 1) * conv.stride_x + conv.weights_width)
+            .saturating_sub(io.input_width);
+        let pad_h = ((io.output_height - 1) * conv.stride_y + conv.weights_height)
+            .saturating_sub(io.input_height);
+        if pytorch_pad {
             let pl = (pad_w + 1) / 2;
             let pr = pad_w - pl;
             let pt = (pad_h + 1) / 2;
@@ -100,16 +64,21 @@ fn calc_explicit_padding(op: &SplitOpInfo) -> (u32, u32, u32, u32) {
     }
 }
 
-pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
-    match op.op_kind {
-        OpKind::Concat => {
-            let mut tasks = Vec::new();
+pub fn split_tasks_f3(
+    io: &TensorIoMeta,
+    kind: &ScheduledOpKind,
+    target: &TargetSpec,
+    pytorch_pad: bool,
+) -> Vec<SplitTask> {
+    let conv = match kind {
+        ScheduledOpKind::Concat(c) => {
+            let mut tasks = Vec::with_capacity(c.channels.len());
             let mut ch_off = 0u32;
-            for (k, &ch) in op.concat_channels.iter().enumerate() {
+            for (k, &ch) in c.channels.iter().enumerate() {
                 tasks.push(SplitTask {
                     num: k as u32,
                     input_offset: 0,
-                    output_offset: ch_off * op.output_height * op.output_width,
+                    output_offset: ch_off * io.output_height * io.output_width,
                     input_banks: ch,
                     ..Default::default()
                 });
@@ -117,10 +86,10 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
             }
             return tasks;
         }
-        OpKind::Resize => {
-            let planes = op.input_channels.div_ceil(FEATURE_ATOMIC_SIZE);
-            let in_plane = op.input_height * op.input_width * FEATURE_ATOMIC_SIZE;
-            let out_plane = op.output_height * op.output_width * FEATURE_ATOMIC_SIZE;
+        ScheduledOpKind::Resize => {
+            let planes = io.input_channels.div_ceil(FEATURE_ATOMIC_SIZE);
+            let in_plane = io.input_height * io.input_width * FEATURE_ATOMIC_SIZE;
+            let out_plane = io.output_height * io.output_width * FEATURE_ATOMIC_SIZE;
             return (0..planes)
                 .map(|p| SplitTask {
                     num: p,
@@ -130,24 +99,26 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
                 })
                 .collect();
         }
-        OpKind::LutInit | OpKind::Add | OpKind::Mul | OpKind::Fp16ToI8 => {
+        ScheduledOpKind::LutInit { .. }
+        | ScheduledOpKind::Elementwise(_)
+        | ScheduledOpKind::Fp16ToI8 => {
             return vec![SplitTask::default()];
         }
-        OpKind::MaxPool => {
-            let full_iw = op.input_width;
-            let full_ow = op.output_width;
-            let kw = if op.pool_kw > 0 { op.pool_kw } else { 5 };
-            let st = if op.pool_stride > 0 { op.pool_stride } else { 1 };
+        ScheduledOpKind::MaxPool(pool) => {
+            let full_iw = io.input_width;
+            let full_ow = io.output_width;
+            let kw = if pool.kw > 0 { pool.kw } else { 5 };
+            let st = if pool.stride > 0 { pool.stride } else { 1 };
             let max_ow = if 18 >= kw { (18 - kw) / st + 1 } else { 1 };
             let mut tasks = Vec::new();
             let mut x0 = 0u32;
             while x0 < full_ow {
                 let ow = max_ow.min(full_ow - x0);
-                let pad_l = if x0 == 0 { op.pool_pad_left } else { 0 };
-                let pad_r = if x0 + ow >= full_ow { op.pool_pad_right } else { 0 };
-                let raw_x0 = (x0 * st) as i32 - op.pool_pad_left as i32;
+                let pad_l = if x0 == 0 { pool.pad_left } else { 0 };
+                let pad_r = if x0 + ow >= full_ow { pool.pad_right } else { 0 };
+                let raw_x0 = (x0 * st) as i32 - pool.pad_left as i32;
                 let in_x0 = raw_x0.max(0) as u32;
-                let raw_x1 = ((x0 + ow - 1) * st + kw) as i32 - op.pool_pad_left as i32;
+                let raw_x1 = ((x0 + ow - 1) * st + kw) as i32 - pool.pad_left as i32;
                 let in_x1 = full_iw.min(raw_x1.max(1) as u32);
                 let iw = in_x1 - in_x0;
                 tasks.push(SplitTask {
@@ -158,36 +129,37 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
                     weights_banks: ow,
                     pad_left: pad_l,
                     pad_right: pad_r,
-                    pad_top: op.pool_pad_top,
-                    pad_bottom: op.pool_pad_bottom,
+                    pad_top: pool.pad_top,
+                    pad_bottom: pool.pad_bottom,
                     ..Default::default()
                 });
                 x0 += ow;
             }
             return tasks;
         }
-        OpKind::ConvTranspose => {
+        ScheduledOpKind::Conv(c) if c.is_deconv => {
             // Native CNA 2x2 stride-2 deconvolution, row-window tiled by CBUF budget
             let cbuf_entries_per_bank = 512u32;
-            let eps = entries_per_slice(op.input_width, op.input_channels);
-            let usable_entries = (if target.soc == SocKind::Rv1126b { 3 } else { 5 }) * cbuf_entries_per_bank;
-            let max_iwin = (usable_entries / eps.max(1)).max(1).min(op.input_height);
-            let line_in = op.input_width * FEATURE_ATOMIC_SIZE;
-            let line_out = op.output_width * FEATURE_ATOMIC_SIZE;
+            let eps = entries_per_slice(io.input_width, io.input_channels);
+            let usable_entries =
+                (if target.soc == SocKind::Rv1126b { 3 } else { 5 }) * cbuf_entries_per_bank;
+            let max_iwin = (usable_entries / eps.max(1)).max(1).min(io.input_height);
+            let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
+            let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
             let mut tasks = Vec::new();
             let mut in_start = 0u32;
-            while in_start < op.input_height {
-                let win_irows = max_iwin.min(op.input_height - in_start);
-                let win_orows = win_irows * op.stride_y;
+            while in_start < io.input_height {
+                let win_irows = max_iwin.min(io.input_height - in_start);
+                let win_orows = win_irows * c.stride_y;
                 tasks.push(SplitTask {
                     num: tasks.len() as u32,
-                    input_width: op.input_width,
+                    input_width: io.input_width,
                     input_height: win_irows,
-                    output_width: op.output_width,
+                    output_width: io.output_width,
                     output_height: win_orows,
                     staged_rows: win_irows,
                     input_offset: in_start * line_in,
-                    output_offset: (in_start * op.stride_y) * line_out,
+                    output_offset: (in_start * c.stride_y) * line_out,
                     cbuf_input_row_start: 0,
                     cbuf_reuse_row: 0,
                     input_banks: 4,
@@ -201,16 +173,16 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
             }
             return tasks;
         }
-        OpKind::Conv2d => {}
-    }
+        ScheduledOpKind::Conv(c) => c,
+    };
 
     let cbuf_entries_per_bank = 512u32;
     let cbuf_banks = target.cbuf_banks as u32;
-    let eps = entries_per_slice(op.input_width, op.input_channels);
-    let in_banks_req = (eps * op.input_height).div_ceil(cbuf_entries_per_bank);
-    let mut wt_bytes = op.weights_width * op.weights_height * op.input_channels;
-    if !op.depthwise {
-        wt_bytes *= op.output_channels;
+    let eps = entries_per_slice(io.input_width, io.input_channels);
+    let in_banks_req = (eps * io.input_height).div_ceil(cbuf_entries_per_bank);
+    let mut wt_bytes = conv.weights_width * conv.weights_height * io.input_channels;
+    if !conv.depthwise {
+        wt_bytes *= io.output_channels;
     }
     let wt_entries = wt_bytes.div_ceil(CBUF_ENTRY_SIZE);
     let wt_banks_req = wt_entries.div_ceil(cbuf_entries_per_bank) + 1;
@@ -221,18 +193,19 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
         (7, cbuf_banks.saturating_sub(7))
     };
 
-    let (pad_top, pad_bottom, pad_left, pad_right) = calc_explicit_padding(op);
+    let (pad_top, pad_bottom, pad_left, pad_right) = calc_explicit_padding(io, conv, pytorch_pad);
 
-    let is_fc_4x4 = !op.depthwise
-        && op.input_channels == 3
-        && op.weights_width == 4
-        && op.weights_height == 4
-        && op.stride_x == 4 && op.stride_y == 4
-        && op.input_width % 16 == 0
-        && op.input_height % 4 == 0;
+    let is_fc_4x4 = !conv.depthwise
+        && io.input_channels == 3
+        && conv.weights_width == 4
+        && conv.weights_height == 4
+        && conv.stride_x == 4
+        && conv.stride_y == 4
+        && io.input_width % 16 == 0
+        && io.input_height % 4 == 0;
     if is_fc_4x4 {
-        let full_oh = op.output_height;
-        let max_orows = (5040u32 / op.output_width.max(1)).max(1);
+        let full_oh = io.output_height;
+        let max_orows = (5040u32 / io.output_width.max(1)).max(1);
         let mut tasks = Vec::new();
         let mut out_start = 0u32;
         while out_start < full_oh {
@@ -240,13 +213,13 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
             let irows = orows * 4;
             tasks.push(SplitTask {
                 num: tasks.len() as u32,
-                input_width: op.input_width,
+                input_width: io.input_width,
                 input_height: irows,
-                output_width: op.output_width,
+                output_width: io.output_width,
                 output_height: orows,
                 staged_rows: irows,
-                input_offset: (out_start * 4) * op.input_width * 3,
-                output_offset: out_start * op.output_width * FEATURE_ATOMIC_SIZE,
+                input_offset: (out_start * 4) * io.input_width * 3,
+                output_offset: out_start * io.output_width * FEATURE_ATOMIC_SIZE,
                 ..Default::default()
             });
             out_start += orows;
@@ -254,25 +227,28 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
         return tasks;
     }
 
-    let usable_entries = (if target.soc == SocKind::Rv1126b { 3 } else { 5 }) * cbuf_entries_per_bank;
-    let over_budget = eps * op.input_height > usable_entries;
-    let is_mbnet_fc = op.input_channels <= 4
-        && !op.depthwise
-        && op.weights_width == 3
-        && op.weights_height == 3
-        && op.stride_x == 2 && op.stride_y == 2
-        && op.input_width == 224
-        && op.input_height == 224;
+    let usable_entries =
+        (if target.soc == SocKind::Rv1126b { 3 } else { 5 }) * cbuf_entries_per_bank;
+    let over_budget = eps * io.input_height > usable_entries;
+    let is_mbnet_fc = io.input_channels <= 4
+        && !conv.depthwise
+        && conv.weights_width == 3
+        && conv.weights_height == 3
+        && conv.stride_x == 2
+        && conv.stride_y == 2
+        && io.input_width == 224
+        && io.input_height == 224;
 
-    if !is_mbnet_fc && (op.input_width >= 112 || over_budget) {
-        let full_oh = op.output_height;
-        let in_h = op.input_height;
+    if !is_mbnet_fc && (io.input_width >= 112 || over_budget) {
+        let full_oh = io.output_height;
+        let in_h = io.input_height;
         let max_iwin = (usable_entries / eps).max(1);
-        let stride = op.stride_y;
-        let kh = op.weights_height;
-        let line_in = op.input_width * FEATURE_ATOMIC_SIZE;
-        let line_out = op.output_width * FEATURE_ATOMIC_SIZE;
-        let total_entries = (if target.soc == SocKind::Rv1126b { 6 } else { 10 }) * cbuf_entries_per_bank;
+        let stride = conv.stride_y;
+        let kh = conv.weights_height;
+        let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
+        let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
+        let total_entries =
+            (if target.soc == SocKind::Rv1126b { 6 } else { 10 }) * cbuf_entries_per_bank;
 
         let mut tasks = Vec::new();
         let mut out_start = 0u32;
@@ -308,9 +284,9 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
 
             tasks.push(SplitTask {
                 num: tasks.len() as u32,
-                input_width: op.input_width,
+                input_width: io.input_width,
                 input_height: win_irows,
-                output_width: op.output_width,
+                output_width: io.output_width,
                 output_height: win_orows,
                 staged_rows: staged,
                 input_offset: new_lo * line_in,
@@ -334,10 +310,10 @@ pub fn split_tasks_f3(op: &SplitOpInfo, target: &TargetSpec) -> Vec<SplitTask> {
     // Single-task full input + full weights
     vec![SplitTask {
         num: 0,
-        input_width: op.input_width,
-        input_height: op.input_height,
-        output_width: op.output_width,
-        output_height: op.output_height,
+        input_width: io.input_width,
+        input_height: io.input_height,
+        output_width: io.output_width,
+        output_height: io.output_height,
         staged_rows: 0,
         input_offset: 0,
         output_offset: 0,

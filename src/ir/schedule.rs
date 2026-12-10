@@ -1,0 +1,441 @@
+//! Level 3 IR (Schedule IR): Scheduled hardware ops, packed coefficient buffers,
+//! split CBUF tasks, and 4-arena DDR layout built 1-to-1 from `EngineGraph`.
+
+use crate::backend::coefs::align_up;
+use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
+use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, LutId};
+use crate::ir::graph::{ActKind, Graph, QuantParam};
+use anyhow::{bail, Context, Result};
+use std::fmt::Write;
+
+pub const ALIGN_ARENA: usize = 64;
+
+/// Shared input/output tensor metadata for any scheduled hardware op.
+#[derive(Clone, Copy)]
+pub struct TensorIoMeta {
+    pub input_index: usize,
+    pub output_index: usize,
+    pub input_width: u32,
+    pub input_height: u32,
+    pub input_channels: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub output_channels: u32,
+    pub input_signed: bool,
+    pub output_signed: bool,
+    pub input_scale: f32,
+    pub input_zp: i32,
+    pub output_scale: f32,
+    pub output_zp: i32,
+}
+
+/// Conv2d / ConvTranspose hardware parameters.
+pub struct ConvDesc {
+    pub is_deconv: bool,
+    pub depthwise: bool,
+    pub padding_same: bool,
+    pub act: ActKind,
+    pub weights_width: u32,
+    pub weights_height: u32,
+    pub stride_y: u32,
+    pub stride_x: u32,
+    pub weights_scale: f32,
+    pub bn_offset: u32,
+    pub lut_id: Option<LutId>,
+}
+
+/// Elementwise Add / Mul hardware parameters.
+pub struct EwDesc {
+    pub is_mul: bool,
+    pub input_b_index: usize,
+    pub b_scale: f32,
+    pub b_zp: i32,
+}
+
+/// MaxPool (PPU) hardware parameters.
+pub struct PoolDesc {
+    pub kw: u32,
+    pub kh: u32,
+    pub stride: u32,
+    pub pad_top: u32,
+    pub pad_bottom: u32,
+    pub pad_left: u32,
+    pub pad_right: u32,
+    pub pad_val: i32,
+}
+
+/// Concat hardware parameters.
+pub struct ConcatDesc {
+    pub inputs: Vec<usize>,
+    pub channels: Vec<u32>,
+    pub scales: Vec<f32>,
+    pub zps: Vec<i32>,
+    pub aliased: bool,
+}
+
+/// Strongly-typed per-operator hardware descriptor in Level 3 Schedule IR.
+pub enum ScheduledOpKind {
+    Conv(ConvDesc),
+    Elementwise(EwDesc),
+    MaxPool(PoolDesc),
+    Concat(ConcatDesc),
+    Resize,
+    LutInit { lut_id: LutId, sync_prev: bool },
+    Fp16ToI8,
+}
+
+pub fn tensor_scale_zp(q: &QuantParam) -> (f32, i32) {
+    match q {
+        QuantParam::None => (0.0, 0),
+        QuantParam::PerTensor { scale, zp } => (*scale, *zp),
+        QuantParam::PerChannel { scales, zps, .. } => (
+            if scales.len() == 1 { scales[0] } else { 0.0 },
+            if zps.len() == 1 { zps[0] } else { 0 },
+        ),
+    }
+}
+
+pub fn calc_raw_output_size(io: &TensorIoMeta) -> usize {
+    let c1 = (io.output_channels as usize).div_ceil(FEATURE_ATOMIC_SIZE as usize) * 2;
+    (io.output_width as usize) * (io.output_height as usize) * c1 * (FEATURE_ATOMIC_SIZE as usize)
+}
+
+#[derive(Default)]
+pub struct PackedBufs {
+    pub weights: Option<Vec<u8>>,
+    pub biases: Option<Vec<u8>>,
+    pub weight_arena_off: u32,
+    pub bias_arena_off: u32,
+}
+
+pub struct ScheduledOp {
+    pub io: TensorIoMeta,
+    pub kind: ScheduledOpKind,
+    pub packed: PackedBufs,
+    pub tasks: Vec<SplitTask>,
+}
+
+impl ScheduledOp {
+    pub fn new(io: TensorIoMeta, kind: ScheduledOpKind) -> Self {
+        Self {
+            io,
+            kind,
+            packed: PackedBufs::default(),
+            tasks: Vec::new(),
+        }
+    }
+
+    pub fn is_concat_aliased(&self) -> bool {
+        matches!(&self.kind, ScheduledOpKind::Concat(c) if c.aliased)
+    }
+}
+
+pub struct ScratchBuf {
+    pub size: usize,
+    pub arena_off: Option<u32>,
+}
+
+/// Level 3 Schedule IR mutated in-place by `SchedulePass`es.
+/// `ops` is strictly 1-to-1 with `eng.nodes` — no pass reconstructs or reorders nodes.
+pub struct ScheduledProgram<'a> {
+    pub eng: &'a EngineGraph,
+    pub graph: &'a Graph,
+    pub ops: Vec<ScheduledOp>,
+    pub scratch_bufs: Vec<ScratchBuf>,
+    pub tensor_buf: Vec<Option<usize>>,
+    pub tensor_offsets: Vec<u32>,
+    pub task_packed: Vec<u32>,
+    pub task_offs: Vec<u32>,
+    pub regcmd_size: u32,
+    pub misc_size: u32,
+    pub misc_slices: Vec<(u32, usize)>,
+    pub weight_size: u32,
+    pub scratch_offset: u32,
+    pub internal_size: u32,
+}
+
+impl<'a> ScheduledProgram<'a> {
+    /// Build initial `ScheduledProgram` 1-to-1 from a canonicalized `EngineGraph`.
+    pub fn from_engine(eng: &'a EngineGraph, graph: &'a Graph) -> Result<Self> {
+        let mut ops: Vec<ScheduledOp> = Vec::with_capacity(eng.nodes.len());
+        for node in &eng.nodes {
+            ops.push(lower_engine_node(node, eng, &ops)?);
+        }
+        let num_surfaces = eng.surfaces.len();
+        Ok(Self {
+            eng,
+            graph,
+            ops,
+            scratch_bufs: Vec::new(),
+            tensor_buf: vec![None; num_surfaces],
+            tensor_offsets: vec![0; num_surfaces],
+            task_packed: Vec::new(),
+            task_offs: Vec::new(),
+            regcmd_size: 0,
+            misc_size: 0,
+            misc_slices: Vec::new(),
+            weight_size: 0,
+            scratch_offset: 0,
+            internal_size: 0,
+        })
+    }
+
+    pub fn find_producer(&self, surface_idx: usize) -> Option<usize> {
+        self.ops.iter().position(|op| {
+            !matches!(op.kind, ScheduledOpKind::LutInit { .. }) && op.io.output_index == surface_idx
+        })
+    }
+
+    pub fn tensor_addr(&self, idx: usize) -> u32 {
+        let buf_id = self.tensor_buf[idx].expect("surface must have allocated scratch buffer");
+        self.scratch_bufs[buf_id]
+            .arena_off
+            .expect("scratch buffer must have arena_off")
+            + self.tensor_offsets[idx]
+    }
+
+    pub fn dump(&self) -> String {
+        let mut s = String::new();
+        let total_tasks: usize = self.ops.iter().map(|o| o.tasks.len()).sum();
+        let _ = writeln!(
+            s,
+            "=== Schedule IR (ops={}, tasks={}, scratch_bufs={}, regcmd={}B, misc={}B, weights={}B, scratch={}B) ===",
+            self.ops.len(),
+            total_tasks,
+            self.scratch_bufs.len(),
+            self.regcmd_size,
+            self.misc_size,
+            self.weight_size,
+            self.internal_size
+        );
+        s
+    }
+}
+
+fn surface_io_meta(eng: &EngineGraph, in_sid: usize, out_sid: usize) -> TensorIoMeta {
+    let in_s = &eng.surfaces[in_sid];
+    let out_s = &eng.surfaces[out_sid];
+    let (in_scale, in_zp) = tensor_scale_zp(&in_s.quant);
+    let (out_scale, out_zp) = tensor_scale_zp(&out_s.quant);
+    TensorIoMeta {
+        input_index: in_sid,
+        output_index: out_sid,
+        input_height: in_s.dims_nhwc[1],
+        input_width: in_s.dims_nhwc[2],
+        input_channels: in_s.dims_nhwc[3],
+        output_height: out_s.dims_nhwc[1],
+        output_width: out_s.dims_nhwc[2],
+        output_channels: out_s.dims_nhwc[3],
+        input_signed: in_s.dtype.is_signed(),
+        output_signed: out_s.dtype.is_signed(),
+        input_scale: in_scale,
+        input_zp: in_zp,
+        output_scale: out_scale,
+        output_zp: out_zp,
+    }
+}
+
+fn lower_engine_node(
+    node: &EngineNode,
+    eng: &EngineGraph,
+    prior_ops: &[ScheduledOp],
+) -> Result<ScheduledOp> {
+    if let Some(dpu) = &node.dpu {
+        match dpu {
+            DpuOp::LutInit { lut_id, sync_prev } => {
+                let scratch_idx = node.outputs[0].0;
+                let io = TensorIoMeta {
+                    input_index: scratch_idx,
+                    output_index: scratch_idx,
+                    input_width: 1,
+                    input_height: 1,
+                    input_channels: 16,
+                    output_width: 1,
+                    output_height: 1,
+                    output_channels: 16,
+                    input_signed: true,
+                    output_signed: true,
+                    input_scale: 0.0,
+                    input_zp: 0,
+                    output_scale: 0.0,
+                    output_zp: 0,
+                };
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::LutInit {
+                        lut_id: *lut_id,
+                        sync_prev: *sync_prev,
+                    },
+                ));
+            }
+            DpuOp::Fp16ToI8 => {
+                let in_sid = node.inputs[0].0;
+                let out_sid = node.outputs[0].0;
+                let out_s = &eng.surfaces[out_sid];
+                let (out_scale, out_zp) = tensor_scale_zp(&out_s.quant);
+                let io = TensorIoMeta {
+                    input_index: in_sid,
+                    output_index: out_sid,
+                    input_height: out_s.dims_nhwc[1],
+                    input_width: out_s.dims_nhwc[2],
+                    input_channels: out_s.dims_nhwc[3],
+                    output_height: out_s.dims_nhwc[1],
+                    output_width: out_s.dims_nhwc[2],
+                    output_channels: out_s.dims_nhwc[3],
+                    input_signed: true,
+                    output_signed: out_s.dtype.is_signed(),
+                    input_scale: 0.0,
+                    input_zp: 0,
+                    output_scale: out_scale,
+                    output_zp: out_zp,
+                };
+                return Ok(ScheduledOp::new(io, ScheduledOpKind::Fp16ToI8));
+            }
+            DpuOp::Concat => {
+                let out_sid = node.outputs[0].0;
+                let mut io = surface_io_meta(eng, node.inputs[0].0, out_sid);
+                let mut inputs = Vec::with_capacity(node.inputs.len());
+                let mut channels = Vec::with_capacity(node.inputs.len());
+                let mut scales = Vec::with_capacity(node.inputs.len());
+                let mut zps = Vec::with_capacity(node.inputs.len());
+                let mut total_phys_ch = 0u32;
+                for &sid in &node.inputs {
+                    let s = &eng.surfaces[sid.0];
+                    let (cs, cz) = tensor_scale_zp(&s.quant);
+                    inputs.push(sid.0);
+                    channels.push(s.dims_nhwc[3]);
+                    scales.push(cs);
+                    zps.push(cz);
+                    total_phys_ch +=
+                        align_up(s.dims_nhwc[3] as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
+                }
+                io.output_channels = total_phys_ch;
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::Concat(ConcatDesc {
+                        inputs,
+                        channels,
+                        scales,
+                        zps,
+                        aliased: false,
+                    }),
+                ));
+            }
+            DpuOp::Resize => {
+                let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+                return Ok(ScheduledOp::new(io, ScheduledOpKind::Resize));
+            }
+            DpuOp::ConvPost { act, lut_id, .. } => {
+                let cna = node
+                    .cna_core
+                    .as_ref()
+                    .context("DpuOp::ConvPost node missing cna_core")?;
+                let mut io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+                let w_s = &eng.surfaces[cna.weight_surface.0];
+                let (wt_scale_scalar, _) = tensor_scale_zp(&w_s.quant);
+                let wt_scale_max = match &w_s.quant {
+                    QuantParam::PerChannel { scales, .. } if !scales.is_empty() => {
+                        scales.iter().copied().fold(scales[0], f32::max)
+                    }
+                    _ => wt_scale_scalar,
+                };
+                let kh = w_s.dims_nhwc[2];
+                let kw = w_s.dims_nhwc[3];
+
+                if !cna.is_deconv && kw == 1 && kh == 1 {
+                    if let Some(prod) = prior_ops.iter().find(|op| {
+                        !matches!(op.kind, ScheduledOpKind::LutInit { .. })
+                            && op.io.output_index == io.input_index
+                    }) {
+                        if matches!(prod.kind, ScheduledOpKind::Concat(_)) {
+                            io.input_channels = prod.io.output_channels;
+                        }
+                    }
+                }
+
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::Conv(ConvDesc {
+                        is_deconv: cna.is_deconv,
+                        depthwise: cna.depthwise,
+                        padding_same: cna.padding_same,
+                        act: *act,
+                        weights_height: kh,
+                        weights_width: kw,
+                        stride_y: cna.stride[0],
+                        stride_x: cna.stride[1],
+                        weights_scale: wt_scale_max,
+                        bn_offset: 0,
+                        lut_id: *lut_id,
+                    }),
+                ));
+            }
+            DpuOp::Elementwise { is_mul, .. } => {
+                let s0_id = node.inputs[0].0;
+                let s1_id = node.inputs[1].0;
+                let out_id = node.outputs[0].0;
+                let s0 = &eng.surfaces[s0_id];
+                let s1 = &eng.surfaces[s1_id];
+                let (sc0, zp0) = tensor_scale_zp(&s0.quant);
+                let (sc1, zp1) = tensor_scale_zp(&s1.quant);
+
+                let (a_id, b_id, b_scale, b_zp) = if *is_mul {
+                    if s0.dims_nhwc[1] * s0.dims_nhwc[2] >= s1.dims_nhwc[1] * s1.dims_nhwc[2] {
+                        (s0_id, s1_id, sc1, zp1)
+                    } else {
+                        (s1_id, s0_id, sc0, zp0)
+                    }
+                } else if sc0 > sc1 {
+                    (s1_id, s0_id, sc0, zp0)
+                } else {
+                    (s0_id, s1_id, sc1, zp1)
+                };
+                let io = surface_io_meta(eng, a_id, out_id);
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::Elementwise(EwDesc {
+                        is_mul: *is_mul,
+                        input_b_index: b_id,
+                        b_scale,
+                        b_zp,
+                    }),
+                ));
+            }
+        }
+    }
+
+    if let Some(ppu) = &node.ppu {
+        let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+        let pool_kh = ppu.kernel[0];
+        let pool_kw = ppu.kernel[1];
+        let pool_stride = ppu.stride[1];
+        let (pad_l, pad_r, pad_t, pad_b) = if ppu.padding_same {
+            let pw = (((io.output_width - 1) * pool_stride + pool_kw) as i32
+                - io.input_width as i32)
+                .max(0) as u32;
+            let ph = (((io.output_height - 1) * pool_stride + pool_kh) as i32
+                - io.input_height as i32)
+                .max(0) as u32;
+            let pl = pw / 2;
+            let pt = ph / 2;
+            (pl, pw - pl, pt, ph - pt)
+        } else {
+            (0, 0, 0, 0)
+        };
+        return Ok(ScheduledOp::new(
+            io,
+            ScheduledOpKind::MaxPool(PoolDesc {
+                kw: pool_kw,
+                kh: pool_kh,
+                stride: pool_stride,
+                pad_top: pad_t,
+                pad_bottom: pad_b,
+                pad_left: pad_l,
+                pad_right: pad_r,
+                pad_val: 0x7ff80,
+            }),
+        ));
+    }
+
+    bail!("Unsupported EngineNode '{}' during schedule lowering", node.name)
+}

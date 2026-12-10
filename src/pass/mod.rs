@@ -1,15 +1,24 @@
 #![allow(dead_code)]
-//! Modular Graph and Engine IR pass manager.
+//! Modular MLIR-style multi-level pass managers:
+//! - Level 1 (`GraphPass` / `GraphPassManager`): logical Graph IR rewrites
+//! - Level 2 (`EnginePass` / `EnginePassManager`): hardware Engine IR rewrites
+//! - Level 3 (`SchedulePass` / `SchedulePassManager`): packing, buffer aliasing, tiling, arena layout
 
+pub mod arena_layout;
+pub mod buffer_alloc;
 pub mod canonicalize;
 pub mod fusion;
 pub mod layout;
 pub mod lower_engine;
+pub mod lut_canonicalize;
+pub mod pack_coefs;
+pub mod task_split;
 
 use crate::ir::engine::EngineGraph;
 use crate::ir::graph::Graph;
+use crate::ir::schedule::ScheduledProgram;
 use crate::target::TargetSpec;
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 pub trait GraphPass {
     fn name(&self) -> &'static str;
@@ -19,6 +28,11 @@ pub trait GraphPass {
 pub trait EnginePass {
     fn name(&self) -> &'static str;
     fn run(&self, eng: &mut EngineGraph, target: &TargetSpec) -> Result<bool>;
+}
+
+pub trait SchedulePass {
+    fn name(&self) -> &'static str;
+    fn run(&self, prog: &mut ScheduledProgram<'_>, target: &TargetSpec) -> Result<()>;
 }
 
 pub struct GraphPassManager {
@@ -77,12 +91,41 @@ impl EnginePassManager {
             }
             if dump_ir {
                 eprintln!(
-                    "--- After EnginePass::{} (changed={}) ---
-{}",
+                    "--- After EnginePass::{} (changed={}) ---\n{}",
                     p.name(),
                     changed,
                     eng.dump()
                 );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct SchedulePassManager {
+    passes: Vec<Box<dyn SchedulePass>>,
+}
+
+impl SchedulePassManager {
+    pub fn new() -> Self {
+        Self { passes: Vec::new() }
+    }
+
+    pub fn add<P: SchedulePass + 'static>(&mut self, pass: P) {
+        self.passes.push(Box::new(pass));
+    }
+
+    pub fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        target: &TargetSpec,
+        dump_ir: bool,
+    ) -> Result<()> {
+        for p in &self.passes {
+            p.run(prog, target)
+                .with_context(|| format!("SchedulePass::{} failed", p.name()))?;
+            if dump_ir {
+                eprintln!("--- After SchedulePass::{} ---\n{}", p.name(), prog.dump());
             }
         }
         Ok(())

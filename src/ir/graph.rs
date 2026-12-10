@@ -57,16 +57,76 @@ pub enum TensorRole {
     PersistentState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActKind {
     None,
     Relu,
     Silu,
     Gelu,
-    HardSigmoid02,
-    HardSigmoid0167,
+    /// Parameterized HardSigmoid: clamp(alpha * x + beta, 0, 1).
+    /// Stored as f32::to_bits() so ActKind remains Copy + Eq + Hash.
+    HardSigmoid { alpha_bits: u32, beta_bits: u32 },
     HardSwish,
     Sigmoid,
+}
+
+fn erf_approx(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7)
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-ax * ax).exp();
+    sign * y
+}
+
+impl ActKind {
+    #[inline]
+    pub fn hard_sigmoid(alpha: f32, beta: f32) -> Self {
+        Self::HardSigmoid {
+            alpha_bits: alpha.to_bits(),
+            beta_bits: beta.to_bits(),
+        }
+    }
+
+    pub fn eval(self, x: f64) -> f64 {
+        match self {
+            ActKind::Silu => x / (1.0 + (-x).exp()),
+            ActKind::Gelu => 0.5 * x * (1.0 + erf_approx(x / std::f64::consts::SQRT_2)),
+            ActKind::HardSigmoid { alpha_bits, beta_bits } => {
+                let a = f32::from_bits(alpha_bits) as f64;
+                let b = f32::from_bits(beta_bits) as f64;
+                (a * x + b).clamp(0.0, 1.0)
+            }
+            ActKind::HardSwish => x * (x / 6.0 + 0.5).clamp(0.0, 1.0),
+            ActKind::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+            ActKind::Relu => x.max(0.0),
+            ActKind::None => x,
+        }
+    }
+
+    /// Returns `(x_max, y_max, slope_pos, slope_neg)` for activations lowered to DPU EW LUT.
+    /// `slope_pos` / `slope_neg` are asymptotic real-valued slopes f'(+x_max) / f'(-x_max).
+    pub fn lut_domain(self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            ActKind::Silu => Some((5.80, self.eval(5.80), 1.0, 0.0)),
+            ActKind::Gelu => Some((3.50, self.eval(3.50), 1.0, 0.0)),
+            ActKind::HardSigmoid { alpha_bits, beta_bits } => {
+                let a = (f32::from_bits(alpha_bits) as f64).abs().max(1e-6);
+                let b = f32::from_bits(beta_bits) as f64;
+                let x_hi = ((1.0 - b) / a).abs();
+                let x_lo = (b / a).abs();
+                let x_max = x_hi.max(x_lo).clamp(1.0, 5.80);
+                Some((x_max, 1.0, 0.0, 0.0))
+            }
+            ActKind::HardSwish => Some((3.50, self.eval(3.50), 1.0, 0.0)),
+            ActKind::Sigmoid => Some((8.00, 1.0, 0.0, 0.0)),
+            ActKind::None | ActKind::Relu => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +280,146 @@ impl Graph {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // MLIR-style accessors, use-def queries, walkers, and rewrite primitives
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn node(&self, id: NodeId) -> &GraphNode {
+        &self.nodes[id.0]
+    }
+
+    #[inline]
+    pub fn node_mut(&mut self, id: NodeId) -> &mut GraphNode {
+        &mut self.nodes[id.0]
+    }
+
+    #[inline]
+    pub fn tensor(&self, id: TensorId) -> &GraphTensor {
+        &self.tensors[id.0]
+    }
+
+    #[inline]
+    pub fn tensor_mut(&mut self, id: TensorId) -> &mut GraphTensor {
+        &mut self.tensors[id.0]
+    }
+
+    /// MLIR `Value::getDefiningOp`: returns the live producing node, if any.
+    #[inline]
+    pub fn defining_op(&self, tid: TensorId) -> Option<NodeId> {
+        self.tensors[tid.0].producer.filter(|&nid| !self.nodes[nid.0].dead)
+    }
+
+    /// MLIR `Value::getUsers`: iterates over all live nodes consuming `tid`.
+    pub fn users(&self, tid: TensorId) -> impl Iterator<Item = NodeId> + '_ {
+        self.tensors[tid.0]
+            .users
+            .iter()
+            .copied()
+            .filter(|&nid| !self.nodes[nid.0].dead)
+    }
+
+    pub fn user_count(&self, tid: TensorId) -> usize {
+        self.users(tid).count()
+    }
+
+    /// MLIR `Value::hasOneUse`: true iff `tid` has exactly one live user.
+    pub fn has_one_use(&self, tid: TensorId) -> bool {
+        self.single_user(tid).is_some()
+    }
+
+    /// Returns `Some(uid)` iff `tid` has exactly one live user.
+    pub fn single_user(&self, tid: TensorId) -> Option<NodeId> {
+        let mut it = self.users(tid);
+        let first = it.next()?;
+        if it.next().is_some() { None } else { Some(first) }
+    }
+
+    /// Iterates over all live nodes in program order.
+    pub fn live_nodes(&self) -> impl Iterator<Item = &GraphNode> {
+        self.nodes.iter().filter(|n| !n.dead)
+    }
+
+    /// Snapshot of live `NodeId`s in program order (safe to iterate while mutating `Graph`).
+    pub fn live_node_ids(&self) -> Vec<NodeId> {
+        self.nodes.iter().filter(|n| !n.dead).map(|n| n.id).collect()
+    }
+
+    /// MLIR `Operation::walk`: visits every live `(NodeId, &GraphNode)` in program order.
+    pub fn walk<F: FnMut(NodeId, &GraphNode)>(&self, mut f: F) {
+        for n in &self.nodes {
+            if !n.dead {
+                f(n.id, n);
+            }
+        }
+    }
+
+    /// Visits every live `(NodeId, &GraphOp)` in program order.
+    pub fn walk_ops<F: FnMut(NodeId, &GraphOp)>(&self, mut f: F) {
+        for n in &self.nodes {
+            if !n.dead {
+                f(n.id, &n.op);
+            }
+        }
+    }
+
+    /// MLIR `Value::replaceAllUsesWith` (RAUW): rewrites every live consumer of `old`
+    /// (and graph outputs) to reference `new`, keeping use-def lists up to date.
+    pub fn replace_all_uses_with(&mut self, old: TensorId, new: TensorId) {
+        if old == new {
+            return;
+        }
+        let old_users = std::mem::take(&mut self.tensors[old.0].users);
+        for uid in old_users {
+            if self.nodes[uid.0].dead {
+                continue;
+            }
+            let mut replaced = false;
+            for inp in &mut self.nodes[uid.0].inputs {
+                if *inp == old {
+                    *inp = new;
+                    replaced = true;
+                }
+            }
+            if replaced {
+                self.tensors[new.0].users.push(uid);
+            }
+        }
+        for out in &mut self.outputs {
+            if *out == old {
+                *out = new;
+            }
+        }
+    }
+
+    /// Redirects `node.outputs[out_idx]` to `new_tid` and updates tensor producer links.
+    pub fn replace_op_output(&mut self, id: NodeId, out_idx: usize, new_tid: TensorId) {
+        let old_tid = self.nodes[id.0].outputs[out_idx];
+        if self.tensors[old_tid.0].producer == Some(id) {
+            self.tensors[old_tid.0].producer = None;
+        }
+        self.nodes[id.0].outputs[out_idx] = new_tid;
+        self.tensors[new_tid.0].producer = Some(id);
+    }
+
+    /// MLIR `Rewriter::eraseOp`: marks `id` dead and detaches its producer/user edges.
+    pub fn erase_node(&mut self, id: NodeId) {
+        if self.nodes[id.0].dead {
+            return;
+        }
+        self.nodes[id.0].dead = true;
+        let inputs = self.nodes[id.0].inputs.clone();
+        let outputs = self.nodes[id.0].outputs.clone();
+        for inp in inputs {
+            self.tensors[inp.0].users.retain(|&u| u != id);
+        }
+        for out in outputs {
+            if self.tensors[out.0].producer == Some(id) {
+                self.tensors[out.0].producer = None;
+            }
+        }
+    }
+
     pub fn verify(&self) -> Result<()> {
         if self.inputs.is_empty() {
             bail!("Graph has no inputs");
@@ -277,5 +477,38 @@ impl Graph {
             let _ = writeln!(s, "  output %{} ({}) {:?} {:?}", t.id.0, t.name, t.dtype, t.shape);
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mlir_style_use_def_and_rauw() {
+        let mut g = Graph::default();
+        let t0 = g.add_tensor("x".into(), vec![1, 16, 4, 4], DType::Int8, QuantParam::None, TensorRole::Input, None);
+        let t1 = g.add_tensor("y1".into(), vec![1, 16, 4, 4], DType::Int8, QuantParam::None, TensorRole::Intermediate, None);
+        let t2 = g.add_tensor("y2".into(), vec![1, 16, 4, 4], DType::Int8, QuantParam::None, TensorRole::Output, None);
+        g.inputs.push(t0);
+        g.outputs.push(t2);
+
+        let n0 = g.add_node("relu0".into(), GraphOp::Relu, vec![t0], vec![t1]);
+        let n1 = g.add_node("relu1".into(), GraphOp::Relu, vec![t1], vec![t2]);
+
+        assert_eq!(g.defining_op(t1), Some(n0));
+        assert_eq!(g.single_user(t1), Some(n1));
+        assert!(g.has_one_use(t1));
+
+        // Erase n0 and RAUW t1 -> t0
+        g.replace_all_uses_with(t1, t0);
+        g.erase_node(n0);
+        assert_eq!(g.defining_op(t1), None);
+        assert_eq!(g.node(n1).inputs, vec![t0]);
+        assert_eq!(g.single_user(t0), Some(n1));
+
+        let mut visited = Vec::new();
+        g.walk(|id, _| visited.push(id));
+        assert_eq!(visited, vec![n1]);
     }
 }

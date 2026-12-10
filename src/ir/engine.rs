@@ -12,6 +12,88 @@ pub struct SurfaceId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EngineNodeId(pub usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LutId(pub usize);
+
+/// Hardware-level DPU EW 2-table (LE + LO, 513 entries each) piecewise-linear LUT specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LutSpec {
+    pub x_max_bits: u64,
+    pub y_max_bits: u64,
+    pub le_table: [i16; 513],
+    pub lo_table: [i16; 513],
+    pub oflow_scale: u16,
+    pub oflow_shift: u8,
+    pub uflow_scale: u16,
+    pub uflow_shift: u8,
+    pub uflow_val: i16,
+    pub oflow_val: i16,
+}
+
+impl LutSpec {
+    #[inline]
+    pub fn x_max(&self) -> f64 {
+        f64::from_bits(self.x_max_bits)
+    }
+
+    #[inline]
+    pub fn y_max(&self) -> f64 {
+        f64::from_bits(self.y_max_bits)
+    }
+
+    /// Derive complete RV1126B/RK3576 DPU EW LUT tables and overflow/underflow extrapolation
+    /// parameters analytically from an ActKind's mathematical definition.
+    pub fn from_act(act: ActKind) -> Option<Self> {
+        let (x_max, y_max, slope_pos, slope_neg) = act.lut_domain()?;
+        let s_in = 16384.0f64 / x_max;
+        let s_out = 32767.0f64 / y_max;
+        let mut le_table = [0i16; 513];
+        let mut lo_table = [0i16; 513];
+        for i in 0..=512 {
+            let xr_le = (-16384.0 + (i as f64) * 32.0) / s_in;
+            let v_le = (s_out * act.eval(xr_le)).round() as i32;
+            le_table[i] = v_le.clamp(-32768, 32767) as i16;
+
+            let xr_lo = ((i as f64) * 32.0) / s_in;
+            let v_lo = (s_out * act.eval(xr_lo)).round() as i32;
+            lo_table[i] = v_lo.clamp(-32768, 32767) as i16;
+        }
+
+        // Extrapolation slope in hardware fixed-point:
+        //   y_q = bound_val + ((x_q - bound_x) * slope_scale) >> slope_shift
+        // Using shift=13 (2^13 = 8192) when slope != 0 matches RV1126B hardware encoding
+        // (e.g. SiLU: (32767/5.7825)/(16384/5.80) * 8192 = 16434 = 0x4032).
+        let (oflow_scale, oflow_shift) = if slope_pos.abs() > 1e-9 {
+            let sc = (slope_pos * (s_out / s_in) * 8192.0).round() as i32;
+            (sc.clamp(0, 0x7fff) as u16, 13u8)
+        } else {
+            (0u16, 0u8)
+        };
+        let (uflow_scale, uflow_shift) = if slope_neg.abs() > 1e-9 {
+            let sc = (slope_neg * (s_out / s_in) * 8192.0).round() as i32;
+            (sc.clamp(0, 0x7fff) as u16, 13u8)
+        } else {
+            (0u16, 0u8)
+        };
+
+        let uflow_val = le_table[0];
+        let oflow_val = lo_table[512];
+
+        Some(Self {
+            x_max_bits: x_max.to_bits(),
+            y_max_bits: y_max.to_bits(),
+            le_table,
+            lo_table,
+            oflow_scale,
+            oflow_shift,
+            uflow_scale,
+            uflow_shift,
+            uflow_val,
+            oflow_val,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceLayout {
     /// Hardware channel-blocked format [N, C1, H, W, C2], C1 = ceil(C / c2).
@@ -120,19 +202,30 @@ pub struct CnaCoreDesc {
     pub weight_layout: WeightLayout,
     pub stride: [u32; 2],
     pub padding_same: bool,
+    pub is_deconv: bool,
     pub depthwise: bool,
     pub pointwise: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct DpuDesc {
-    pub act: ActKind,
-    pub ew_add_input: Option<SurfaceId>,
-    pub is_lut_init: bool,
-    pub is_concat: bool,
-    pub is_resize: bool,
-    pub is_fp16_to_i8: bool,
-    pub out_fp16: bool,
+pub enum DpuOp {
+    ConvPost {
+        act: ActKind,
+        lut_id: Option<LutId>,
+        out_fp16: bool,
+    },
+    Elementwise {
+        is_mul: bool,
+        input_b: SurfaceId,
+        out_fp16: bool,
+    },
+    Concat,
+    Resize,
+    LutInit {
+        lut_id: LutId,
+        sync_prev: bool,
+    },
+    Fp16ToI8,
 }
 
 #[derive(Debug, Clone)]
@@ -148,7 +241,7 @@ pub struct EngineNode {
     pub id: EngineNodeId,
     pub name: String,
     pub cna_core: Option<CnaCoreDesc>,
-    pub dpu: Option<DpuDesc>,
+    pub dpu: Option<DpuOp>,
     pub ppu: Option<PpuDesc>,
     pub inputs: Vec<SurfaceId>,
     pub outputs: Vec<SurfaceId>,
@@ -167,12 +260,97 @@ pub struct TileGroup {
 pub struct EngineGraph {
     pub surfaces: Vec<SurfaceTensor>,
     pub nodes: Vec<EngineNode>,
+    pub luts: Vec<LutSpec>,
     pub tile_groups: Vec<TileGroup>,
     pub inputs: Vec<SurfaceId>,
     pub outputs: Vec<SurfaceId>,
 }
 
 impl EngineGraph {
+    pub fn intern_lut(&mut self, spec: LutSpec) -> LutId {
+        if let Some(pos) = self.luts.iter().position(|x| x == &spec) {
+            return LutId(pos);
+        }
+        let id = LutId(self.luts.len());
+        self.luts.push(spec);
+        id
+    }
+
+    // -----------------------------------------------------------------------
+    // MLIR-style accessors, use-def queries, walkers, and in-place rewrites
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn node(&self, id: EngineNodeId) -> &EngineNode {
+        &self.nodes[id.0]
+    }
+
+    #[inline]
+    pub fn node_mut(&mut self, id: EngineNodeId) -> &mut EngineNode {
+        &mut self.nodes[id.0]
+    }
+
+    #[inline]
+    pub fn surface(&self, id: SurfaceId) -> &SurfaceTensor {
+        &self.surfaces[id.0]
+    }
+
+    #[inline]
+    pub fn surface_mut(&mut self, id: SurfaceId) -> &mut SurfaceTensor {
+        &mut self.surfaces[id.0]
+    }
+
+    #[inline]
+    pub fn lut(&self, id: LutId) -> &LutSpec {
+        &self.luts[id.0]
+    }
+
+    /// MLIR `Value::getDefiningOp` for surfaces (ignores dummy `LutInit` scratch references).
+    pub fn defining_op(&self, sid: SurfaceId) -> Option<EngineNodeId> {
+        self.nodes
+            .iter()
+            .find(|n| !matches!(n.dpu, Some(DpuOp::LutInit { .. })) && n.outputs.contains(&sid))
+            .map(|n| n.id)
+    }
+
+    /// MLIR `Value::getUsers` for surfaces (ignores dummy `LutInit` scratch references).
+    pub fn users(&self, sid: SurfaceId) -> impl Iterator<Item = EngineNodeId> + '_ {
+        self.nodes
+            .iter()
+            .filter(move |n| {
+                !matches!(n.dpu, Some(DpuOp::LutInit { .. })) && n.inputs.contains(&sid)
+            })
+            .map(|n| n.id)
+    }
+
+    /// MLIR `Operation::walk`: visits every `(EngineNodeId, &EngineNode)` in program order.
+    pub fn walk<F: FnMut(EngineNodeId, &EngineNode)>(&self, mut f: F) {
+        for n in &self.nodes {
+            f(n.id, n);
+        }
+    }
+
+    /// Visits every `(EngineNodeId, &mut EngineNode)` in program order.
+    pub fn walk_mut<F: FnMut(EngineNodeId, &mut EngineNode)>(&mut self, mut f: F) {
+        for n in &mut self.nodes {
+            let id = n.id;
+            f(id, n);
+        }
+    }
+
+    /// In-place node filter + automatic `EngineNodeId` re-indexing.
+    /// Returns `true` if any node was removed.
+    pub fn retain_nodes<F: FnMut(&mut EngineNode) -> bool>(&mut self, mut keep: F) -> bool {
+        let old_len = self.nodes.len();
+        self.nodes.retain_mut(|n| keep(n));
+        let removed = self.nodes.len() != old_len;
+        if removed {
+            for (idx, n) in self.nodes.iter_mut().enumerate() {
+                n.id = EngineNodeId(idx);
+            }
+        }
+        removed
+    }
     pub fn verify(&self, target: &TargetSpec) -> Result<()> {
         for s in &self.surfaces {
             if s.parent.is_some() && s.ch_offset % s.layout.c2() != 0 {
@@ -209,15 +387,29 @@ impl EngineGraph {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "=== Engine IR (surfaces={}, nodes={}, tile_groups={}) ===",
+            "=== Engine IR (surfaces={}, nodes={}, luts={}, tile_groups={}) ===",
             self.surfaces.len(),
             self.nodes.len(),
+            self.luts.len(),
             self.tile_groups.len()
         );
         for n in &self.nodes {
             let mut units = Vec::new();
             if n.cna_core.is_some() { units.push("CNA+CORE"); }
-            if n.dpu.is_some() { units.push("DPU"); }
+            let dpu_tag: String;
+            if let Some(dpu) = &n.dpu {
+                match dpu {
+                    DpuOp::LutInit { lut_id, sync_prev } => {
+                        dpu_tag = format!("LUT_LOAD#{}(sync={})", lut_id.0, sync_prev);
+                        units.push(&dpu_tag);
+                    }
+                    DpuOp::ConvPost { lut_id: Some(lid), .. } => {
+                        dpu_tag = format!("DPU(LUT#{})", lid.0);
+                        units.push(&dpu_tag);
+                    }
+                    _ => units.push("DPU"),
+                }
+            }
             if n.ppu.is_some() { units.push("PPU"); }
             let ins: Vec<String> = n.inputs.iter().map(|i| format!("s{}", i.0)).collect();
             let outs: Vec<String> = n

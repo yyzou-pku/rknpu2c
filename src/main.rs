@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! rknpu2c-open: Offline ONNX-to-RKNN compiler for Rockchip RKNPU.
 
 mod backend;
@@ -10,13 +11,19 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
-use crate::backend::compile::compile_graph_pure_rust;
+use crate::backend::emit::emit_rknn_v1004;
 use crate::frontend::onnx::load_onnx_to_graph;
+use crate::ir::schedule::ScheduledProgram;
+use crate::pass::arena_layout::ArenaLayoutPass;
+use crate::pass::buffer_alloc::BufferAliasPass;
 use crate::pass::canonicalize::CanonicalizePass;
 use crate::pass::fusion::ActivationFusionPass;
 use crate::pass::layout::LayoutPropagationPass;
 use crate::pass::lower_engine::lower_graph_to_engine;
-use crate::pass::{EnginePassManager, GraphPassManager};
+use crate::pass::lut_canonicalize::LutCanonicalizePass;
+use crate::pass::pack_coefs::PackCoefsPass;
+use crate::pass::task_split::TaskSplitPass;
+use crate::pass::{EnginePassManager, GraphPassManager, SchedulePassManager};
 use crate::target::TargetSpec;
 
 #[derive(Parser, Debug)]
@@ -48,7 +55,7 @@ struct Cli {
     #[arg(long)]
     input_shape: Option<String>,
 
-    /// Dump Graph IR after each pass to stderr
+    /// Dump IR after each pass to stderr
     #[arg(long)]
     dump_ir: bool,
 }
@@ -78,16 +85,29 @@ fn main() -> Result<()> {
         eprintln!("--- Initial Graph IR ---\n{}", graph.dump());
     }
 
+    // Level 1: Graph IR passes
     let mut gpm = GraphPassManager::new();
     gpm.add(CanonicalizePass);
     gpm.add(ActivationFusionPass);
     gpm.run(&mut graph, &target, cli.dump_ir)?;
 
+    // Level 2: Engine IR passes
     let mut eng = lower_graph_to_engine(&graph, &target, cli.fp16_io)?;
     let mut epm = EnginePassManager::new();
     epm.add(LayoutPropagationPass { fp16_io: cli.fp16_io });
+    epm.add(LutCanonicalizePass);
     epm.run(&mut eng, &target, cli.dump_ir)?;
 
-    compile_graph_pure_rust(&graph, &target, &cli.output, cli.fp16_io, true)?;
+    // Level 3: Schedule IR passes
+    let mut sched = ScheduledProgram::from_engine(&eng, &graph)?;
+    let mut spm = SchedulePassManager::new();
+    spm.add(PackCoefsPass { fp16_io: cli.fp16_io });
+    spm.add(BufferAliasPass);
+    spm.add(TaskSplitPass { pytorch_pad: true });
+    spm.add(ArenaLayoutPass { fp16_io: cli.fp16_io });
+    spm.run(&mut sched, &target, cli.dump_ir)?;
+
+    // Pure Backend Emit
+    emit_rknn_v1004(&sched, &target, &cli.output, cli.fp16_io)?;
     Ok(())
 }

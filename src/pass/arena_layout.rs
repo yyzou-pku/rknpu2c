@@ -1,0 +1,195 @@
+//! Mid-end pass: contiguous 4-arena DDR layout (RegCmd, Misc, Weights, Scratch)
+//! with linear-scan best-fit liveness reuse for Scratch buffers > 16 MB.
+
+use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
+use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
+use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram, ALIGN_ARENA};
+use crate::pass::SchedulePass;
+use crate::target::TargetSpec;
+use anyhow::Result;
+
+pub struct ArenaLayoutPass {
+    pub fp16_io: bool,
+}
+
+impl SchedulePass for ArenaLayoutPass {
+    fn name(&self) -> &'static str {
+        "ArenaLayout"
+    }
+
+    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
+        let num_ops = prog.ops.len();
+
+        // 1. Measure per-task packed RegCmd lengths & offsets
+        let mut total_u64: u32 = 0;
+        let dummy_addrs = RegCmdAddrs {
+            input_addr: 0,
+            input_b_addr: 0,
+            output_addr: 0,
+            weight_addr: 0,
+            bias_addr: 0,
+        };
+        for (op_i, op) in prog.ops.iter().enumerate() {
+            if op.tasks.is_empty() {
+                continue;
+            }
+            let ctx = EmitCtx {
+                luts: &prog.eng.luts,
+                fp16_io: self.fp16_io,
+                is_last_op: op_i + 1 == num_ops,
+            };
+            for task in &op.tasks {
+                let raw_u64 =
+                    emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx).len() as u32;
+                let need = if matches!(op.kind, ScheduledOpKind::Conv(_)) {
+                    raw_u64
+                } else {
+                    raw_u64 + 3
+                };
+                let packed = ((need + 1) / 2) * 2;
+                prog.task_offs.push(total_u64 * 8);
+                prog.task_packed.push(packed);
+                total_u64 += packed;
+            }
+        }
+        prog.regcmd_size = align_up((total_u64 as usize) * 8, ALIGN_ARENA) as u32;
+
+        // 2. Misc (biases / scalar BRDMA records) arena
+        let mut misc_cursor: u32 = 0;
+        for op in &mut prog.ops {
+            if let Some(bm) = &op.packed.biases {
+                let (has_bn, is_dw) = match &op.kind {
+                    ScheduledOpKind::Conv(c) => (c.bn_offset > 0, c.depthwise),
+                    _ => (false, false),
+                };
+                let msz = if has_bn {
+                    bm.len()
+                } else {
+                    let used_misc = align_up(
+                        coef_table_bytes(is_dw, op.io.output_channels as usize)
+                            + scale_table_bytes(op.io.output_channels as usize)
+                            + 64,
+                        64,
+                    ) + 64;
+                    used_misc.min(bm.len())
+                };
+                op.packed.bias_arena_off = prog.regcmd_size + misc_cursor;
+                prog.misc_slices.push((op.packed.bias_arena_off, msz));
+                misc_cursor += align_up(msz, ALIGN_ARENA) as u32;
+            }
+        }
+        prog.misc_size = align_up(misc_cursor as usize, ALIGN_ARENA) as u32;
+
+        // 3. Weights arena
+        let mut wt_cursor: u32 = 0;
+        for op in &mut prog.ops {
+            if let Some(wm) = &op.packed.weights {
+                op.packed.weight_arena_off = prog.regcmd_size + prog.misc_size + wt_cursor;
+                wt_cursor += align_up(wm.len(), ALIGN_ARENA) as u32;
+            }
+        }
+        prog.weight_size = align_up(wt_cursor as usize, ALIGN_ARENA) as u32;
+        prog.scratch_offset = prog.regcmd_size + prog.misc_size + prog.weight_size;
+
+        // 4. Scratch arena (linear-scan best-fit liveness reuse when raw > 16 MB)
+        let num_surfaces = prog.eng.surfaces.len();
+        let mut raw_scr_total: usize = 0;
+        {
+            let mut seen = vec![false; prog.scratch_bufs.len()];
+            for idx in 0..num_surfaces {
+                if let Some(buf_id) = prog.tensor_buf[idx] {
+                    if !seen[buf_id] {
+                        seen[buf_id] = true;
+                        raw_scr_total += align_up(prog.scratch_bufs[buf_id].size, ALIGN_ARENA);
+                    }
+                }
+            }
+        }
+
+        prog.internal_size = if raw_scr_total <= 16 * 1024 * 1024 {
+            let mut scr_cursor: u32 = 0;
+            for idx in 0..num_surfaces {
+                if let Some(buf_id) = prog.tensor_buf[idx] {
+                    if prog.scratch_bufs[buf_id].arena_off.is_none() {
+                        prog.scratch_bufs[buf_id].arena_off =
+                            Some(prog.scratch_offset + scr_cursor);
+                        scr_cursor +=
+                            align_up(prog.scratch_bufs[buf_id].size, ALIGN_ARENA) as u32;
+                    }
+                }
+            }
+            align_up(scr_cursor as usize, ALIGN_ARENA) as u32
+        } else {
+            let n_bufs = prog.scratch_bufs.len();
+            let mut first_use = vec![usize::MAX; n_bufs];
+            let mut last_use = vec![0usize; n_bufs];
+            let mut mark = |tidx: usize, step: usize| {
+                if let Some(bid) = prog.tensor_buf[tidx] {
+                    first_use[bid] = first_use[bid].min(step);
+                    last_use[bid] = last_use[bid].max(step);
+                }
+            };
+            for &inp in &prog.eng.inputs {
+                mark(inp.0, 0);
+            }
+            for (op_i, op) in prog.ops.iter().enumerate() {
+                match &op.kind {
+                    ScheduledOpKind::LutInit { .. } => continue,
+                    ScheduledOpKind::Concat(c) => {
+                        for &ci in &c.inputs {
+                            mark(ci, op_i);
+                        }
+                    }
+                    ScheduledOpKind::Elementwise(ew) => {
+                        mark(op.io.input_index, op_i);
+                        mark(ew.input_b_index, op_i);
+                    }
+                    _ => mark(op.io.input_index, op_i),
+                }
+                mark(op.io.output_index, op_i);
+            }
+            let end_step = prog.ops.len() + 1;
+            for &out in &prog.eng.outputs {
+                mark(out.0, end_step);
+            }
+
+            let mut order: Vec<usize> = (0..n_bufs)
+                .filter(|&bid| first_use[bid] != usize::MAX)
+                .collect();
+            order.sort_by(|&a, &b| {
+                first_use[a]
+                    .cmp(&first_use[b])
+                    .then_with(|| prog.scratch_bufs[b].size.cmp(&prog.scratch_bufs[a].size))
+            });
+
+            let mut active_allocs: Vec<(u32, u32, usize)> = Vec::new();
+            let mut peak: u32 = 0;
+            for bid in order {
+                let start_t = first_use[bid];
+                let end_t = last_use[bid];
+                let sz = align_up(prog.scratch_bufs[bid].size, ALIGN_ARENA) as u32;
+                let mut busy: Vec<(u32, u32)> = active_allocs
+                    .iter()
+                    .filter(|&&(_, _, lu)| lu >= start_t)
+                    .map(|&(off, s, _)| (off, off + s))
+                    .collect();
+                busy.sort_by_key(|&(s, _)| s);
+                let mut cand: u32 = 0;
+                for (bs, be) in busy {
+                    if cand + sz <= bs {
+                        break;
+                    }
+                    if be > cand {
+                        cand = be;
+                    }
+                }
+                prog.scratch_bufs[bid].arena_off = Some(prog.scratch_offset + cand);
+                active_allocs.push((cand, sz, end_t));
+                peak = peak.max(cand + sz);
+            }
+            align_up(peak as usize, ALIGN_ARENA) as u32
+        };
+
+        Ok(())
+    }
+}

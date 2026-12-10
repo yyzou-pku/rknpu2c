@@ -1,7 +1,7 @@
 //! Lowers canonicalized Level 1 `Graph IR` into Level 2 `Engine IR`.
 
 use crate::ir::engine::{
-    CnaCoreDesc, DpuDesc, EngineGraph, EngineNode, EngineNodeId, MemoryDomain, PpuDesc,
+    CnaCoreDesc, DpuOp, EngineGraph, EngineNode, EngineNodeId, LutSpec, MemoryDomain, PpuDesc,
     SurfaceId, SurfaceLayout, SurfaceTensor, TilePlan, WeightLayout,
 };
 use crate::ir::graph::{ActKind, DType, Graph, GraphOp, TensorId, TensorRole};
@@ -84,7 +84,6 @@ pub fn lower_graph_to_engine(
     }
 
     // Track whether any Conv+Sigmoid+Mul -> SiLU pattern exists.
-    let mut needs_silu_lut = false;
     let mut skip_nodes = vec![false; graph.nodes.len()];
 
     // Pre-scan for Conv + Sigmoid + Mul (SiLU) fusion.
@@ -110,33 +109,12 @@ pub fn lower_graph_to_engine(
                     skip_nodes[sig_id.0] = true;
                     skip_nodes[mul_id.0] = true;
                     conv_silu_out.insert(idx, graph.nodes[mul_id.0].outputs[0]);
-                    needs_silu_lut = true;
                 }
             }
         }
     }
 
-    if needs_silu_lut {
-        let eid = EngineNodeId(eg.nodes.len());
-        eg.nodes.push(EngineNode {
-            id: eid,
-            name: "lut_init_silu".to_string(),
-            cna_core: None,
-            dpu: Some(DpuDesc {
-                act: ActKind::Silu,
-                ew_add_input: None,
-                is_lut_init: true,
-                is_concat: false,
-                is_resize: false,
-                is_fp16_to_i8: false,
-                out_fp16: false,
-            }),
-            ppu: None,
-            inputs: vec![],
-            outputs: vec![],
-            tile_plan: TilePlan::Full,
-        });
-    }
+
 
     let mut is_first_conv = true;
     let last_live_idx = graph
@@ -169,17 +147,48 @@ pub fn lower_graph_to_engine(
                 let y_sid = tid_to_sid[&y_tid];
 
                 let w_shape = &graph.tensors[n.inputs[1].0].shape;
-                let is_dw = *group > 1 && *group as usize == w_shape[0] && w_shape[1] == 1;
+                let in_c = eg.surfaces[x_sid.0].dims_nhwc[3];
+                let out_c = eg.surfaces[y_sid.0].dims_nhwc[3];
+                let is_dw = *group > 1
+                    && *group as usize == w_shape[0]
+                    && w_shape[1] == 1
+                    && in_c > 1
+                    && out_c > 1;
                 let is_pw = !is_dw && w_shape[2] == 1 && w_shape[3] == 1;
                 let final_act = if conv_silu_out.contains_key(&idx) {
                     ActKind::Silu
                 } else {
                     *act
                 };
+                let conv_lut_id = LutSpec::from_act(final_act).map(|spec| {
+                    let lid = eg.intern_lut(spec);
+                    let lut_eid = EngineNodeId(eg.nodes.len());
+                    eg.nodes.push(EngineNode {
+                        id: lut_eid,
+                        name: format!("{}_lut_load", n.name),
+                        cna_core: None,
+                        dpu: Some(DpuOp::LutInit {
+                            lut_id: lid,
+                            sync_prev: true,
+                        }),
+                        ppu: None,
+                        inputs: vec![y_sid],
+                        outputs: vec![y_sid],
+                        tile_plan: TilePlan::Full,
+                    });
+                    lid
+                });
 
                 // Handle --fp16-io on first conv with 1-channel input: insert FP16->I8 DPU conversion
                 // right after 1-ch FP16 first conv (matching rkt_ml.cpp).
-                let fc_fp16_1ch = fp16_io && is_first_conv && eg.surfaces[x_sid.0].dims_nhwc[3] == 1;
+                let fc_fp16_1ch = fp16_io
+                    && is_first_conv
+                    && !is_dw
+                    && in_c == 1
+                    && w_shape[2] == 3
+                    && w_shape[3] == 3
+                    && stride[0] == 2
+                    && stride[1] == 2;
                 let weight_layout = if fc_fp16_1ch {
                     WeightLayout::CbufFirstConvFp16
                 } else if is_dw {
@@ -208,16 +217,13 @@ pub fn lower_graph_to_engine(
                             weight_layout,
                             stride: *stride,
                             padding_same: pads.iter().any(|&p| p != 0),
+                            is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
                         }),
-                        dpu: Some(DpuDesc {
+                        dpu: Some(DpuOp::ConvPost {
                             act: final_act,
-                            ew_add_input: None,
-                            is_lut_init: false,
-                            is_concat: false,
-                            is_resize: false,
-                            is_fp16_to_i8: false,
+                            lut_id: conv_lut_id,
                             out_fp16: true,
                         }),
                         ppu: None,
@@ -231,15 +237,7 @@ pub fn lower_graph_to_engine(
                         id: cvt_eid,
                         name: format!("{}_fp16_to_i8", n.name),
                         cna_core: None,
-                        dpu: Some(DpuDesc {
-                            act: ActKind::None,
-                            ew_add_input: None,
-                            is_lut_init: false,
-                            is_concat: false,
-                            is_resize: false,
-                            is_fp16_to_i8: true,
-                            out_fp16: false,
-                        }),
+                        dpu: Some(DpuOp::Fp16ToI8),
                         ppu: None,
                         inputs: vec![mid_sid],
                         outputs: vec![y_sid],
@@ -256,16 +254,13 @@ pub fn lower_graph_to_engine(
                             weight_layout,
                             stride: *stride,
                             padding_same: pads.iter().any(|&p| p != 0),
+                            is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
                         }),
-                        dpu: Some(DpuDesc {
+                        dpu: Some(DpuOp::ConvPost {
                             act: final_act,
-                            ew_add_input: None,
-                            is_lut_init: false,
-                            is_concat: false,
-                            is_resize: false,
-                            is_fp16_to_i8: false,
+                            lut_id: conv_lut_id,
                             out_fp16: fp16_io && is_last,
                         }),
                         ppu: None,
@@ -285,13 +280,9 @@ pub fn lower_graph_to_engine(
                     id: eid,
                     name: n.name.clone(),
                     cna_core: None,
-                    dpu: Some(DpuDesc {
-                        act: ActKind::None,
-                        ew_add_input: Some(b),
-                        is_lut_init: false,
-                        is_concat: false,
-                        is_resize: false,
-                        is_fp16_to_i8: false,
+                    dpu: Some(DpuOp::Elementwise {
+                        is_mul: false,
+                        input_b: b,
                         out_fp16: fp16_io && is_last,
                     }),
                     ppu: None,
@@ -332,15 +323,7 @@ pub fn lower_graph_to_engine(
                     id: eid,
                     name: n.name.clone(),
                     cna_core: None,
-                    dpu: Some(DpuDesc {
-                        act: ActKind::None,
-                        ew_add_input: None,
-                        is_lut_init: false,
-                        is_concat: true,
-                        is_resize: false,
-                        is_fp16_to_i8: false,
-                        out_fp16: false,
-                    }),
+                    dpu: Some(DpuOp::Concat),
                     ppu: None,
                     inputs: ins,
                     outputs: vec![y],
@@ -355,15 +338,7 @@ pub fn lower_graph_to_engine(
                     id: eid,
                     name: n.name.clone(),
                     cna_core: None,
-                    dpu: Some(DpuDesc {
-                        act: ActKind::None,
-                        ew_add_input: None,
-                        is_lut_init: false,
-                        is_concat: false,
-                        is_resize: true,
-                        is_fp16_to_i8: false,
-                        out_fp16: false,
-                    }),
+                    dpu: Some(DpuOp::Resize),
                     ppu: None,
                     inputs: vec![x],
                     outputs: vec![y],
@@ -380,6 +355,24 @@ pub fn lower_graph_to_engine(
                 let w_sid = tid_to_sid[&n.inputs[1]];
                 let b_sid = tid_to_sid[&n.inputs[2]];
                 let y_sid = tid_to_sid[&n.outputs[0]];
+                let deconv_lut_id = LutSpec::from_act(*act).map(|spec| {
+                    let lid = eg.intern_lut(spec);
+                    let lut_eid = EngineNodeId(eg.nodes.len());
+                    eg.nodes.push(EngineNode {
+                        id: lut_eid,
+                        name: format!("{}_lut_load", n.name),
+                        cna_core: None,
+                        dpu: Some(DpuOp::LutInit {
+                            lut_id: lid,
+                            sync_prev: true,
+                        }),
+                        ppu: None,
+                        inputs: vec![y_sid],
+                        outputs: vec![y_sid],
+                        tile_plan: TilePlan::Full,
+                    });
+                    lid
+                });
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,
@@ -390,16 +383,13 @@ pub fn lower_graph_to_engine(
                         weight_layout: WeightLayout::CbufStandard,
                         stride: *stride,
                         padding_same: pads.iter().any(|&p| p != 0),
+                        is_deconv: true,
                         depthwise: false,
                         pointwise: false,
                     }),
-                    dpu: Some(DpuDesc {
+                    dpu: Some(DpuOp::ConvPost {
                         act: *act,
-                        ew_add_input: None,
-                        is_lut_init: false,
-                        is_concat: false,
-                        is_resize: false,
-                        is_fp16_to_i8: false,
+                        lut_id: deconv_lut_id,
                         out_fp16: fp16_io && is_last,
                     }),
                     ppu: None,
@@ -417,13 +407,9 @@ pub fn lower_graph_to_engine(
                     id: eid,
                     name: n.name.clone(),
                     cna_core: None,
-                    dpu: Some(DpuDesc {
-                        act: ActKind::None,
-                        ew_add_input: Some(b),
-                        is_lut_init: false,
-                        is_concat: false,
-                        is_resize: false,
-                        is_fp16_to_i8: false,
+                    dpu: Some(DpuOp::Elementwise {
+                        is_mul: true,
+                        input_b: b,
                         out_fp16: fp16_io && is_last,
                     }),
                     ppu: None,

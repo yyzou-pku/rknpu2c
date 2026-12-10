@@ -2,6 +2,8 @@
 //!
 //! Consumes native ONNX `[OC, IC_per_group, KH, KW]` weight buffers directly (zero transpose).
 
+use half::f16;
+
 const FEATURE_ATOMIC_SIZE: usize = 16;
 const WEIGHT_ATOMIC_SIZE: usize = 32;
 
@@ -23,42 +25,6 @@ pub fn coef_table_bytes(depthwise: bool, output_channels: usize) -> usize {
 #[inline]
 pub fn scale_table_bytes(output_channels: usize) -> usize {
     align_up(output_channels, 8) * 2
-}
-
-/// IEEE-754 float32 -> float16 (round-to-nearest-even), matching hardware and Mesa.
-pub fn f32_to_f16(val: f32) -> u16 {
-    let u = val.to_bits();
-    let sign = (u >> 16) & 0x8000;
-    let exp = ((u >> 23) & 0xff) as i32 - 127 + 15;
-    let mut mant = u & 0x007f_ffff;
-    if exp <= 0 {
-        if exp < -10 {
-            return sign as u16;
-        }
-        mant |= 0x0080_0000;
-        let shift = (14 - exp) as u32;
-        let lsb = (mant >> shift) & 1;
-        let round_bias = (1u32 << (shift - 1)) - 1 + lsb;
-        return (sign | ((mant + round_bias) >> shift)) as u16;
-    } else if exp == 0xff - 127 + 15 {
-        if mant == 0 {
-            return (sign | 0x7c00) as u16;
-        }
-        return (sign | 0x7c00 | (mant >> 13) | 1) as u16;
-    } else if exp >= 31 {
-        return (sign | 0x7c00) as u16;
-    }
-    let lsb = (mant >> 13) & 1;
-    mant += 0x0000_0fff + lsb;
-    let mut exp_u = exp as u32;
-    if (mant & 0x0080_0000) != 0 {
-        mant = 0;
-        exp_u += 1;
-        if exp_u >= 31 {
-            return (sign | 0x7c00) as u16;
-        }
-    }
-    (sign | (exp_u << 10) | (mant >> 13)) as u16
 }
 
 pub struct ConvCoefParams<'a> {
@@ -138,7 +104,7 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
                         0.0f32
                     };
                     let idx = ((ky * p.kw + kx) * oc_pad + oc) * 4;
-                    let h = f32_to_f16(v).to_le_bytes();
+                    let h = f16::from_f32(v).to_le_bytes();
                     out[idx * 2] = h[0];
                     out[idx * 2 + 1] = h[1];
                 }
@@ -385,7 +351,7 @@ pub fn pack_biases_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     for oc in 0..sc_n {
         let src = oc.min(p.out_ch - 1);
         let w = if !p.wt_scales.is_empty() { p.wt_scales[src] } else { p.wt_scale };
-        let h = f32_to_f16(w).to_le_bytes();
+        let h = f16::from_f32(w).to_le_bytes();
         let off = table_bytes + oc * 2;
         b8[off] = h[0];
         b8[off + 1] = h[1];

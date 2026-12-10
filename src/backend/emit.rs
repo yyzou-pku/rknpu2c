@@ -1,0 +1,230 @@
+//! Pure backend codegen emitter: serializes a fully scheduled `ScheduledProgram`
+//! into chained 64-bit RegCmd streams, 40-byte task descriptors, contiguous Misc/Weights
+//! arenas, I/O FFI metadata, and writes the final RKNN v1004 binary container.
+
+use crate::backend::coefs::align_up;
+use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
+use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi};
+use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
+use crate::ir::graph::{GraphOp, TensorRole};
+use crate::ir::schedule::{tensor_scale_zp, ScheduledOpKind, ScheduledProgram, ALIGN_ARENA};
+use crate::target::{SocKind, TargetSpec};
+use anyhow::{bail, Result};
+use std::path::Path;
+
+pub fn emit_rknn_v1004(
+    prog: &ScheduledProgram<'_>,
+    target: &TargetSpec,
+    out_rknn: &Path,
+    fp16_io: bool,
+) -> Result<()> {
+    if !matches!(target.soc, SocKind::Rv1126b | SocKind::Rk3576) {
+        bail!(
+            "Pure Rust backend currently targets RKNPU F2/F3 (rv1126b, rk3576); got {}",
+            target.name
+        );
+    }
+
+    let total_tasks = prog.task_packed.len();
+    let num_ops = prog.ops.len();
+    let mut regcmd_buf = vec![0u8; prog.regcmd_size as usize];
+    let task_size = align_up(total_tasks * 40, ALIGN_ARENA);
+    let mut tasks_buf = vec![0u8; task_size];
+
+    let mut g = 0usize;
+    for (op_i, op) in prog.ops.iter().enumerate() {
+        if op.tasks.is_empty() {
+            continue;
+        }
+        let ctx = EmitCtx {
+            luts: &prog.eng.luts,
+            fp16_io,
+            is_last_op: op_i + 1 == num_ops,
+        };
+        let input_b_addr = match &op.kind {
+            ScheduledOpKind::Elementwise(ew) => prog.tensor_addr(ew.input_b_index),
+            _ => 0,
+        };
+        let addrs = RegCmdAddrs {
+            input_addr: prog.tensor_addr(op.io.input_index),
+            input_b_addr,
+            output_addr: prog.tensor_addr(op.io.output_index),
+            weight_addr: op.packed.weight_arena_off,
+            bias_addr: op.packed.bias_arena_off,
+        };
+        let en_mask: u32 = match &op.kind {
+            ScheduledOpKind::MaxPool(_) => 0x60,
+            ScheduledOpKind::Conv(_) => 0x1d,
+            _ => 0x18,
+        };
+        let imask: u32 = if matches!(op.kind, ScheduledOpKind::MaxPool(_)) {
+            0xC00
+        } else {
+            0x300
+        };
+
+        for task in &op.tasks {
+            let task_addrs = if let ScheduledOpKind::Concat(c) = &op.kind {
+                RegCmdAddrs {
+                    input_addr: prog.tensor_addr(c.inputs[task.num as usize]),
+                    ..addrs
+                }
+            } else {
+                addrs
+            };
+            let mut regs = emit_regcmd_f3(&op.io, &op.kind, task, &task_addrs, &ctx);
+            let raw_u64 = regs.len();
+            let packed = prog.task_packed[g] as usize;
+            regs.resize(packed, 0);
+
+            let next_addr: u32 = if g + 1 < total_tasks {
+                prog.task_offs[g + 1]
+            } else {
+                0
+            };
+            let next_amt: u32 = if g + 1 < total_tasks {
+                prog.task_packed[g + 1] / 2 - 1
+            } else {
+                0
+            };
+
+            for e in 0..raw_u64 {
+                let etgt = ((regs[e] >> 48) & 0xffff) as u16;
+                let ereg = (regs[e] & 0xffff) as u16;
+                let is_open = (etgt == 0x81 && ereg == 0x08)
+                    || ereg == 0x1008
+                    || ereg == 0x3008
+                    || ereg == 0x4008
+                    || ereg == 0x5008;
+                if !is_open {
+                    continue;
+                }
+                if e + 3 < packed {
+                    regs[e] = (0x0101u64 << 48) | ((next_addr as u64) << 16) | 0x0010;
+                    regs[e + 1] = (0x0101u64 << 48) | ((next_amt as u64) << 16) | 0x0014;
+                    regs[e + 2] = 0x0041u64 << 48;
+                    regs[e + 3] = (0x0081u64 << 48) | ((en_mask as u64) << 16) | 0x0008;
+                }
+                break;
+            }
+
+            let dst_off = prog.task_offs[g] as usize;
+            for (k, &w) in regs.iter().enumerate() {
+                regcmd_buf[dst_off + k * 8..dst_off + k * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+
+            let td = &mut tasks_buf[g * 40..(g + 1) * 40];
+            let regcfg_amount = if packed > 4 { (packed - 4) as u32 } else { packed as u32 };
+            td[0..4].copy_from_slice(&0u32.to_le_bytes());
+            td[4..8].copy_from_slice(&((op_i + 1) as u32).to_le_bytes());
+            td[8..12].copy_from_slice(&en_mask.to_le_bytes());
+            td[12..16].copy_from_slice(&imask.to_le_bytes());
+            td[16..20].copy_from_slice(&0x1FFFFu32.to_le_bytes());
+            td[20..24].copy_from_slice(&0u32.to_le_bytes());
+            td[24..28].copy_from_slice(&regcfg_amount.to_le_bytes());
+            td[28..32].copy_from_slice(&0u32.to_le_bytes());
+            td[32..40].copy_from_slice(&(prog.task_offs[g] as u64).to_le_bytes());
+            g += 1;
+        }
+    }
+
+    // Assemble contiguous Misc and Weights buffers
+    let mut misc_buf = vec![0u8; (prog.misc_size as usize).max(64)];
+    let mut m_idx = 0usize;
+    for op in &prog.ops {
+        if let Some(bm) = &op.packed.biases {
+            let (arena_off, msz) = prog.misc_slices[m_idx];
+            let dst_off = (arena_off - prog.regcmd_size) as usize;
+            misc_buf[dst_off..dst_off + msz].copy_from_slice(&bm[..msz]);
+            m_idx += 1;
+        }
+    }
+    let misc_slice = &misc_buf[..prog.misc_size as usize];
+
+    let mut wt_buf = vec![0u8; (prog.weight_size as usize).max(64)];
+    for op in &prog.ops {
+        if let Some(wm) = &op.packed.weights {
+            let dst_off = (op.packed.weight_arena_off - prog.regcmd_size - prog.misc_size) as usize;
+            wt_buf[dst_off..dst_off + wm.len()].copy_from_slice(wm);
+        }
+    }
+    let wt_slice = &wt_buf[..prog.weight_size as usize];
+
+    // Build I/O metadata list (external inputs and outputs in graph tensor order)
+    let mut is_produced = vec![false; prog.graph.tensors.len()];
+    let mut is_consumed = vec![false; prog.graph.tensors.len()];
+    for node in prog.graph.live_nodes() {
+        for &inp in &node.inputs {
+            if prog.graph.tensor(inp).role != TensorRole::Constant {
+                is_consumed[inp.0] = true;
+            }
+        }
+        if matches!(node.op, GraphOp::Conv { .. }) {
+            is_consumed[node.inputs[0].0] = true;
+        }
+        is_produced[node.outputs[0].0] = true;
+    }
+
+    let mut io_list: Vec<RknnIoFfi> = Vec::new();
+    for idx in 0..prog.graph.tensors.len() {
+        let is_in = is_consumed[idx] && !is_produced[idx];
+        let is_out = is_produced[idx] && !is_consumed[idx];
+        if !is_in && !is_out {
+            continue;
+        }
+        let s = &prog.eng.surfaces[idx];
+        let dims = s.dims_nhwc;
+        let (scale, zp) = tensor_scale_zp(&s.quant);
+        let is_tight_rgb = is_in
+            && prog.ops.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    ScheduledOpKind::Conv(c)
+                        if !c.is_deconv
+                            && !c.depthwise
+                            && op.io.input_channels == 3
+                            && c.weights_width == 4
+                            && c.weights_height == 4
+                            && c.stride_x == 4
+                            && c.stride_y == 4
+                            && op.io.input_index == idx
+                )
+            });
+        let abs_off = prog.tensor_addr(idx);
+        let scratch_off = abs_off - prog.scratch_offset;
+        let byte_size = if is_tight_rgb {
+            dims[1] * dims[2] * 3
+        } else {
+            let c1 = dims[3].div_ceil(FEATURE_ATOMIC_SIZE);
+            c1 * dims[1] * dims[2] * FEATURE_ATOMIC_SIZE
+        };
+        io_list.push(RknnIoFfi {
+            dims,
+            scale,
+            zero_point: zp,
+            is_signed: i32::from(s.dtype.is_signed()),
+            is_input: i32::from(is_in),
+            is_tight_rgb: i32::from(is_tight_rgb),
+            scratch_off,
+            byte_size,
+        });
+    }
+
+    let in_name = prog.graph.tensor(prog.graph.inputs[0]).name.as_str();
+    let out_name = prog.graph.tensor(prog.graph.outputs[0]).name.as_str();
+
+    write_rknn_v1004(
+        out_rknn,
+        &tasks_buf,
+        total_tasks as u32,
+        &regcmd_buf,
+        misc_slice,
+        wt_slice,
+        prog.internal_size,
+        &io_list,
+        fp16_io,
+        in_name,
+        out_name,
+    )?;
+    Ok(())
+}
