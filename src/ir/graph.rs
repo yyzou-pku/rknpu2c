@@ -78,6 +78,8 @@ pub enum ActKind {
     Recip { x_max_bits: u32, factor_bits: u32 },
     /// Inverse square root for LayerNorm: 1 / sqrt(max(x, 0) + eps) over [0, x_max] -> [0, y_max].
     Rsqrt { x_max_bits: u32, y_max_bits: u32, eps_bits: u32 },
+    /// High-range square excess `max(x^2 - thresh, 0)` LUT for split-range LayerNorm variance.
+    SquareExcess { x_max_bits: u32, thresh_bits: u32, y_max_bits: u32 },
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -134,6 +136,15 @@ impl ActKind {
         }
     }
 
+    #[inline]
+    pub fn square_excess(x_max: f32, thresh: f32, y_max: f32) -> Self {
+        Self::SquareExcess {
+            x_max_bits: x_max.to_bits(),
+            thresh_bits: thresh.to_bits(),
+            y_max_bits: y_max.to_bits(),
+        }
+    }
+
     pub fn eval(self, x: f64) -> f64 {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
@@ -177,6 +188,15 @@ impl ActKind {
                 let eps = (f32::from_bits(eps_bits) as f64).max(1e-12);
                 (1.0 / (x.max(0.0) + eps).sqrt()).min(ym)
             }
+            ActKind::SquareExcess {
+                thresh_bits,
+                y_max_bits,
+                ..
+            } => {
+                let th = f32::from_bits(thresh_bits) as f64;
+                let ym = f32::from_bits(y_max_bits) as f64;
+                (x * x - th).max(0.0).min(ym)
+            }
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
         }
@@ -214,6 +234,15 @@ impl ActKind {
                 Some((xm, 1.0, 0.0, 0.0))
             }
             ActKind::Rsqrt {
+                x_max_bits,
+                y_max_bits,
+                ..
+            } => {
+                let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1.0);
+                Some((xm, ym, 0.0, 0.0))
+            }
+            ActKind::SquareExcess {
                 x_max_bits,
                 y_max_bits,
                 ..

@@ -135,72 +135,311 @@ impl GraphPass for CanonicalizePass {
                             dead: false,
                         });
 
-                        // 3. sq = Mul(xc, xc)
-                        let sq_tid = graph.add_tensor(
-                            format!("{}_ln_sq", n.name),
-                            x_sh.clone(),
-                            x_dtype,
-                            sq_quant,
-                            TensorRole::Intermediate,
-                            None,
-                        );
-                        new_nodes.push(GraphNode {
-                            id: NodeId(new_nodes.len()),
-                            name: format!("{}_ln_sq", n.name),
-                            op: GraphOp::Mul,
-                            inputs: vec![xc_tid, xc_tid],
-                            outputs: vec![sq_tid],
-                            dead: false,
-                        });
-
-                        // 4. inv_std = Conv1x1(sq, 1/C, act=Rsqrt{eps})
-                        let mean_ws = 1.0f32 / (127.0 * c_dim as f32);
-                        let vw_tid = graph.add_tensor(
-                            format!("{}_ln_var_w", n.name),
-                            vec![1, c_dim, 1, 1],
-                            DType::Int8,
-                            QuantParam::PerChannel {
-                                axis: 0,
-                                scales: vec![mean_ws],
-                                zps: vec![0],
-                            },
-                            TensorRole::Constant,
-                            Some(vec![127i8 as u8; c_dim]),
-                        );
-                        let vb_tid = graph.add_tensor(
-                            format!("{}_ln_var_b", n.name),
-                            vec![1],
-                            DType::Int32,
-                            QuantParam::PerChannel {
-                                axis: 0,
-                                scales: vec![sq_sc * mean_ws],
-                                zps: vec![0],
-                            },
-                            TensorRole::Constant,
-                            Some(vec![0u8; 4]),
-                        );
+                        // 3 & 4. Compute inv_std = 1 / sqrt(mean(xc^2) + eps).
+                        // When `sq_max > 64` (Transformer outlier channels, e.g. xc = -34 -> xc^2 = 1156),
+                        // a single INT8 `sq` tensor would quantize all normal channels (xc^2 < 5) to zero!
+                        // Split `xc^2 = min(xc^2, T) + max(xc^2 - T, 0)` into low-range (`Mul` saturated at T)
+                        // and high-range (`DWConv + SquareExcess` LUT), average each via 1x1 Conv, add the
+                        // two 1-channel variance streams, and apply `Rsqrt` LUT.
                         let inv_tid = graph.add_tensor(
                             format!("{}_ln_inv", n.name),
-                            one_sh,
+                            one_sh.clone(),
                             x_dtype,
                             inv_quant,
                             TensorRole::Intermediate,
                             None,
                         );
-                        new_nodes.push(GraphNode {
-                            id: NodeId(new_nodes.len()),
-                            name: format!("{}_ln_inv", n.name),
-                            op: GraphOp::Conv {
-                                stride: [1, 1],
-                                pads: [0, 0, 0, 0],
-                                group: 1,
-                                dilation: [1, 1],
-                                act: ActKind::rsqrt(rsqrt_x_max, rsqrt_y_max, eps),
-                            },
-                            inputs: vec![sq_tid, vw_tid, vb_tid],
-                            outputs: vec![inv_tid],
-                            dead: false,
-                        });
+                        let mean_ws = 1.0f32 / (127.0 * c_dim as f32);
+                        if sq_max > 64.0 {
+                            let thresh = (sq_max / 64.0).max(1.0);
+                            let sq_lo_sc = thresh / 255.0;
+                            let sq_lo_q = QuantParam::PerTensor {
+                                scale: sq_lo_sc,
+                                zp: -128,
+                            };
+                            let sq_lo_tid = graph.add_tensor(
+                                format!("{}_ln_sq_lo", n.name),
+                                x_sh.clone(),
+                                x_dtype,
+                                sq_lo_q,
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_sq_lo", n.name),
+                                op: GraphOp::Mul,
+                                inputs: vec![xc_tid, xc_tid],
+                                outputs: vec![sq_lo_tid],
+                                dead: false,
+                            });
+
+                            let vw_lo_tid = graph.add_tensor(
+                                format!("{}_ln_vlo_w", n.name),
+                                vec![1, c_dim, 1, 1],
+                                DType::Int8,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![mean_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![127i8 as u8; c_dim]),
+                            );
+                            let vb_lo_tid = graph.add_tensor(
+                                format!("{}_ln_vlo_b", n.name),
+                                vec![1],
+                                DType::Int32,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![sq_lo_sc * mean_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![0u8; 4]),
+                            );
+                            let var_lo_tid = graph.add_tensor(
+                                format!("{}_ln_var_lo", n.name),
+                                one_sh.clone(),
+                                x_dtype,
+                                QuantParam::PerTensor {
+                                    scale: thresh / 255.0,
+                                    zp: -128,
+                                },
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_var_lo", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::None,
+                                },
+                                inputs: vec![sq_lo_tid, vw_lo_tid, vb_lo_tid],
+                                outputs: vec![var_lo_tid],
+                                dead: false,
+                            });
+
+                            // High-range sq_hi = max(xc^2 - T, 0) via 1x1 DWConv + SquareExcess LUT
+                            let id_ws = 1.0f32 / 127.0;
+                            let hi_w_tid = graph.add_tensor(
+                                format!("{}_ln_sqhi_w", n.name),
+                                vec![c_dim, 1, 1, 1],
+                                DType::Int8,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![id_ws; c_dim],
+                                    zps: vec![0; c_dim],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![127i8 as u8; c_dim]),
+                            );
+                            let hi_b_tid = graph.add_tensor(
+                                format!("{}_ln_sqhi_b", n.name),
+                                vec![c_dim],
+                                DType::Int32,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![xc_sc * id_ws; c_dim],
+                                    zps: vec![0; c_dim],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![0u8; c_dim * 4]),
+                            );
+                            let sq_hi_tid = graph.add_tensor(
+                                format!("{}_ln_sq_hi", n.name),
+                                x_sh.clone(),
+                                x_dtype,
+                                sq_quant,
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_sq_hi", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: c_dim as u32,
+                                    dilation: [1, 1],
+                                    act: ActKind::square_excess(xc_max, thresh, sq_max),
+                                },
+                                inputs: vec![xc_tid, hi_w_tid, hi_b_tid],
+                                outputs: vec![sq_hi_tid],
+                                dead: false,
+                            });
+
+                            let vw_hi_tid = graph.add_tensor(
+                                format!("{}_ln_vhi_w", n.name),
+                                vec![1, c_dim, 1, 1],
+                                DType::Int8,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![mean_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![127i8 as u8; c_dim]),
+                            );
+                            let vb_hi_tid = graph.add_tensor(
+                                format!("{}_ln_vhi_b", n.name),
+                                vec![1],
+                                DType::Int32,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![sq_sc * mean_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![0u8; 4]),
+                            );
+                            let var_hi_tid = graph.add_tensor(
+                                format!("{}_ln_var_hi", n.name),
+                                one_sh.clone(),
+                                x_dtype,
+                                QuantParam::PerTensor {
+                                    scale: rsqrt_x_max / 255.0,
+                                    zp: -128,
+                                },
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_var_hi", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::None,
+                                },
+                                inputs: vec![sq_hi_tid, vw_hi_tid, vb_hi_tid],
+                                outputs: vec![var_hi_tid],
+                                dead: false,
+                            });
+
+                            let var_sc = rsqrt_x_max / 255.0;
+                            let var_tid = graph.add_tensor(
+                                format!("{}_ln_var", n.name),
+                                one_sh.clone(),
+                                x_dtype,
+                                QuantParam::PerTensor {
+                                    scale: var_sc,
+                                    zp: -128,
+                                },
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_var", n.name),
+                                op: GraphOp::Add,
+                                inputs: vec![var_hi_tid, var_lo_tid],
+                                outputs: vec![var_tid],
+                                dead: false,
+                            });
+
+                            let rs_w_tid = graph.add_tensor(
+                                format!("{}_ln_rs_w", n.name),
+                                vec![1, 1, 1, 1],
+                                DType::Int8,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![id_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![127i8 as u8]),
+                            );
+                            let rs_b_tid = graph.add_tensor(
+                                format!("{}_ln_rs_b", n.name),
+                                vec![1],
+                                DType::Int32,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![var_sc * id_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![0u8; 4]),
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_inv", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::rsqrt(rsqrt_x_max, rsqrt_y_max, eps),
+                                },
+                                inputs: vec![var_tid, rs_w_tid, rs_b_tid],
+                                outputs: vec![inv_tid],
+                                dead: false,
+                            });
+                        } else {
+                            // Small-range LayerNorm: single INT8 sq = Mul(xc, xc) suffices.
+                            let sq_tid = graph.add_tensor(
+                                format!("{}_ln_sq", n.name),
+                                x_sh.clone(),
+                                x_dtype,
+                                sq_quant,
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_sq", n.name),
+                                op: GraphOp::Mul,
+                                inputs: vec![xc_tid, xc_tid],
+                                outputs: vec![sq_tid],
+                                dead: false,
+                            });
+
+                            let vw_tid = graph.add_tensor(
+                                format!("{}_ln_var_w", n.name),
+                                vec![1, c_dim, 1, 1],
+                                DType::Int8,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![mean_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![127i8 as u8; c_dim]),
+                            );
+                            let vb_tid = graph.add_tensor(
+                                format!("{}_ln_var_b", n.name),
+                                vec![1],
+                                DType::Int32,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![sq_sc * mean_ws],
+                                    zps: vec![0],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![0u8; 4]),
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_ln_inv", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::rsqrt(rsqrt_x_max, rsqrt_y_max, eps),
+                                },
+                                inputs: vec![sq_tid, vw_tid, vb_tid],
+                                outputs: vec![inv_tid],
+                                dead: false,
+                            });
+                        }
 
                         // 5. norm = Mul(xc, inv_std)
                         let norm_tid = graph.add_tensor(

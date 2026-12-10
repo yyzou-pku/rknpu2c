@@ -62,6 +62,7 @@ pub fn emit_rknn_v1004(
                     ActKind::Exp => format!("{base}+Exp"),
                     ActKind::Recip { .. } => format!("{base}+Recip"),
                     ActKind::Rsqrt { .. } => format!("{base}+Rsqrt"),
+                    ActKind::SquareExcess { .. } => format!("{base}+SqExcess"),
                 };
                 if c.ew_add.is_some() {
                     s.push_str("+Add");
