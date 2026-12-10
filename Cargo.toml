@@ -1,0 +1,14 @@
+[package]
+name = "rknpu2c-open"
+version = "0.1.0"
+edition = "2021"
+description = "Offline ONNX-to-RKNN compiler for Rockchip RKNPU (RV1126B / RK3576 / RK3588)"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+prost = "0.13"
+pyo3 = { version = "0.22", features = ["auto-initialize"] }
+
+[build-dependencies]
+prost-build = "0.13"
