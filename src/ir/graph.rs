@@ -76,6 +76,8 @@ pub enum ActKind {
     Exp,
     /// Reciprocal for Softmax normalization: 1 / max(x * factor, 1) over [0, x_max] -> [0, 1].
     Recip { x_max_bits: u32, factor_bits: u32 },
+    /// Inverse square root for LayerNorm: 1 / sqrt(max(x, 0) + eps) over [0, x_max] -> [0, y_max].
+    Rsqrt { x_max_bits: u32, y_max_bits: u32, eps_bits: u32 },
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -123,6 +125,15 @@ impl ActKind {
         }
     }
 
+    #[inline]
+    pub fn rsqrt(x_max: f32, y_max: f32, eps: f32) -> Self {
+        Self::Rsqrt {
+            x_max_bits: x_max.to_bits(),
+            y_max_bits: y_max.to_bits(),
+            eps_bits: eps.to_bits(),
+        }
+    }
+
     pub fn eval(self, x: f64) -> f64 {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
@@ -156,6 +167,15 @@ impl ActKind {
             } => {
                 let f = f32::from_bits(factor_bits) as f64;
                 1.0 / (x * f).max(1.0)
+            }
+            ActKind::Rsqrt {
+                y_max_bits,
+                eps_bits,
+                ..
+            } => {
+                let ym = f32::from_bits(y_max_bits) as f64;
+                let eps = (f32::from_bits(eps_bits) as f64).max(1e-12);
+                (1.0 / (x.max(0.0) + eps).sqrt()).min(ym)
             }
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
@@ -192,6 +212,15 @@ impl ActKind {
             ActKind::Recip { x_max_bits, .. } => {
                 let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
                 Some((xm, 1.0, 0.0, 0.0))
+            }
+            ActKind::Rsqrt {
+                x_max_bits,
+                y_max_bits,
+                ..
+            } => {
+                let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1.0);
+                Some((xm, ym, 0.0, 0.0))
             }
             ActKind::None | ActKind::Relu => None,
         }
@@ -258,6 +287,10 @@ pub enum GraphOp {
     ReduceMax {
         axis: i32,
     },
+    /// Channel-axis LayerNorm: inputs = [x, gamma_const, beta_const], output = [y].
+    LayerNorm {
+        eps: f32,
+    },
     ConvTranspose {
         stride: [u32; 2],
         pads: [u32; 4],
@@ -313,6 +346,7 @@ pub enum GraphOp {
     BlockTranspose4x4 {
         in_ch_offset: u32,
         b_blocks: u32,
+        in_h_rows: u32,
     },
     /// DPU hardware atom-level transpose: swaps `[s_in surfaces, p_in pixels, 16]` -> `[p_in surfaces, s_in pixels, 16]`,
     /// writing each input branch `k` at pixel offset `dst_pix_offs[k]` within `dst_surf_atoms` per surface.

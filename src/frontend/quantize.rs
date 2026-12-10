@@ -1235,6 +1235,91 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                         }
                     }
                 }
+                // Also keep scalar Mul feeding into dynamic MatMul (directly or via Reshape),
+                // e.g. SVTR `Mul(Q, 1/sqrt(d_k)) -> Reshape -> MatMul(Q, K^T)`.
+                if n.input.len() >= 2
+                    && !init_map.contains_key(&n.input[0])
+                    && !init_map.contains_key(&n.input[1])
+                {
+                    for inp in &n.input[..2] {
+                        let mut cur = inp.as_str();
+                        for _ in 0..3 {
+                            if let Some(&pi) = prod_of.get(cur) {
+                                let pop = orig_nodes[pi].op_type();
+                                if pop == "Mul" {
+                                    gelu_protected_nodes.insert(pi);
+                                    break;
+                                } else if matches!(
+                                    pop,
+                                    "Reshape" | "Transpose" | "Squeeze" | "Unsqueeze"
+                                ) {
+                                    cur = orig_nodes[pi]
+                                        .input
+                                        .first()
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("");
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if n.op_type() == "Sqrt" {
+                // Protect standard 9-node LayerNorm subgraphs:
+                //   ReduceMean -> Sub -> Pow -> ReduceMean -> Add(eps) -> Sqrt -> Div -> Mul(gamma) -> Add(beta)
+                // so onnx.rs can match and lower them cleanly to GraphOp::LayerNorm.
+                gelu_protected_nodes.insert(idx);
+                if let Some(add_eps_i) = n.input.first().and_then(|s| prod_of.get(s.as_str())).copied() {
+                    gelu_protected_nodes.insert(add_eps_i);
+                    for inp in &orig_nodes[add_eps_i].input {
+                        if let Some(&rm2_i) = prod_of.get(inp.as_str()) {
+                            gelu_protected_nodes.insert(rm2_i);
+                            if let Some(&pow_i) = orig_nodes[rm2_i].input.first().and_then(|s| prod_of.get(s.as_str())) {
+                                gelu_protected_nodes.insert(pow_i);
+                                if let Some(&sub_i) = orig_nodes[pow_i].input.first().and_then(|s| prod_of.get(s.as_str())) {
+                                    gelu_protected_nodes.insert(sub_i);
+                                    for sinp in &orig_nodes[sub_i].input {
+                                        if let Some(&rm1_i) = prod_of.get(sinp.as_str()) {
+                                            if orig_nodes[rm1_i].op_type() == "ReduceMean" {
+                                                gelu_protected_nodes.insert(rm1_i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(sqrt_out) = n.output.first() {
+                    if let Some(div_users) = users_of.get(sqrt_out.as_str()) {
+                        for &div_i in div_users {
+                            if orig_nodes[div_i].op_type() == "Div" {
+                                gelu_protected_nodes.insert(div_i);
+                                if let Some(div_out) = orig_nodes[div_i].output.first() {
+                                    if let Some(mul_users) = users_of.get(div_out.as_str()) {
+                                        for &mul_i in mul_users {
+                                            if orig_nodes[mul_i].op_type() == "Mul" {
+                                                gelu_protected_nodes.insert(mul_i);
+                                                if let Some(mul_out) = orig_nodes[mul_i].output.first() {
+                                                    if let Some(add_users) = users_of.get(mul_out.as_str()) {
+                                                        for &add_i in add_users {
+                                                            if orig_nodes[add_i].op_type() == "Add" {
+                                                                gelu_protected_nodes.insert(add_i);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
             }
             if n.op_type() != "Erf" {
                 continue;

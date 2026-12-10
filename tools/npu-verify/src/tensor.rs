@@ -46,6 +46,7 @@ fn dequant_u8(q: u8, scale: f32, zp: i32) -> f32 {
 fn logical_nchw(shape: &[u32]) -> Result<(usize, usize, usize, usize)> {
     match shape {
         [n, c, h, w] => Ok((*n as usize, *c as usize, *h as usize, *w as usize)),
+        [n, c, w] => Ok((*n as usize, *c as usize, 1, *w as usize)),
         [n, c] => Ok((*n as usize, *c as usize, 1, 1)),
         [c] => Ok((1, *c as usize, 1, 1)),
         _ => bail!("unsupported logical tensor shape {shape:?}"),

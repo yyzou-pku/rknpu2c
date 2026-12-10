@@ -708,11 +708,13 @@ pub fn lower_graph_to_engine(
             GraphOp::BlockTranspose4x4 {
                 in_ch_offset,
                 b_blocks,
+                in_h_rows,
             } => {
                 let x_sid = tid_to_sid[&n.inputs[0]];
                 let w_sid = tid_to_sid[&n.inputs[1]];
                 let b_sid = tid_to_sid[&n.inputs[2]];
                 let y_sid = tid_to_sid[&n.outputs[0]];
+                let pad_bottom = (4 * (*b_blocks)).saturating_sub(*in_h_rows);
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,
@@ -722,12 +724,12 @@ pub fn lower_graph_to_engine(
                         bias_surface: b_sid,
                         weight_layout: WeightLayout::CbufStandard,
                         stride: [4, 4],
-                        pads: [0, 0, 0, 0],
+                        pads: [0, 0, pad_bottom, 0],
                         is_deconv: false,
                         depthwise: false,
                         pointwise: false,
                         in_ch_offset: *in_ch_offset,
-                        in_view_override: Some([4 * (*b_blocks), 4, 16]),
+                        in_view_override: Some([*in_h_rows, 4, 16]),
                         dynamic_weight: None,
                     }),
                     dpu: Some(DpuOp::ConvPost {

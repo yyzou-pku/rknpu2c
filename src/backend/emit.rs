@@ -61,6 +61,7 @@ pub fn emit_rknn_v1004(
                     ActKind::LeakyRelu { .. } => format!("{base}+LeakyRelu"),
                     ActKind::Exp => format!("{base}+Exp"),
                     ActKind::Recip { .. } => format!("{base}+Recip"),
+                    ActKind::Rsqrt { .. } => format!("{base}+Rsqrt"),
                 };
                 if c.ew_add.is_some() {
                     s.push_str("+Add");
