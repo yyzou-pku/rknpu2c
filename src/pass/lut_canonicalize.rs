@@ -77,6 +77,7 @@ mod tests {
                 act,
                 lut_id: Some(lut_id),
                 out_fp16: false,
+                ew_add: None,
             }),
             ppu: None,
             inputs: vec![],

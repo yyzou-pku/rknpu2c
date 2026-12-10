@@ -49,7 +49,7 @@ pub fn emit_rknn_v1004(
                 } else {
                     "Conv"
                 };
-                match c.act {
+                let mut s = match c.act {
                     ActKind::None => base.to_string(),
                     ActKind::Relu => format!("{base}+ReLU"),
                     ActKind::Silu => format!("{base}+SiLU"),
@@ -59,7 +59,11 @@ pub fn emit_rknn_v1004(
                     ActKind::Sigmoid => format!("{base}+Sigmoid"),
                     ActKind::Clip { .. } => format!("{base}+Clip"),
                     ActKind::LeakyRelu { .. } => format!("{base}+LeakyRelu"),
+                };
+                if c.ew_add.is_some() {
+                    s.push_str("+Add");
                 }
+                s
             }
             ScheduledOpKind::Elementwise(e) => {
                 if e.is_mul { "Mul".to_string() } else { "Add".to_string() }
@@ -91,6 +95,7 @@ pub fn emit_rknn_v1004(
         };
         let input_b_addr = match &op.kind {
             ScheduledOpKind::Elementwise(ew) => prog.tensor_addr(ew.input_b_index),
+            ScheduledOpKind::Conv(c) => c.ew_add.map_or(0, |(b_idx, _, _)| prog.tensor_addr(b_idx)),
             _ => 0,
         };
         let addrs = RegCmdAddrs {

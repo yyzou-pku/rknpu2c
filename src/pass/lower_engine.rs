@@ -4,7 +4,7 @@ use crate::ir::engine::{
     CnaCoreDesc, DpuOp, EngineGraph, EngineNode, EngineNodeId, LutSpec, MemoryDomain, PpuDesc,
     SurfaceId, SurfaceLayout, SurfaceTensor, TilePlan, WeightLayout,
 };
-use crate::ir::graph::{ActKind, DType, Graph, GraphOp, TensorId, TensorRole};
+use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
 use crate::target::TargetSpec;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
@@ -226,6 +226,7 @@ pub fn lower_graph_to_engine(
                             act: final_act,
                             lut_id: conv_lut_id,
                             out_fp16: true,
+                            ew_add: None,
                         }),
                         ppu: None,
                         inputs: vec![x_sid],
@@ -263,6 +264,7 @@ pub fn lower_graph_to_engine(
                             act: final_act,
                             lut_id: conv_lut_id,
                             out_fp16: fp16_io && is_last,
+                            ew_add: None,
                         }),
                         ppu: None,
                         inputs: vec![x_sid],
@@ -276,21 +278,101 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
-                let eid = EngineNodeId(eg.nodes.len());
-                eg.nodes.push(EngineNode {
-                    id: eid,
-                    name: n.name.clone(),
-                    cna_core: None,
-                    dpu: Some(DpuOp::Elementwise {
-                        is_mul: false,
-                        input_b: b,
-                        out_fp16: fp16_io && is_last,
-                    }),
-                    ppu: None,
-                    inputs: vec![a, b],
-                    outputs: vec![y],
-                    tile_plan: TilePlan::Full,
-                });
+
+                // Fuse single-use Conv(act=None, !deconv, !dw) + residual Add into Conv's DPU EW
+                // stage (scaling input_b via DPU_EW_CVT_SCALE_VALUE 0x4084, BN bypassed).
+                let mut fused = false;
+                if !(fp16_io && is_last) {
+                    for &(cand_tid, cand_sid, other_sid) in
+                        &[(n.inputs[0], a, b), (n.inputs[1], b, a)]
+                    {
+                        if graph.outputs.contains(&cand_tid) || graph.users(cand_tid).count() != 1
+                        {
+                            continue;
+                        }
+                        let Some(conv_idx) = eg
+                            .nodes
+                            .iter()
+                            .position(|en| en.outputs.first().copied() == Some(cand_sid))
+                        else {
+                            continue;
+                        };
+                        let other_prod = eg
+                            .nodes
+                            .iter()
+                            .position(|en| en.outputs.first().copied() == Some(other_sid));
+                        if other_prod.is_some_and(|pi| pi >= conv_idx) {
+                            continue;
+                        }
+                        let can_fuse = match (&eg.nodes[conv_idx].cna_core, &eg.nodes[conv_idx].dpu)
+                        {
+                            (
+                                Some(cna),
+                                Some(DpuOp::ConvPost {
+                                    act: ActKind::None,
+                                    lut_id: None,
+                                    out_fp16: false,
+                                    ew_add: None,
+                                }),
+                            ) if !cna.is_deconv
+                                && !cna.depthwise
+                                && !matches!(cna.weight_layout, WeightLayout::CbufFirstConvFp16) =>
+                            {
+                                let in_sc = match &eg.surfaces[eg.nodes[conv_idx].inputs[0].0].quant
+                                {
+                                    QuantParam::PerTensor { scale, .. } => *scale as f64,
+                                    _ => 0.0,
+                                };
+                                let w_sc = match &eg.surfaces[cna.weight_surface.0].quant {
+                                    QuantParam::PerTensor { scale, .. } => *scale as f64,
+                                    QuantParam::PerChannel { scales, .. } => {
+                                        scales.iter().copied().fold(0.0f32, f32::max) as f64
+                                    }
+                                    _ => 0.0,
+                                };
+                                let b_sc = match &eg.surfaces[other_sid.0].quant {
+                                    QuantParam::PerTensor { scale, .. } => *scale as f64,
+                                    _ => 0.0,
+                                };
+                                if in_sc > 0.0 && w_sc > 0.0 && b_sc > 0.0 {
+                                    let ew_ratio = b_sc / (in_sc * w_sc);
+                                    ew_ratio > 0.0 && ew_ratio < 32767.0
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if can_fuse {
+                            let en = &mut eg.nodes[conv_idx];
+                            if let Some(DpuOp::ConvPost { ew_add, .. }) = &mut en.dpu {
+                                *ew_add = Some(other_sid);
+                            }
+                            en.inputs.push(other_sid);
+                            en.outputs[0] = y;
+                            en.name = n.name.clone();
+                            fused = true;
+                            break;
+                        }
+                    }
+                }
+                if !fused {
+                    let eid = EngineNodeId(eg.nodes.len());
+                    eg.nodes.push(EngineNode {
+                        id: eid,
+                        name: n.name.clone(),
+                        cna_core: None,
+                        dpu: Some(DpuOp::Elementwise {
+                            is_mul: false,
+                            input_b: b,
+                            out_fp16: fp16_io && is_last,
+                        }),
+                        ppu: None,
+                        inputs: vec![a, b],
+                        outputs: vec![y],
+                        tile_plan: TilePlan::Full,
+                    });
+                }
             }
             GraphOp::MaxPool {
                 kernel,
@@ -392,6 +474,7 @@ pub fn lower_graph_to_engine(
                         act: *act,
                         lut_id: deconv_lut_id,
                         out_fp16: fp16_io && is_last,
+                        ew_add: None,
                     }),
                     ppu: None,
                     inputs: vec![x_sid],

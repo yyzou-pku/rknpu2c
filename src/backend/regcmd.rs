@@ -1153,6 +1153,7 @@ fn emit_conv_normal(
         let do_relu = conv.act == ActKind::Relu;
         let lut_spec = conv.lut_id.map(|id| &ctx.luts[id.0]);
         let do_silu = lut_spec.is_some();
+        let ew_add = conv.ew_add;
         let bn_cfg = if do_silu {
             DPU_BN_CFG_LUT_F3
         } else if do_relu {
@@ -1166,9 +1167,18 @@ fn emit_conv_normal(
         r_dpu(regs, 0x4074, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
 
-        r_dpu(regs, 0x407c, if do_silu { DPU_EW_CFG_LUT_F3 } else { DPU_EW_CFG_BYPASS_F3 });
-        r_dpu(regs, 0x4080, 0);
-        r_dpu(regs, 0x4084, 1);
+        if let Some((_, b_scale, b_zp)) = ew_add {
+            let ew_ratio =
+                (b_scale as f64) / ((io.input_scale as f64) * (conv.weights_scale as f64));
+            let (ew_mul, ew_sh) = quantize_ratio_f64(ew_ratio, 31);
+            r_dpu(regs, 0x407c, DPU_EW_CFG_ADD_F3);
+            r_dpu(regs, 0x4080, ((-b_zp) as u32) & 0xffff);
+            r_dpu(regs, 0x4084, ((ew_sh as u32) << 16) | (ew_mul & 0xffff));
+        } else {
+            r_dpu(regs, 0x407c, if do_silu { DPU_EW_CFG_LUT_F3 } else { DPU_EW_CFG_BYPASS_F3 });
+            r_dpu(regs, 0x4080, 0);
+            r_dpu(regs, 0x4084, 1);
+        }
         r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
         r_dpu(regs, 0x4090, 0);
@@ -1209,7 +1219,11 @@ fn emit_conv_normal(
             r_dpu(regs, 0x40b4, (((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
         } else {
             r_dpu(regs, 0x40ac, out_offset as u32);
-            r_dpu(regs, 0x40b0, cvt_scale);
+            r_dpu(
+                regs,
+                0x40b0,
+                if ew_add.is_some() { DPU_OUT_CVT_SCALE_EN | cvt_scale } else { cvt_scale },
+            );
             r_dpu(regs, 0x40b4, shift - 1);
         }
 
@@ -1241,11 +1255,25 @@ fn emit_conv_normal(
             r_rdma(regs, 0x502c, 0);
             r_rdma(regs, 0x5030, 0);
         }
-        r_rdma(regs, 0x5034, RDMA_ERDMA_DISABLE_CONV);
-        r_rdma(regs, 0x5038, 0);
-        r_rdma(regs, 0x5040, 0);
-        r_rdma(regs, 0x5044, if dw { RDMA_FEAT_CONV_DW } else { RDMA_FEAT_CONV_NORMAL });
-        for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
+        if ew_add.is_some() {
+            let notch = ow * (2 * full_oh - win_orows);
+            r_rdma(regs, 0x5034, RDMA_ERDMA_I8_PIX_F3 | (1 << 28)); // 0x5000_0044 (F3 Conv+EW)
+            r_rdma(regs, 0x5038, addrs.input_b_addr + task.output_offset);
+            r_rdma(regs, 0x5040, ow * full_oh);
+            r_rdma(regs, 0x5044, RDMA_FEAT_CONV_NORMAL | 0x8); // 0x4000_0018
+            r_rdma(regs, 0x5048, 0);
+            r_rdma(regs, 0x504c, notch);
+            r_rdma(regs, 0x5064, 0);
+            r_rdma(regs, 0x506c, notch);
+            r_rdma(regs, 0x5078, 0);
+            r_rdma(regs, 0x507c, 0);
+        } else {
+            r_rdma(regs, 0x5034, RDMA_ERDMA_DISABLE_CONV);
+            r_rdma(regs, 0x5038, 0);
+            r_rdma(regs, 0x5040, 0);
+            r_rdma(regs, 0x5044, if dw { RDMA_FEAT_CONV_DW } else { RDMA_FEAT_CONV_NORMAL });
+            for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
+        }
     }
 
     r_cna(regs, 0x1008, GLOBAL_OP_CONV_ALL);

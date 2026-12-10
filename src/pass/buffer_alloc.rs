@@ -53,6 +53,9 @@ impl SchedulePass for BufferAliasPass {
                             * (FEATURE_ATOMIC_SIZE as usize)
                     };
                     create_tensor(op.io.input_index, input_size);
+                    if let Some((b_idx, _, _)) = conv.ew_add {
+                        create_tensor(b_idx, calc_raw_output_size(&op.io));
+                    }
                 }
                 _ => {
                     let c1 = (op.io.input_channels as usize)

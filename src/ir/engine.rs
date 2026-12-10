@@ -214,6 +214,7 @@ pub enum DpuOp {
         act: ActKind,
         lut_id: Option<LutId>,
         out_fp16: bool,
+        ew_add: Option<SurfaceId>,
     },
     Elementwise {
         is_mul: bool,

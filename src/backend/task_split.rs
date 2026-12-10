@@ -414,6 +414,7 @@ mod tests {
             weights_scale: 0.01,
             bn_offset: 0,
             lut_id: None,
+            ew_add: None,
         });
         (io, kind)
     }

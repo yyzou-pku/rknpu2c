@@ -43,6 +43,8 @@ pub struct ConvDesc {
     pub weights_scale: f32,
     pub bn_offset: u32,
     pub lut_id: Option<LutId>,
+    /// Optional fused residual Add input `(surface_idx, b_scale, b_zp)`.
+    pub ew_add: Option<(usize, f32, i32)>,
 }
 
 /// Elementwise Add / Mul hardware parameters.
@@ -362,7 +364,7 @@ fn lower_engine_node(
                 let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
                 return Ok(ScheduledOp::new(io, ScheduledOpKind::Resize));
             }
-            DpuOp::ConvPost { act, lut_id, .. } => {
+            DpuOp::ConvPost { act, lut_id, ew_add, .. } => {
                 let cna = node
                     .cna_core
                     .as_ref()
@@ -390,6 +392,10 @@ fn lower_engine_node(
                     }
                 }
 
+                let ew_add_desc = ew_add.map(|b_sid| {
+                    let (b_scale, b_zp) = tensor_scale_zp(&eng.surfaces[b_sid.0].quant);
+                    (b_sid.0, b_scale, b_zp)
+                });
                 return Ok(ScheduledOp::new(
                     io,
                     ScheduledOpKind::Conv(ConvDesc {
@@ -404,6 +410,7 @@ fn lower_engine_node(
                         weights_scale: wt_scale_max,
                         bn_offset: 0,
                         lut_id: *lut_id,
+                        ew_add: ew_add_desc,
                     }),
                 ));
             }
