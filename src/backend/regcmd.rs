@@ -867,7 +867,11 @@ fn emit_spatial_concat(
     let k = task.num as usize;
     let bw = sc.in_widths[k];
     let bh = sc.in_heights[k];
-    let c = io.output_channels;
+    let c = if task.input_banks > 0 {
+        task.input_banks
+    } else {
+        io.output_channels
+    };
     let dst_surf = io.output_height * io.output_width;
     let in_sc = *sc.scales.get(k).unwrap_or(&io.output_scale);
     let in_zp = *sc.zps.get(k).unwrap_or(&io.output_zp);
@@ -955,7 +959,11 @@ fn emit_spatial_slice(
 ) {
     let bw = ss.len;
     let bh = 1u32;
-    let c = io.output_channels;
+    let c = if task.input_banks > 0 {
+        task.input_banks
+    } else {
+        io.output_channels
+    };
     let dst_surf = bw * bh;
     let surf_notch = ss.src_surf.saturating_sub(bw * bh);
 
@@ -1027,7 +1035,7 @@ fn emit_atom_transpose(
 ) {
     let k = task.num as usize;
     let s_in = at.s_in[k];
-    let p_total = at.p_in;
+    let p_total = at.src_surf_atoms.get(k).copied().unwrap_or(at.p_in);
     let p_chunk = task.input_banks.max(1);
     let c_out = p_chunk * FEATURE_ATOMIC_SIZE;
     let dst_surf = at.dst_surf_atoms;
@@ -1184,7 +1192,8 @@ fn emit_conv_normal(
     let k_word = ((kw - 1) << 8) | (kh - 1);
     let reuse = if wnum > 0 { task.cbuf_reuse_row * surf } else { 0 };
     let dpu_lines = win_orows - 1;
-    let feature_addr = addrs.input_addr + task.input_offset + conv.in_ch_offset * inw * full_inh;
+    let feature_addr =
+        addrs.input_addr + task.input_offset + conv.in_byte_offset + conv.in_ch_offset * inw * full_inh;
     let output_addr = addrs.output_addr + task.output_offset;
     let weight_addr = addrs.weight_addr;
     let bias_addr = addrs.bias_addr;

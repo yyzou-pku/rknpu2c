@@ -1565,7 +1565,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     anchor_tids.push(graph.add_tensor(format!("{node_name}_a{ai}"), vec![1, k_out, h, w], x_dtype, x_quant.clone(), TensorRole::Intermediate, None));
                 }
                 graph.add_node(format!("{node_name}_split"), GraphOp::Split { axis: 1, splits: vec![k_out; a_cnt] }, vec![x], anchor_tids.clone());
-                graph.add_node(format!("{node_name}_interleave"), GraphOp::AtomTranspose { s_in: vec![1; a_cnt], p_in: (h * w) as u32, dst_surf_atoms: a_cnt as u32, dst_pix_offs: (0..a_cnt as u32).collect() }, anchor_tids, vec![y]);
+                graph.add_node(format!("{node_name}_interleave"), GraphOp::AtomTranspose { s_in: vec![1; a_cnt], p_in: (h * w) as u32, dst_surf_atoms: a_cnt as u32, dst_pix_offs: (0..a_cnt as u32).collect(), src_surf_atoms: Vec::new(), src_pix_offs: Vec::new() }, anchor_tids, vec![y]);
             }
             continue;
         }

@@ -439,19 +439,24 @@ pub enum GraphOp {
         oc: usize,
         scale_mul: f32,
     },
-    /// 16-channel 4x4 stride-4 block transpose Conv reading surface `in_ch_offset/16` as `[1, 16, 4*b_blocks, 4]`.
+    /// 16-channel 4x4 stride-4 block transpose Conv reading surface(s) starting at `in_byte_offset`
+    /// as `[1, 16, in_h_rows, 4]`.
     BlockTranspose4x4 {
-        in_ch_offset: u32,
+        in_byte_offset: u32,
         b_blocks: u32,
         in_h_rows: u32,
     },
     /// DPU hardware atom-level transpose: swaps `[s_in surfaces, p_in pixels, 16]` -> `[p_in surfaces, s_in pixels, 16]`,
     /// writing each input branch `k` at pixel offset `dst_pix_offs[k]` within `dst_surf_atoms` per surface.
+    /// Optional `src_surf_atoms` / `src_pix_offs` (empty => defaults to `p_in` / `0`) allow slicing
+    /// a sub-block from a batched `BlockTranspose4x4` output.
     AtomTranspose {
         s_in: Vec<u32>,
         p_in: u32,
         dst_surf_atoms: u32,
         dst_pix_offs: Vec<u32>,
+        src_surf_atoms: Vec<u32>,
+        src_pix_offs: Vec<u32>,
     },
     /// PPU 1x1 2D spatial window crop from `[1, C, H, W]` -> `[1, C, h, w]` at `(y0, x0)`.
     SpatialCrop2D {

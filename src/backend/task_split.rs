@@ -72,22 +72,31 @@ pub fn split_tasks_f3(
             return tasks;
         }
         ScheduledOpKind::SpatialConcat(sc) => {
+            // 13-bit channel field caps each DPU task at 8192 channels (512 surfaces).
             let mut tasks = Vec::with_capacity(sc.inputs.len());
+            let dst_surf = io.output_height * io.output_width;
             let mut elem_off = 0u32;
             for k in 0..sc.inputs.len() {
                 let bh = sc.in_heights[k];
                 let bw = sc.in_widths[k];
-                tasks.push(SplitTask {
-                    num: k as u32,
-                    input_width: bw,
-                    input_height: bh,
-                    output_width: bw,
-                    output_height: bh,
-                    input_offset: 0,
-                    output_offset: elem_off * FEATURE_ATOMIC_SIZE,
-                    ..Default::default()
-                });
-                elem_off += bh * bw;
+                let src_surf = bh * bw;
+                let mut ch0 = 0u32;
+                while ch0 < io.output_channels {
+                    let ch_chunk = (io.output_channels - ch0).min(8192);
+                    tasks.push(SplitTask {
+                        num: k as u32,
+                        input_width: bw,
+                        input_height: bh,
+                        output_width: bw,
+                        output_height: bh,
+                        input_offset: ch0 * src_surf,
+                        output_offset: elem_off * FEATURE_ATOMIC_SIZE + ch0 * dst_surf,
+                        input_banks: ch_chunk,
+                        ..Default::default()
+                    });
+                    ch0 += ch_chunk;
+                }
+                elem_off += src_surf;
             }
             return tasks;
         }
@@ -107,12 +116,13 @@ pub fn split_tasks_f3(
             // 13-bit channel field caps each task at 512 surfaces (8192 channels).
             let mut tasks = Vec::new();
             for k in 0..at.inputs.len() {
+                let src_pix_off = at.src_pix_offs.get(k).copied().unwrap_or(0);
                 let mut p0 = 0u32;
                 while p0 < at.p_in {
                     let p_chunk = (at.p_in - p0).min(512);
                     tasks.push(SplitTask {
                         num: k as u32,
-                        input_offset: p0 * FEATURE_ATOMIC_SIZE,
+                        input_offset: (src_pix_off + p0) * FEATURE_ATOMIC_SIZE,
                         output_offset: p0 * at.dst_surf_atoms * FEATURE_ATOMIC_SIZE,
                         input_banks: p_chunk,
                         ..Default::default()
@@ -532,6 +542,7 @@ mod tests {
             lut_id: None,
             ew_add: None,
             in_ch_offset: 0,
+            in_byte_offset: 0,
             dynamic_weight: None,
         });
         (io, kind)

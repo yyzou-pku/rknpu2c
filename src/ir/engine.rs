@@ -208,6 +208,8 @@ pub struct CnaCoreDesc {
     pub pointwise: bool,
     /// Optional 16-aligned channel offset into `inputs[0]` (for 16-ch sliced Convs).
     pub in_ch_offset: u32,
+    /// Optional raw byte offset into `inputs[0]` (for batched multi-surface `BlockTranspose4x4`).
+    pub in_byte_offset: u32,
     /// Optional `[in_h, in_w, in_c]` view override (for 4x4 block transpose & 16-ch dynamic MatMul).
     pub in_view_override: Option<[u32; 3]>,
     /// Optional dynamic weight in Scratch arena: `(wt_surface, byte_offset, extra_scale_mul)`.
@@ -259,6 +261,8 @@ pub enum DpuOp {
         p_in: u32,
         dst_surf_atoms: u32,
         dst_pix_offs: Vec<u32>,
+        src_surf_atoms: Vec<u32>,
+        src_pix_offs: Vec<u32>,
     },
     SpatialCrop2D {
         y0: u32,

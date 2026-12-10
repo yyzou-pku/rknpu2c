@@ -47,6 +47,8 @@ pub struct ConvDesc {
     pub ew_add: Option<(usize, f32, i32)>,
     /// Optional 16-aligned channel offset into `input_index` (byte offset = `in_ch_offset * full_in_h * full_in_w`).
     pub in_ch_offset: u32,
+    /// Optional raw byte offset into `input_index` (for batched multi-surface `BlockTranspose4x4`).
+    pub in_byte_offset: u32,
     /// Optional dynamic weight in Scratch arena `(wt_surface_idx, byte_offset)`.
     pub dynamic_weight: Option<(usize, u32)>,
 }
@@ -102,6 +104,8 @@ pub struct AtomTransposeDesc {
     pub p_in: u32,
     pub dst_surf_atoms: u32,
     pub dst_pix_offs: Vec<u32>,
+    pub src_surf_atoms: Vec<u32>,
+    pub src_pix_offs: Vec<u32>,
 }
 
 /// PPU 2D spatial window crop parameters.
@@ -461,6 +465,8 @@ fn lower_engine_node(
                 p_in,
                 dst_surf_atoms,
                 dst_pix_offs,
+                src_surf_atoms,
+                src_pix_offs,
             } => {
                 let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
                 let inputs: Vec<usize> = node.inputs.iter().map(|s| s.0).collect();
@@ -472,6 +478,8 @@ fn lower_engine_node(
                         p_in: *p_in,
                         dst_surf_atoms: *dst_surf_atoms,
                         dst_pix_offs: dst_pix_offs.clone(),
+                        src_surf_atoms: src_surf_atoms.clone(),
+                        src_pix_offs: src_pix_offs.clone(),
                     }),
                 ));
             }
@@ -582,6 +590,7 @@ fn lower_engine_node(
                         lut_id: *lut_id,
                         ew_add: ew_add_desc,
                         in_ch_offset: cna.in_ch_offset,
+                        in_byte_offset: cna.in_byte_offset,
                         dynamic_weight: dyn_wt,
                     }),
                 ));

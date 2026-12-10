@@ -295,6 +295,7 @@ pub fn lower_graph_to_engine(
                             depthwise: is_dw,
                             pointwise: is_pw,
                             in_ch_offset: 0,
+                            in_byte_offset: 0,
                             in_view_override: None,
                             dynamic_weight: None,
                         }),
@@ -353,6 +354,7 @@ pub fn lower_graph_to_engine(
                             depthwise: is_dw,
                             pointwise: is_pw,
                             in_ch_offset: 0,
+                            in_byte_offset: 0,
                             in_view_override,
                             dynamic_weight: None,
                         }),
@@ -650,6 +652,7 @@ pub fn lower_graph_to_engine(
                         depthwise: false,
                         pointwise: false,
                         in_ch_offset: 0,
+                        in_byte_offset: 0,
                         in_view_override: None,
                         dynamic_weight: None,
                     }),
@@ -719,6 +722,7 @@ pub fn lower_graph_to_engine(
                         depthwise: false,
                         pointwise: true,
                         in_ch_offset: *in_ch_offset,
+                        in_byte_offset: 0,
                         in_view_override: Some([out_dims[1], out_dims[2], valid_c]),
                         dynamic_weight: Some((w_sid, (*wt_ch_offset) * (*oc as u32), *scale_mul)),
                     }),
@@ -735,7 +739,7 @@ pub fn lower_graph_to_engine(
                 });
             }
             GraphOp::BlockTranspose4x4 {
-                in_ch_offset,
+                in_byte_offset,
                 b_blocks,
                 in_h_rows,
             } => {
@@ -757,7 +761,8 @@ pub fn lower_graph_to_engine(
                         is_deconv: false,
                         depthwise: false,
                         pointwise: false,
-                        in_ch_offset: *in_ch_offset,
+                        in_ch_offset: 0,
+                        in_byte_offset: *in_byte_offset,
                         in_view_override: Some([*in_h_rows, 4, 16]),
                         dynamic_weight: None,
                     }),
@@ -778,6 +783,8 @@ pub fn lower_graph_to_engine(
                 p_in,
                 dst_surf_atoms,
                 dst_pix_offs,
+                src_surf_atoms,
+                src_pix_offs,
             } => {
                 let ins: Vec<SurfaceId> = n.inputs.iter().map(|i| tid_to_sid[i]).collect();
                 let y = tid_to_sid[&n.outputs[0]];
@@ -791,6 +798,8 @@ pub fn lower_graph_to_engine(
                         p_in: *p_in,
                         dst_surf_atoms: *dst_surf_atoms,
                         dst_pix_offs: dst_pix_offs.clone(),
+                        src_surf_atoms: src_surf_atoms.clone(),
+                        src_pix_offs: src_pix_offs.clone(),
                     }),
                     ppu: None,
                     inputs: ins,

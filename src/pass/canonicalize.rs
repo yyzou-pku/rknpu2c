@@ -1314,13 +1314,17 @@ impl GraphPass for CanonicalizePass {
                             };
                             if s_dim > 0 {
                                 let b_blocks = s_dim.div_ceil(16) as u32;
-                                // When s_dim % 4 == 0, BlockTranspose4x4 uses native in_h_rows = s_dim/4
-                                // with zero-cost hardware bottom padding. Otherwise stride-copy to
-                                // align_up(s_dim, 4) via 1-input SpatialConcat first.
-                                let (src_tid, in_h_rows) = if s_dim % 4 == 0 {
+                                let n_c1 = c_dim.div_ceil(16);
+                                // When batching multiple 16-ch surfaces (n_c1 >= 2) into one
+                                // BlockTranspose4x4, each surface must be aligned to 16 * b_blocks
+                                // atoms so consecutive surfaces form a single contiguous
+                                // [1, 16, 4 * b_blocks * n_grp, 4] block. For n_c1 == 1, 4-atom
+                                // alignment suffices with zero-cost hardware bottom padding.
+                                let req_align = if n_c1 >= 2 { 16usize } else { 4usize };
+                                let (src_tid, single_h_rows) = if s_dim % req_align == 0 {
                                     (x_tid, (s_dim / 4) as u32)
                                 } else {
-                                    let padded_s = s_dim.div_ceil(4) * 4;
+                                    let padded_s = s_dim.div_ceil(req_align) * req_align;
                                     let padded_tid = graph.add_tensor(
                                         format!("{}_tr_padded", n.name),
                                         vec![1, c_dim, padded_s],
@@ -1376,14 +1380,33 @@ impl GraphPass for CanonicalizePass {
                                     Some(vec![0u8; 256 * 4]),
                                 );
 
-                                let n_c1 = c_dim.div_ceil(16);
                                 let mut blk_outs = Vec::with_capacity(n_c1);
                                 let mut s_ins = Vec::with_capacity(n_c1);
                                 let mut dst_offs = Vec::with_capacity(n_c1);
-                                for c1 in 0..n_c1 {
+                                let mut src_surfs = Vec::with_capacity(n_c1);
+                                let mut src_poffs = Vec::with_capacity(n_c1);
+
+                                // Batch up to `max_grp` 16-ch surfaces per BlockTranspose4x4 so
+                                // 4 * b_blocks * n_grp <= 3072 (fits in 6 CBUF data banks in one
+                                // task, loading the 64 KB permutation kernel once per batch).
+                                let max_grp = if n_c1 >= 2 {
+                                    (768 / (b_blocks as usize).max(1)).max(1)
+                                } else {
+                                    1
+                                };
+                                let surf_bytes = 16 * b_blocks * 16;
+                                let mut c1_start = 0usize;
+                                while c1_start < n_c1 {
+                                    let n_grp = (n_c1 - c1_start).min(max_grp);
+                                    let grp_blocks = (n_grp as u32) * b_blocks;
+                                    let grp_h_rows = if n_grp == 1 {
+                                        single_h_rows
+                                    } else {
+                                        4 * grp_blocks
+                                    };
                                     let tmp = graph.add_tensor(
-                                        format!("{}_tr4x4_c{c1}", n.name),
-                                        vec![1, 256, b_blocks as usize, 1],
+                                        format!("{}_tr4x4_c{c1_start}", n.name),
+                                        vec![1, 256, grp_blocks as usize, 1],
                                         x_dtype,
                                         x_quant.clone(),
                                         TensorRole::Intermediate,
@@ -1391,19 +1414,25 @@ impl GraphPass for CanonicalizePass {
                                     );
                                     new_nodes.push(GraphNode {
                                         id: NodeId(new_nodes.len()),
-                                        name: format!("{}_tr4x4_c{c1}", n.name),
+                                        name: format!("{}_tr4x4_c{c1_start}", n.name),
                                         op: GraphOp::BlockTranspose4x4 {
-                                            in_ch_offset: (c1 * 16) as u32,
-                                            b_blocks,
-                                            in_h_rows,
+                                            in_byte_offset: (c1_start as u32) * surf_bytes,
+                                            b_blocks: grp_blocks,
+                                            in_h_rows: grp_h_rows,
                                         },
                                         inputs: vec![src_tid, w_tid, b_tid],
                                         outputs: vec![tmp],
                                         dead: false,
                                     });
-                                    blk_outs.push(tmp);
-                                    s_ins.push((c_dim - c1 * 16).min(16) as u32);
-                                    dst_offs.push((c1 * 16) as u32);
+                                    for g in 0..n_grp {
+                                        let c1 = c1_start + g;
+                                        blk_outs.push(tmp);
+                                        s_ins.push((c_dim - c1 * 16).min(16) as u32);
+                                        dst_offs.push((c1 * 16) as u32);
+                                        src_surfs.push(grp_blocks);
+                                        src_poffs.push((g as u32) * b_blocks);
+                                    }
+                                    c1_start += n_grp;
                                 }
                                 new_nodes.push(GraphNode {
                                     id: NodeId(new_nodes.len()),
@@ -1413,6 +1442,8 @@ impl GraphPass for CanonicalizePass {
                                         p_in: b_blocks,
                                         dst_surf_atoms: c_dim as u32,
                                         dst_pix_offs: dst_offs,
+                                        src_surf_atoms: src_surfs,
+                                        src_pix_offs: src_poffs,
                                     },
                                     inputs: blk_outs,
                                     outputs: vec![y_tid],
@@ -1435,6 +1466,8 @@ impl GraphPass for CanonicalizePass {
                                     p_in: w_dim,
                                     dst_surf_atoms: h_dim,
                                     dst_pix_offs: vec![0],
+                                    src_surf_atoms: Vec::new(),
+                                    src_pix_offs: Vec::new(),
                                 },
                                 inputs: vec![x_tid],
                                 outputs: vec![y_tid],
