@@ -47,7 +47,9 @@ impl TargetSpec {
             cbuf_banks: 8,
             cbuf_bank_bytes: 65536,
             cbuf_max_data_banks: 6,
-            onchip_sram_bytes: 524288,
+            // RV1126B has no dedicated external NPU SRAM (confirmed via /proc/device-tree/npu@22000000);
+            // its only 512 KB on-chip memory is the 8x64 KB CBUF above.
+            onchip_sram_bytes: 0,
             atomic_bytes: 16,
             has_ext_lut: true,
             has_hw_clip: true,
