@@ -227,6 +227,246 @@ impl GraphPass for CanonicalizePass {
             }
         }
 
+        // Absorb mismatched single-use passthrough Concat branch scales (e.g. MaxPool/Resize whose
+        // upstream Conv has multiple uses) into downstream Conv(group=1) per-output-channel weights
+        // & biases. When branch_zp == concat_zp (always true for ReLU branches), spatial padding is
+        // bit-exact and BufferAliasPass can zero-copy alias the branch directly into Concat's output.
+        {
+            let graph_ins: std::collections::HashSet<usize> =
+                graph.inputs.iter().map(|t| t.0).collect();
+            let graph_outs: std::collections::HashSet<usize> =
+                graph.outputs.iter().map(|t| t.0).collect();
+            let mut absorbed_any = false;
+
+            for i in 0..graph.nodes.len() {
+                if graph.nodes[i].dead || !matches!(graph.nodes[i].op, GraphOp::Concat { axis: 1 })
+                {
+                    continue;
+                }
+                let y_tid = graph.nodes[i].outputs[0];
+                if graph_outs.contains(&y_tid.0) {
+                    continue;
+                }
+                let QuantParam::PerTensor {
+                    scale: out_sc,
+                    zp: out_zp,
+                } = graph.tensors[y_tid.0].quant
+                else {
+                    continue;
+                };
+                if out_sc <= 0.0 {
+                    continue;
+                }
+                let inputs = graph.nodes[i].inputs.clone();
+                if inputs.len() < 2 {
+                    continue;
+                }
+                let mut branch_ratios: Vec<Option<f64>> = vec![None; inputs.len()];
+                let mut any_branch = false;
+                for (k, &in_tid) in inputs.iter().enumerate() {
+                    if graph_ins.contains(&in_tid.0)
+                        || graph_outs.contains(&in_tid.0)
+                        || graph.users(in_tid).count() != 1
+                    {
+                        continue;
+                    }
+                    let QuantParam::PerTensor {
+                        scale: in_sc,
+                        zp: in_zp,
+                    } = graph.tensors[in_tid.0].quant
+                    else {
+                        continue;
+                    };
+                    if in_sc <= 0.0
+                        || (in_sc - out_sc).abs() <= 1e-6
+                        || in_zp != out_zp
+                    {
+                        continue;
+                    }
+                    // Only absorb branches produced by non-requantizing ops (MaxPool/Resize)
+                    // whose hardware emitter ignores output quant metadata.
+                    let prod_ok = graph.nodes.iter().any(|pn| {
+                        !pn.dead
+                            && pn.outputs.contains(&in_tid)
+                            && matches!(
+                                pn.op,
+                                GraphOp::MaxPool { .. } | GraphOp::ResizeNearest { .. }
+                            )
+                    });
+                    if prod_ok {
+                        branch_ratios[k] = Some((in_sc as f64) / (out_sc as f64));
+                        any_branch = true;
+                    }
+                }
+                if !any_branch {
+                    continue;
+                }
+
+                let branch_cs: Vec<usize> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &tid)| {
+                        let c = graph.tensors[tid.0].shape[1];
+                        if padded_concat_outs.contains(&y_tid.0) && k + 1 < inputs.len() {
+                            (c + 15) & !15
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let ic_total: usize = branch_cs.iter().sum();
+
+                let consumers: Vec<usize> = graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cn)| !cn.dead && cn.inputs.contains(&y_tid))
+                    .map(|(ci, _)| ci)
+                    .collect();
+                if consumers.is_empty() {
+                    continue;
+                }
+                let all_conv_ok = consumers.iter().all(|&ci| {
+                    let cn = &graph.nodes[ci];
+                    if !matches!(cn.op, GraphOp::Conv { group: 1, .. })
+                        || cn.inputs.len() < 3
+                        || cn.inputs[0] != y_tid
+                        || cn.inputs[1..].contains(&y_tid)
+                    {
+                        return false;
+                    }
+                    let wt = &graph.tensors[cn.inputs[1].0];
+                    let bt = &graph.tensors[cn.inputs[2].0];
+                    let wt_zp0 = match &wt.quant {
+                        QuantParam::PerTensor { zp, .. } => *zp == 0,
+                        QuantParam::PerChannel { zps, .. } => zps.iter().all(|&z| z == 0),
+                        QuantParam::None => false,
+                    };
+                    wt.const_data.is_some()
+                        && bt.const_data.is_some()
+                        && wt.shape.len() == 4
+                        && wt.shape[1] == ic_total
+                        && wt.dtype == DType::Int8
+                        && wt_zp0
+                });
+                if !all_conv_ok {
+                    continue;
+                }
+
+                // Rescale consumer Conv weights per input-channel branch and re-quantize per output channel.
+                for &ci in &consumers {
+                    let w_tid = graph.nodes[ci].inputs[1];
+                    let b_tid = graph.nodes[ci].inputs[2];
+                    let wt = &graph.tensors[w_tid.0];
+                    let bt = &graph.tensors[b_tid.0];
+                    let (oc, kh, kw) = (wt.shape[0], wt.shape[2], wt.shape[3]);
+                    let spatial = kh * kw;
+                    let w_raw = wt.const_data.as_ref().unwrap();
+                    let b_raw = bt.const_data.as_ref().unwrap();
+                    let old_scales: Vec<f64> = match &wt.quant {
+                        QuantParam::PerTensor { scale, .. } => vec![*scale as f64; oc],
+                        QuantParam::PerChannel { scales, .. } => {
+                            scales.iter().map(|&s| s as f64).collect()
+                        }
+                        QuantParam::None => continue,
+                    };
+
+                    let mut w_new = vec![0u8; oc * ic_total * spatial];
+                    let mut new_scales = vec![0.0f32; oc];
+                    let mut b_new_bytes = Vec::with_capacity(oc * 4);
+                    let mut c_ratios = vec![1.0f64; ic_total];
+                    {
+                        let mut c_off = 0usize;
+                        for (k, &bc) in branch_cs.iter().enumerate() {
+                            if let Some(r) = branch_ratios[k] {
+                                for c in c_off..c_off + bc {
+                                    c_ratios[c] = r;
+                                }
+                            }
+                            c_off += bc;
+                        }
+                    }
+
+                    for o in 0..oc {
+                        let old_sc = old_scales[o];
+                        let mut max_abs = 0.0f64;
+                        let o_base = o * ic_total * spatial;
+                        for c in 0..ic_total {
+                            let r = c_ratios[c];
+                            let c_base = o_base + c * spatial;
+                            for s in 0..spatial {
+                                let wf = (w_raw[c_base + s] as i8 as f64) * old_sc * r;
+                                let a = wf.abs();
+                                if a > max_abs {
+                                    max_abs = a;
+                                }
+                            }
+                        }
+                        let new_sc = (max_abs / 127.0).max(old_sc * 1e-3).max(1e-10);
+                        new_scales[o] = new_sc as f32;
+                        for c in 0..ic_total {
+                            let r = c_ratios[c];
+                            let c_base = o_base + c * spatial;
+                            for s in 0..spatial {
+                                let wf = (w_raw[c_base + s] as i8 as f64) * old_sc * r;
+                                let q = (wf / new_sc).round().clamp(-127.0, 127.0) as i8;
+                                w_new[c_base + s] = q as u8;
+                            }
+                        }
+                        let b_old = i32::from_le_bytes([
+                            b_raw[o * 4],
+                            b_raw[o * 4 + 1],
+                            b_raw[o * 4 + 2],
+                            b_raw[o * 4 + 3],
+                        ]);
+                        let b_scaled = ((b_old as f64) * (old_sc / new_sc)).round() as i32;
+                        b_new_bytes.extend_from_slice(&b_scaled.to_le_bytes());
+                    }
+
+                    let (w_name, w_shape, w_dtype) = (wt.name.clone(), wt.shape.clone(), wt.dtype);
+                    let (b_name, b_shape, b_dtype, b_quant) =
+                        (bt.name.clone(), bt.shape.clone(), bt.dtype, bt.quant.clone());
+                    let new_w_quant = QuantParam::PerChannel {
+                        scales: new_scales,
+                        zps: vec![0; oc],
+                        axis: 0,
+                    };
+                    let new_w_tid = graph.add_tensor(
+                        format!("{w_name}_catabs"),
+                        w_shape,
+                        w_dtype,
+                        new_w_quant,
+                        TensorRole::Constant,
+                        Some(w_new),
+                    );
+                    let new_b_tid = graph.add_tensor(
+                        format!("{b_name}_catabs"),
+                        b_shape,
+                        b_dtype,
+                        b_quant,
+                        TensorRole::Constant,
+                        Some(b_new_bytes),
+                    );
+                    graph.nodes[ci].inputs[1] = new_w_tid;
+                    graph.nodes[ci].inputs[2] = new_b_tid;
+                }
+
+                for (k, &in_tid) in inputs.iter().enumerate() {
+                    if branch_ratios[k].is_some() {
+                        graph.tensors[in_tid.0].quant = QuantParam::PerTensor {
+                            scale: out_sc,
+                            zp: out_zp,
+                        };
+                    }
+                }
+                absorbed_any = true;
+                changed = true;
+            }
+            if absorbed_any {
+                graph.rebuild_use_def();
+            }
+        }
+
         // Lower remaining channel-axis Concat with any non-16-aligned branch (except possibly the last)
         // into 1x1 identity-scatter Convs + Add chain, since NC1HWC2 Concat requires 16-ch slice alignment.
         let has_unaligned_concat = graph.nodes.iter().any(|n| {
