@@ -155,13 +155,18 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
         return out;
     }
 
-    // 3. First-conv 3-channel RGB (or 4x4 stride-4 stem)
-    let is_fc_4x4_check = p.in_ch == 3 && p.kw == 4 && p.kh == 4 && p.stride_x == 4;
-    let is_fc_224_check = p.in_ch <= 4 && p.kw == 3 && p.kh == 3 && p.in_w == 224 && p.in_h == 224;
-    let is_firstconv = is_fc_4x4_check || is_fc_224_check;
+    // 3. First-conv 3-channel tight RGB (4x4 stride-4 or 3x3 stride-2 stem)
+    let is_fc_4x4_check = p.in_ch == 3 && p.kw == 4 && p.kh == 4 && p.stride_x == 4 && p.in_w % 16 == 0 && p.in_h % 4 == 0;
+    let is_fc_3x3_check = p.in_ch == 3 && p.kw == 3 && p.kh == 3 && p.stride_x == 2 && p.in_w % 16 == 0 && p.in_h % 2 == 0;
+    let is_firstconv = is_fc_4x4_check || is_fc_3x3_check;
     if is_firstconv {
-        let is_fc_4x4 = p.kw == 4 && p.kh == 4 && p.stride_x == 4;
-        let oc_n = p.out_ch;
+        let is_fc_4x4 = is_fc_4x4_check;
+        // Official RV1126B 3ch 3x3 s2 first-conv pads OC to a multiple of 32 (e.g. 24 -> 32, 0x600B).
+        let oc_n = if is_fc_4x4 {
+            align_up(p.out_ch, 2)
+        } else {
+            align_up(p.out_ch, 32)
+        };
         let weights_size = if is_fc_4x4 {
             p.kw * p.kh * oc_n * 4
         } else {
@@ -171,7 +176,7 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
         let mut out = vec![pad; weights_size];
         for ky in 0..p.kh {
             for kx in 0..p.kw {
-                for oc in 0..oc_n {
+                for oc in 0..p.out_ch {
                     let base = if is_fc_4x4 {
                         (ky * p.kw + kx) * (oc_n * 4) + oc * 4
                     } else {

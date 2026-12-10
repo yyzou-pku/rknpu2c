@@ -2,16 +2,14 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
-use crate::ir::schedule::{calc_raw_output_size, ScheduledOpKind, ScheduledProgram, ScratchBuf};
+use crate::ir::schedule::{
+    calc_raw_output_size, is_tight_rgb_conv, ScheduledOpKind, ScheduledProgram, ScratchBuf,
+};
 use crate::pass::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 
 pub struct BufferAliasPass;
-
-fn fc_width(w: u32) -> u32 {
-    if w == 224 { 232 } else { w }
-}
 
 impl SchedulePass for BufferAliasPass {
     fn name(&self) -> &'static str {
@@ -43,28 +41,8 @@ impl SchedulePass for BufferAliasPass {
                     }
                 }
                 ScheduledOpKind::Conv(conv) => {
-                    let input_size = if !conv.depthwise
-                        && op.io.input_channels == 3
-                        && conv.weights_width == 4
-                        && conv.weights_height == 4
-                        && conv.stride_x == 4
-                        && conv.stride_y == 4
-                        && (op.io.input_width % 16 == 0)
-                        && (op.io.input_height % 4 == 0)
-                    {
+                    let input_size = if is_tight_rgb_conv(&op.io, conv) {
                         (op.io.input_width as usize) * (op.io.input_height as usize) * 3
-                    } else if !conv.depthwise
-                        && op.io.input_channels <= 4
-                        && conv.weights_width == 3
-                        && conv.weights_height == 3
-                        && conv.stride_x == 2
-                        && conv.stride_y == 2
-                        && op.io.input_width == 224
-                        && op.io.input_height == 224
-                    {
-                        (fc_width(op.io.input_width) as usize)
-                            * (op.io.input_height as usize)
-                            * (op.io.input_channels as usize)
                     } else {
                         let c1 = (op.io.input_channels as usize)
                             .div_ceil(FEATURE_ATOMIC_SIZE as usize)

@@ -95,6 +95,40 @@ pub fn tensor_scale_zp(q: &QuantParam) -> (f32, i32) {
     }
 }
 
+/// Returns true if this Conv qualifies for tight 3-channel RGB 4x4 stride-4 first-conv.
+#[inline]
+pub fn is_fc_4x4_rgb(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
+    !conv.is_deconv
+        && !conv.depthwise
+        && io.input_channels == 3
+        && conv.weights_width == 4
+        && conv.weights_height == 4
+        && conv.stride_x == 4
+        && conv.stride_y == 4
+        && io.input_width % 16 == 0
+        && io.input_height % 4 == 0
+}
+
+/// Returns true if this Conv qualifies for tight 3-channel RGB 3x3 stride-2 first-conv.
+#[inline]
+pub fn is_fc_3x3_rgb(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
+    !conv.is_deconv
+        && !conv.depthwise
+        && io.input_channels == 3
+        && conv.weights_width == 3
+        && conv.weights_height == 3
+        && conv.stride_x == 2
+        && conv.stride_y == 2
+        && io.input_width % 16 == 0
+        && io.input_height % 2 == 0
+}
+
+/// Returns true if this Conv uses tight 3-channel RGB input (no 16-ch zero-padding).
+#[inline]
+pub fn is_tight_rgb_conv(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
+    is_fc_4x4_rgb(io, conv) || is_fc_3x3_rgb(io, conv)
+}
+
 pub fn calc_raw_output_size(io: &TensorIoMeta) -> usize {
     let c1 = (io.output_channels as usize).div_ceil(FEATURE_ATOMIC_SIZE as usize) * 2;
     (io.output_width as usize) * (io.output_height as usize) * c1 * (FEATURE_ATOMIC_SIZE as usize)

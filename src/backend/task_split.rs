@@ -1,7 +1,9 @@
 //! Pure Rust RV1126B / RK3576 (F2/F3) CBUF banking and row-window task splitter.
 
 use crate::backend::coefs::align_up;
-use crate::ir::schedule::{ConvDesc, ScheduledOpKind, TensorIoMeta};
+use crate::ir::schedule::{
+    is_fc_3x3_rgb, is_fc_4x4_rgb, ConvDesc, ScheduledOpKind, TensorIoMeta,
+};
 use crate::target::{SocKind, TargetSpec};
 
 pub const FEATURE_ATOMIC_SIZE: u32 = 16;
@@ -195,15 +197,7 @@ pub fn split_tasks_f3(
 
     let (pad_top, pad_bottom, pad_left, pad_right) = calc_explicit_padding(io, conv, pytorch_pad);
 
-    let is_fc_4x4 = !conv.depthwise
-        && io.input_channels == 3
-        && conv.weights_width == 4
-        && conv.weights_height == 4
-        && conv.stride_x == 4
-        && conv.stride_y == 4
-        && io.input_width % 16 == 0
-        && io.input_height % 4 == 0;
-    if is_fc_4x4 {
+    if is_fc_4x4_rgb(io, conv) {
         let full_oh = io.output_height;
         let max_orows = (5040u32 / io.output_width.max(1)).max(1);
         let mut tasks = Vec::new();
@@ -223,6 +217,57 @@ pub fn split_tasks_f3(
                 ..Default::default()
             });
             out_start += orows;
+        }
+        return tasks;
+    }
+
+    if is_fc_3x3_rgb(io, conv) {
+        // Tight 3-channel RGB 3x3 stride-2 first-conv (matches RV1126B official CBUF budget:
+        // fc_blocks = in_w / 16 + 1, max 5120 entries per window).
+        let fc_blocks = io.input_width / FEATURE_ATOMIC_SIZE + 1;
+        let max_iwin = (5120u32 / fc_blocks.max(1)).max(4);
+        let full_oh = io.output_height;
+        let in_h = io.input_height;
+        let line_in = io.input_width * 3;
+        let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
+
+        let mut tasks = Vec::new();
+        let mut out_start = 0u32;
+        while out_start < full_oh {
+            let in_lo = (out_start * 2).saturating_sub(pad_top);
+            let max_hi = in_lo + max_iwin - 1;
+            let span = max_hi + pad_top + 1;
+            let mut out_end = if span >= 3 {
+                (span - 3) / 2 + 1
+            } else {
+                out_start + 1
+            };
+            out_end = full_oh.min(out_end.max(out_start + 1));
+            let win_orows = out_end - out_start;
+            let hi = (out_end - 1) * 2 + 2;
+            let in_hi = (in_h - 1).min(hi.saturating_sub(pad_top));
+            let win_irows = in_hi - in_lo + 1;
+            let last = out_end >= full_oh;
+
+            tasks.push(SplitTask {
+                num: tasks.len() as u32,
+                input_width: io.input_width,
+                input_height: win_irows,
+                output_width: io.output_width,
+                output_height: win_orows,
+                staged_rows: win_irows,
+                input_offset: in_lo * line_in,
+                output_offset: out_start * line_out,
+                cbuf_input_row_start: 0,
+                cbuf_reuse_row: 0,
+                input_banks: avail_in_banks,
+                weights_banks: avail_wt_banks,
+                pad_top: if out_start == 0 { pad_top } else { 0 },
+                pad_bottom: if last { pad_bottom } else { 0 },
+                pad_left,
+                pad_right,
+            });
+            out_start = out_end;
         }
         return tasks;
     }

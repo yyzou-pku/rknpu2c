@@ -5,7 +5,8 @@ use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
 use crate::ir::engine::LutSpec;
 use crate::ir::graph::ActKind;
 use crate::ir::schedule::{
-    ConcatDesc, ConvDesc, EwDesc, PoolDesc, ScheduledOpKind, TensorIoMeta,
+    is_fc_3x3_rgb, is_fc_4x4_rgb, ConcatDesc, ConvDesc, EwDesc, PoolDesc, ScheduledOpKind,
+    TensorIoMeta,
 };
 
 // ---------------------------------------------------------------------------
@@ -935,8 +936,8 @@ fn emit_conv_normal(
         r_rdma(regs, 0x5044, RDMA_FEAT_CONV_FP16);
         for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
     } else {
-        let fc_4x4 = !is_deconv && !dw && io.input_channels == 3 && kw == 4 && kh == 4 && sx == 4 && sy == 4
-            && inw % 16 == 0 && full_inh % 4 == 0;
+        let fc_4x4 = is_fc_4x4_rgb(io, conv);
+        let fc_3x3 = is_fc_3x3_rgb(io, conv);
         if fc_4x4 {
             let oc_pad = align_up(oc as usize, 2) as u32;
             let fc_units = (inw * 3) / FEATURE_ATOMIC_SIZE;
@@ -979,6 +980,65 @@ fn emit_conv_normal(
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
             r_cna(regs, 0x118c, (((inw / 16) - 1) << 16) | ((inw / 16) - 1));
+        } else if fc_3x3 {
+            // Tight 3-channel RGB 3x3 stride-2 first-conv.
+            let oc_pad = align_up(oc as usize, 32) as u32;
+            let fc_blocks = inw / FEATURE_ATOMIC_SIZE + 1;
+            let fc_units = (inw * 3) / FEATURE_ATOMIC_SIZE;
+            let fc_surf_atoms = fc_units * win_irows;
+            let fc_wt_bytes = 3 * oc_pad * 16;
+            let fc_wt_entries = fc_wt_bytes / 32;
+            let fc_wbpk = fc_wt_bytes / 16;
+            let pv = (if io.input_signed { io.input_zp } else { io.input_zp - 0x80 } as u32) & 0xff;
+            let pad_val_rgb = (pv << 16) | (pv << 8) | pv;
+            let pad_reg = (task.pad_right << 24)
+                | (task.pad_bottom << 16)
+                | (task.pad_left << 8)
+                | task.pad_top;
+
+            r_cna(regs, 0x100c, CNA_CONV_CON1_FC_FP16_1CH); // 0x2000_a006
+            r_cna(regs, 0x1010, CNA_CBUF_CON0_FC);          // 0x0000_3fff
+            r_cna(regs, 0x1014, encode_cna_stride(false, 2, 2)); // 0x0000_0012
+            r_cna(
+                regs,
+                0x1018,
+                if capped { CNA_CBUF_CON1_SPLIT_OR_DW } else { CNA_CBUF_CON1_NORMAL },
+            );
+            r_cna(regs, 0x101c, fc_wt_bytes);
+            r_cna(regs, 0x1020, fc_wt_entries);
+            r_cna(regs, 0x1024, (k_word << 16) | (oc_pad - 1));
+            r_cna(regs, 0x1028, ((fc_blocks * win_irows) << 16) | 0x0b);
+            r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
+            r_cna(regs, 0x1030, (fc_wbpk << 16) | (ow - 1));
+            r_cna(regs, 0x1034, ow * win_orows - 1);
+            r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE | if wnum > 0 { CNA_DATA_SIZE3_WNUM_FLAG } else { 0 });
+            r_cna(regs, 0x103c, fc_blocks << 16);
+            r_cna(
+                regs,
+                0x1040,
+                if capped { CNA_CBUF_ADDR_SPLIT_OR_DW } else { CNA_CBUF_ADDR_NORMAL },
+            );
+            r_cna(regs, 0x1044, (inw << 16) | fc_blocks);
+            r_cna(regs, 0x1048, 0x0007_1c70);
+            r_cna(regs, 0x104c, 0x4000_4000);
+            r_cna(regs, 0x1050, 0x0001_4000);
+            for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            r_cna(regs, 0x1078, ((fc_units - 1) << 16) | (win_irows - 1));
+            r_cna(regs, 0x107c, 2);
+            r_cna(regs, 0x1080, pad_reg);
+            r_cna(regs, 0x1084, pad_val_rgb);
+            r_cna(regs, 0x1088, feature_addr);
+            r_cna(regs, 0x108c, CNA_PAD_CLIP_DEFAULT);
+            r_cna(regs, 0x1090, fc_units);
+            r_cna(regs, 0x1094, fc_surf_atoms);
+            r_cna(regs, 0x1098, fc_surf_atoms);
+            r_cna(regs, 0x109c, 0);
+            r_cna(regs, 0x1100, 0);
+            r_cna(regs, 0x1104, 0);
+            r_cna(regs, 0x1110, weight_addr);
+            r_cna(regs, 0x1140, 0);
+            r_cna(regs, 0x1144, 0);
+            r_cna(regs, 0x118c, ((inw / 16) << 16) | ((inw / 16) - 1));
         } else {
             let dw_split = capped || dw || is_deconv;
             let oc_pad = align_up(oc as usize, 2) as u32;
@@ -1033,7 +1093,7 @@ fn emit_conv_normal(
             r_cna(regs, 0x118c, ((inw - 1) << 16) | (full_inh - 1));
         }
 
-        let core_cfg = if fc_4x4 {
+        let core_cfg = if fc_4x4 || fc_3x3 {
             CORE_MISC_CFG_FC_4X4
         } else if dw {
             CORE_MISC_CFG_DW

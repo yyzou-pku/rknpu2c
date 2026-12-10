@@ -7,7 +7,9 @@ use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
 use crate::ir::graph::{GraphOp, TensorRole};
-use crate::ir::schedule::{tensor_scale_zp, ScheduledOpKind, ScheduledProgram, ALIGN_ARENA};
+use crate::ir::schedule::{
+    is_tight_rgb_conv, tensor_scale_zp, ScheduledOpKind, ScheduledProgram, ALIGN_ARENA,
+};
 use crate::target::{SocKind, TargetSpec};
 use anyhow::{bail, Result};
 use std::path::Path;
@@ -179,15 +181,7 @@ pub fn emit_rknn_v1004(
             && prog.ops.iter().any(|op| {
                 matches!(
                     &op.kind,
-                    ScheduledOpKind::Conv(c)
-                        if !c.is_deconv
-                            && !c.depthwise
-                            && op.io.input_channels == 3
-                            && c.weights_width == 4
-                            && c.weights_height == 4
-                            && c.stride_x == 4
-                            && c.stride_y == 4
-                            && op.io.input_index == idx
+                    ScheduledOpKind::Conv(c) if op.io.input_index == idx && is_tight_rgb_conv(&op.io, c)
                 )
             });
         let abs_off = prog.tensor_addr(idx);
