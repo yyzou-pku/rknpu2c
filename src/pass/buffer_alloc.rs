@@ -86,6 +86,19 @@ impl SchedulePass for BufferAliasPass {
                         create_tensor(in_idx, sz);
                     }
                 }
+                ScheduledOpKind::SpatialScatter2D(sc) => {
+                    for &in_idx in &sc.inputs {
+                        let s = &prog.eng.surfaces[in_idx];
+                        let c1 = (s.dims_nhwc[3] as usize)
+                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
+                            * 2;
+                        let sz = (s.dims_nhwc[2] as usize)
+                            * (s.dims_nhwc[1] as usize)
+                            * c1
+                            * (FEATURE_ATOMIC_SIZE as usize);
+                        create_tensor(in_idx, sz);
+                    }
+                }
                 ScheduledOpKind::Conv(conv) => {
                     let input_size = if is_tight_rgb_conv(&op.io, conv) {
                         (op.io.input_width as usize) * (op.io.input_height as usize) * 3

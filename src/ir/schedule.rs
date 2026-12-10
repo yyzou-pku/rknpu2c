@@ -104,6 +104,23 @@ pub struct AtomTransposeDesc {
     pub dst_pix_offs: Vec<u32>,
 }
 
+/// PPU 2D spatial window crop parameters.
+pub struct SpatialCrop2DDesc {
+    pub y0: u32,
+    pub x0: u32,
+    pub h: u32,
+    pub w: u32,
+}
+
+/// PPU 2D spatial window scatter parameters.
+pub struct SpatialScatter2DDesc {
+    pub inputs: Vec<usize>,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub tile_h: u32,
+    pub tile_w: u32,
+}
+
 /// Strongly-typed per-operator hardware descriptor in Level 3 Schedule IR.
 pub enum ScheduledOpKind {
     Conv(ConvDesc),
@@ -112,6 +129,8 @@ pub enum ScheduledOpKind {
     Concat(ConcatDesc),
     SpatialConcat(SpatialConcatDesc),
     AtomTranspose(AtomTransposeDesc),
+    SpatialCrop2D(SpatialCrop2DDesc),
+    SpatialScatter2D(SpatialScatter2DDesc),
     Resize,
     LutInit { lut_id: LutId, sync_prev: bool },
     Fp16ToI8,
@@ -433,6 +452,37 @@ fn lower_engine_node(
                         p_in: *p_in,
                         dst_surf_atoms: *dst_surf_atoms,
                         dst_pix_offs: dst_pix_offs.clone(),
+                    }),
+                ));
+            }
+            DpuOp::SpatialCrop2D { y0, x0, h, w } => {
+                let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::SpatialCrop2D(SpatialCrop2DDesc {
+                        y0: *y0,
+                        x0: *x0,
+                        h: *h,
+                        w: *w,
+                    }),
+                ));
+            }
+            DpuOp::SpatialScatter2D {
+                grid_h,
+                grid_w,
+                tile_h,
+                tile_w,
+            } => {
+                let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+                let inputs: Vec<usize> = node.inputs.iter().map(|s| s.0).collect();
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::SpatialScatter2D(SpatialScatter2DDesc {
+                        inputs,
+                        grid_h: *grid_h,
+                        grid_w: *grid_w,
+                        tile_h: *tile_h,
+                        tile_w: *tile_w,
                     }),
                 ));
             }

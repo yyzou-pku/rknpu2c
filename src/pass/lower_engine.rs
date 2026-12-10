@@ -322,6 +322,23 @@ pub fn lower_graph_to_engine(
                         tile_plan: TilePlan::Full,
                     });
                 } else {
+                    // Allow zero-copy 2D Conv view over a contiguous 1D input `[1, L]` (`dims_nhwc = [1, 1, 1, L]`)
+                    // when `w_ic == 16` (1 surface -> NC1HWC2 `[1, 1, H, kw, 16]` is byte-identical to linear `[1, L]`).
+                    let x_dims = eg.surfaces[x_sid.0].dims_nhwc;
+                    let w_ic = w_shape.get(1).copied().unwrap_or(0) as u32;
+                    let kw = w_shape.get(3).copied().unwrap_or(1) as u32;
+                    let in_view_override = if !is_dw
+                        && x_dims[1] == 1
+                        && x_dims[2] == 1
+                        && w_ic == 16
+                        && x_dims[3] > 16
+                        && kw > 0
+                        && x_dims[3] % (16 * kw) == 0
+                    {
+                        Some([x_dims[3] / (16 * kw), kw, 16])
+                    } else {
+                        None
+                    };
                     let eid = EngineNodeId(eg.nodes.len());
                     eg.nodes.push(EngineNode {
                         id: eid,
@@ -336,7 +353,7 @@ pub fn lower_graph_to_engine(
                             depthwise: is_dw,
                             pointwise: is_pw,
                             in_ch_offset: 0,
-                            in_view_override: None,
+                            in_view_override,
                             dynamic_weight: None,
                         }),
                         dpu: Some(DpuOp::ConvPost {
@@ -685,7 +702,9 @@ pub fn lower_graph_to_engine(
                 let x_sid = tid_to_sid[&n.inputs[0]];
                 let w_sid = tid_to_sid[&n.inputs[1]];
                 let y_sid = tid_to_sid[&n.outputs[0]];
+                let in_dims = eg.surfaces[x_sid.0].dims_nhwc;
                 let out_dims = eg.surfaces[y_sid.0].dims_nhwc;
+                let valid_c = in_dims[3].saturating_sub(*in_ch_offset).clamp(1, 16);
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,
@@ -700,7 +719,7 @@ pub fn lower_graph_to_engine(
                         depthwise: false,
                         pointwise: true,
                         in_ch_offset: *in_ch_offset,
-                        in_view_override: Some([out_dims[1], out_dims[2], 16]),
+                        in_view_override: Some([out_dims[1], out_dims[2], valid_c]),
                         dynamic_weight: Some((w_sid, (*wt_ch_offset) * (*oc as u32), *scale_mul)),
                     }),
                     dpu: Some(DpuOp::ConvPost {
@@ -772,6 +791,51 @@ pub fn lower_graph_to_engine(
                         p_in: *p_in,
                         dst_surf_atoms: *dst_surf_atoms,
                         dst_pix_offs: dst_pix_offs.clone(),
+                    }),
+                    ppu: None,
+                    inputs: ins,
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::SpatialCrop2D { y0, x0, h, w } => {
+                let x = tid_to_sid[&n.inputs[0]];
+                let y = tid_to_sid[&n.outputs[0]];
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(DpuOp::SpatialCrop2D {
+                        y0: *y0,
+                        x0: *x0,
+                        h: *h,
+                        w: *w,
+                    }),
+                    ppu: None,
+                    inputs: vec![x],
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::SpatialScatter2D {
+                grid_h,
+                grid_w,
+                tile_h,
+                tile_w,
+            } => {
+                let ins: Vec<SurfaceId> = n.inputs.iter().map(|i| tid_to_sid[i]).collect();
+                let y = tid_to_sid[&n.outputs[0]];
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(DpuOp::SpatialScatter2D {
+                        grid_h: *grid_h,
+                        grid_w: *grid_w,
+                        tile_h: *tile_h,
+                        tile_w: *tile_w,
                     }),
                     ppu: None,
                     inputs: ins,

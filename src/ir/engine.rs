@@ -256,6 +256,18 @@ pub enum DpuOp {
         dst_surf_atoms: u32,
         dst_pix_offs: Vec<u32>,
     },
+    SpatialCrop2D {
+        y0: u32,
+        x0: u32,
+        h: u32,
+        w: u32,
+    },
+    SpatialScatter2D {
+        grid_h: u32,
+        grid_w: u32,
+        tile_h: u32,
+        tile_w: u32,
+    },
     Resize,
     LutInit {
         lut_id: LutId,

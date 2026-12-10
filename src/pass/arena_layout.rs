@@ -182,6 +182,11 @@ impl SchedulePass for ArenaLayoutPass {
                             mark(ci, op_i);
                         }
                     }
+                    ScheduledOpKind::SpatialScatter2D(sc) => {
+                        for &ci in &sc.inputs {
+                            mark(ci, op_i);
+                        }
+                    }
                     ScheduledOpKind::Elementwise(ew) => {
                         mark(op.io.input_index, op_i);
                         if !ew.input_b_is_const {

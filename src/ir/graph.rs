@@ -84,6 +84,10 @@ pub enum ActKind {
     Tanh,
     /// General positive reciprocal: min(1 / max(x, 1/y_max), y_max) over [0, x_max] -> [0, y_max].
     Inv { x_max_bits: u32, y_max_bits: u32 },
+    /// Square root: sqrt(max(x, 0)) over [0, x_max] -> [0, y_max].
+    Sqrt { x_max_bits: u32, y_max_bits: u32 },
+    /// Natural logarithm: ln(max(x, 1e-4)) clamped to [-y_max, +y_max] over [0, x_max].
+    Log { x_max_bits: u32, y_max_bits: u32 },
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -157,6 +161,22 @@ impl ActKind {
         }
     }
 
+    #[inline]
+    pub fn sqrt(x_max: f32, y_max: f32) -> Self {
+        Self::Sqrt {
+            x_max_bits: x_max.to_bits(),
+            y_max_bits: y_max.to_bits(),
+        }
+    }
+
+    #[inline]
+    pub fn log(x_max: f32, y_max: f32) -> Self {
+        Self::Log {
+            x_max_bits: x_max.to_bits(),
+            y_max_bits: y_max.to_bits(),
+        }
+    }
+
     pub fn eval(self, x: f64) -> f64 {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
@@ -214,6 +234,14 @@ impl ActKind {
                 let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
                 (1.0 / x.max(1.0 / ym)).min(ym)
             }
+            ActKind::Sqrt { y_max_bits, .. } => {
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
+                x.max(0.0).sqrt().min(ym)
+            }
+            ActKind::Log { y_max_bits, .. } => {
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
+                x.max(1e-4).ln().clamp(-ym, ym)
+            }
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
         }
@@ -255,8 +283,8 @@ impl ActKind {
                 y_max_bits,
                 ..
             } => {
-                let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1.0);
+                let xm = (f32::from_bits(x_max_bits) as f64).max(1e-6);
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
                 Some((xm, ym, 0.0, 0.0))
             }
             ActKind::SquareExcess {
@@ -264,12 +292,20 @@ impl ActKind {
                 y_max_bits,
                 ..
             } => {
-                let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1.0);
+                let xm = (f32::from_bits(x_max_bits) as f64).max(1e-6);
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
                 Some((xm, ym, 0.0, 0.0))
             }
             ActKind::Tanh => Some((5.0, 1.0, 0.0, 0.0)),
             ActKind::Inv {
+                x_max_bits,
+                y_max_bits,
+            }
+            | ActKind::Sqrt {
+                x_max_bits,
+                y_max_bits,
+            }
+            | ActKind::Log {
                 x_max_bits,
                 y_max_bits,
             } => {
@@ -416,6 +452,21 @@ pub enum GraphOp {
         p_in: u32,
         dst_surf_atoms: u32,
         dst_pix_offs: Vec<u32>,
+    },
+    /// PPU 1x1 2D spatial window crop from `[1, C, H, W]` -> `[1, C, h, w]` at `(y0, x0)`.
+    SpatialCrop2D {
+        y0: u32,
+        x0: u32,
+        h: u32,
+        w: u32,
+    },
+    /// PPU 1x1 2D spatial window scatter from `grid_h * grid_w` tiles `[1, C, tile_h, tile_w]`
+    /// into `[1, C, grid_h * tile_h, grid_w * tile_w]`.
+    SpatialScatter2D {
+        grid_h: u32,
+        grid_w: u32,
+        tile_h: u32,
+        tile_w: u32,
     },
 }
 

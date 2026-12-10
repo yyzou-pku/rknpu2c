@@ -65,6 +65,8 @@ pub fn emit_rknn_v1004(
                     ActKind::SquareExcess { .. } => format!("{base}+SqExcess"),
                     ActKind::Tanh => format!("{base}+Tanh"),
                     ActKind::Inv { .. } => format!("{base}+Inv"),
+                    ActKind::Sqrt { .. } => format!("{base}+Sqrt"),
+                    ActKind::Log { .. } => format!("{base}+Log"),
                 };
                 if c.ew_add.is_some() {
                     s.push_str("+Add");
@@ -81,6 +83,8 @@ pub fn emit_rknn_v1004(
             ScheduledOpKind::Concat(_) => "Concat".to_string(),
             ScheduledOpKind::SpatialConcat(_) => "SpatialConcat".to_string(),
             ScheduledOpKind::AtomTranspose(_) => "AtomTranspose".to_string(),
+            ScheduledOpKind::SpatialCrop2D(_) => "SpatialCrop2D".to_string(),
+            ScheduledOpKind::SpatialScatter2D(_) => "SpatialScatter2D".to_string(),
             ScheduledOpKind::Resize => "Resize".to_string(),
             ScheduledOpKind::LutInit { .. } => "LutInit".to_string(),
             ScheduledOpKind::Fp16ToI8 => "FP16ToI8".to_string(),
@@ -133,11 +137,18 @@ pub fn emit_rknn_v1004(
             bias_addr: op.packed.bias_arena_off,
         };
         let en_mask: u32 = match &op.kind {
-            ScheduledOpKind::MaxPool(_) => 0x60,
+            ScheduledOpKind::MaxPool(_)
+            | ScheduledOpKind::SpatialCrop2D(_)
+            | ScheduledOpKind::SpatialScatter2D(_) => 0x60,
             ScheduledOpKind::Conv(_) => 0x1d,
             _ => 0x18,
         };
-        let imask: u32 = if matches!(op.kind, ScheduledOpKind::MaxPool(_)) {
+        let imask: u32 = if matches!(
+            op.kind,
+            ScheduledOpKind::MaxPool(_)
+                | ScheduledOpKind::SpatialCrop2D(_)
+                | ScheduledOpKind::SpatialScatter2D(_)
+        ) {
             0xC00
         } else {
             0x300
@@ -157,6 +168,11 @@ pub fn emit_rknn_v1004(
             } else if let ScheduledOpKind::AtomTranspose(at) = &op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(at.inputs[task.num as usize]),
+                    ..addrs
+                }
+            } else if let ScheduledOpKind::SpatialScatter2D(sc) = &op.kind {
+                RegCmdAddrs {
+                    input_addr: prog.tensor_addr(sc.inputs[task.num as usize]),
                     ..addrs
                 }
             } else {

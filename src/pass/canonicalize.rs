@@ -72,22 +72,25 @@ impl GraphPass for CanonicalizePass {
                             QuantParam::PerTensor { scale, zp } => (scale.max(1e-6), zp),
                             _ => (1.0 / 127.0, 0),
                         };
-                        // Preserve full outlier range in `xc` and `sq = xc^2` (Transformer
-                        // residual streams often have single-channel outliers up to +/-35 whose
-                        // square > 1000 dominates `var = mean(xc^2)`), while keeping `Rsqrt` LUT
-                        // domain tight around actual variance (`[0, var_max]` -> `[0, 4.0]`) so
-                        // `inv_std = 1/sqrt(var + eps)` retains full 8-bit resolution.
-                        let xc_max = (127.0 * x_sc * 1.25).max(1.0);
+                        // Scale-invariant LayerNorm variance & inverse-std quantization:
+                        // `xc` spans [-xc_max, +xc_max] (so `xc^2` spans [0, sq_max]), `var = mean(xc^2)`
+                        // spans [0, sq_max / 8] (covering dense high-variance maps like std=66 in neck.3
+                        // as well as outlier-heavy Transformer streams), and `inv_std = 1/sqrt(var + eps)`
+                        // scales inversely with `xc_max` (`32 / xc_max`) so INT8 keeps full dynamic range
+                        // regardless of input magnitude.
+                        let xc_max = (127.0 * x_sc * 1.25).max(1e-3);
                         let xc_sc = xc_max / 127.0;
                         let xc_quant = QuantParam::PerTensor { scale: xc_sc, zp: 0 };
-                        let sq_max = (xc_max * xc_max).max(1.0);
+                        let sq_max = (xc_max * xc_max).max(1e-6);
                         let sq_sc = sq_max / 255.0;
                         let sq_quant = QuantParam::PerTensor {
                             scale: sq_sc,
                             zp: -128,
                         };
-                        let rsqrt_x_max = (sq_max / 64.0).clamp(1.0, 32.0);
-                        let rsqrt_y_max = 4.0f32;
+                        let rsqrt_x_max = (sq_max / 8.0).max(1e-6);
+                        let rsqrt_y_max = (32.0 / xc_max)
+                            .min(1.0 / eps.max(1e-12).sqrt())
+                            .max(1e-4);
                         let inv_sc = rsqrt_y_max / 255.0;
                         let inv_quant = QuantParam::PerTensor {
                             scale: inv_sc,

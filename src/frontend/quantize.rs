@@ -1690,8 +1690,38 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
             let w_name = node.input[1].clone();
 
             if let Some(w_tp) = init_map.get(&w_name) {
-                let w_f32 = extract_f32(w_tp);
-                let w_dims = w_tp.dims.clone();
+                let mut w_f32 = extract_f32(w_tp);
+                let mut w_dims = w_tp.dims.clone();
+                // Normalize Gemm with transB == 0 (`[IC, OC]`) to `[OC, IC]` (`transB == 1`)
+                // so per-channel quantization and Conv1x1 lowering operate along OC (axis 0).
+                if op == "Gemm" && w_dims.len() == 2 {
+                    let trans_b = node
+                        .attribute
+                        .iter()
+                        .find(|a| a.name() == "transB")
+                        .map_or(0, |a| a.i());
+                    if trans_b == 0 {
+                        let (ic, oc) = (w_dims[0] as usize, w_dims[1] as usize);
+                        let mut wt = vec![0.0f32; ic * oc];
+                        for i in 0..ic {
+                            for o in 0..oc {
+                                wt[o * ic + i] = w_f32[i * oc + o];
+                            }
+                        }
+                        w_f32 = wt;
+                        w_dims = vec![oc as i64, ic as i64];
+                        if let Some(a) = node.attribute.iter_mut().find(|a| a.name() == "transB") {
+                            a.i = Some(1);
+                        } else {
+                            node.attribute.push(proto::AttributeProto {
+                                name: Some("transB".to_string()),
+                                i: Some(1),
+                                r#type: Some(2),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
                 let ch_axis: usize = if op == "ConvTranspose" && w_dims.len() >= 2 {
                     1
                 } else {
@@ -1787,7 +1817,10 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                 if node.input.len() >= 3 {
                     let b_name = node.input[2].clone();
                     if let Some(b_tp) = init_map.get(&b_name) {
-                        let b_f32 = extract_f32(b_tp);
+                        let mut b_f32 = extract_f32(b_tp);
+                        if b_f32.len() == 1 && oc > 1 {
+                            b_f32 = vec![b_f32[0]; oc];
+                        }
                         let b_len = b_f32.len();
                         let mut b_q = vec![0i32; b_len];
                         let mut b_scales = vec![0.0f32; b_len];

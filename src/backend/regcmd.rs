@@ -688,6 +688,92 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
     emit_global_op_en(regs, GLOBAL_OP_PPU_RDMA);
 }
 
+fn emit_spatial_crop_2d(
+    io: &TensorIoMeta,
+    crop: &crate::ir::schedule::SpatialCrop2DDesc,
+    addrs: &RegCmdAddrs,
+    regs: &mut Vec<u64>,
+) {
+    let (full_iw, full_ih, c) = (io.input_width, io.input_height, io.input_channels);
+    let (cw, ch) = (crop.w, crop.h);
+    let in_off = (crop.y0 * full_iw + crop.x0) * 16;
+    let in_line = full_iw * 16;
+    let in_plane = full_ih * full_iw * 16;
+    let out_plane = ch * cw * 16;
+    r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
+    r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
+    r_ppu(regs, 0x600c, cw - 1);
+    r_ppu(regs, 0x6010, ch - 1);
+    r_ppu(regs, 0x6014, c - 1);
+    r_ppu(regs, 0x6018, cw - 1);
+    r_ppu(regs, 0x601c, ch - 1);
+    r_ppu(regs, 0x6020, c - 1);
+    r_ppu(regs, 0x6024, PPU_MISC_MAXPOOL_I8);
+    r_ppu(regs, 0x6034, 0);
+    r_ppu(regs, 0x6038, 0);
+    r_ppu(regs, 0x603c, 0);
+    r_ppu(regs, 0x6040, 0);
+    for r in [0x6044, 0x6048, 0x604c, 0x6050] { r_ppu(regs, r, 0); }
+    for r in [0x6054, 0x6058, 0x605c] { r_ppu(regs, r, 0); }
+    r_ppu(regs, 0x6070, addrs.output_addr);
+    r_ppu(regs, 0x607c, out_plane);
+    r_ppu(regs, 0x6084, out_plane);
+    r_ppu(regs, 0x60dc, 0);
+    r_ppu_rdma(regs, 0x700c, cw - 1);
+    r_ppu_rdma(regs, 0x7010, ch - 1);
+    r_ppu_rdma(regs, 0x7014, c - 1);
+    r_ppu_rdma(regs, 0x701c, addrs.input_addr + in_off);
+    r_ppu_rdma(regs, 0x7024, in_line);
+    r_ppu_rdma(regs, 0x7028, in_plane);
+    r_ppu_rdma(regs, 0x7030, PPU_RDMA_MISC_I8);
+    emit_global_op_en(regs, GLOBAL_OP_PPU_RDMA);
+}
+
+fn emit_spatial_scatter_2d(
+    io: &TensorIoMeta,
+    sc: &crate::ir::schedule::SpatialScatter2DDesc,
+    task: &SplitTask,
+    addrs: &RegCmdAddrs,
+    regs: &mut Vec<u64>,
+) {
+    let k = task.num;
+    let wy = k / sc.grid_w;
+    let wx = k % sc.grid_w;
+    let (tw, th, c) = (sc.tile_w, sc.tile_h, io.output_channels);
+    let (full_ow, full_oh) = (io.output_width, io.output_height);
+    let out_off = (wy * th * full_ow + wx * tw) * 16;
+    let in_line = tw * 16;
+    let in_plane = th * tw * 16;
+    let out_plane = full_oh * full_ow * 16;
+    r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
+    r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
+    r_ppu(regs, 0x600c, tw - 1);
+    r_ppu(regs, 0x6010, th - 1);
+    r_ppu(regs, 0x6014, c - 1);
+    r_ppu(regs, 0x6018, tw - 1);
+    r_ppu(regs, 0x601c, th - 1);
+    r_ppu(regs, 0x6020, c - 1);
+    r_ppu(regs, 0x6024, ((full_ow - tw) << 16) | PPU_MISC_MAXPOOL_I8);
+    r_ppu(regs, 0x6034, 0);
+    r_ppu(regs, 0x6038, 0);
+    r_ppu(regs, 0x603c, 0);
+    r_ppu(regs, 0x6040, 0);
+    for r in [0x6044, 0x6048, 0x604c, 0x6050] { r_ppu(regs, r, 0); }
+    for r in [0x6054, 0x6058, 0x605c] { r_ppu(regs, r, 0); }
+    r_ppu(regs, 0x6070, addrs.output_addr + out_off);
+    r_ppu(regs, 0x607c, out_plane);
+    r_ppu(regs, 0x6084, out_plane);
+    r_ppu(regs, 0x60dc, 0);
+    r_ppu_rdma(regs, 0x700c, tw - 1);
+    r_ppu_rdma(regs, 0x7010, th - 1);
+    r_ppu_rdma(regs, 0x7014, c - 1);
+    r_ppu_rdma(regs, 0x701c, addrs.input_addr);
+    r_ppu_rdma(regs, 0x7024, in_line);
+    r_ppu_rdma(regs, 0x7028, in_plane);
+    r_ppu_rdma(regs, 0x7030, PPU_RDMA_MISC_I8);
+    emit_global_op_en(regs, GLOBAL_OP_PPU_RDMA);
+}
+
 fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
     let (ow, oh) = (io.output_width, io.output_height);
     let k = task.num as usize;
@@ -1508,6 +1594,8 @@ pub fn emit_regcmd_f3(
         ScheduledOpKind::Concat(concat) => emit_concat(io, concat, task, addrs, &mut regs),
         ScheduledOpKind::SpatialConcat(sc) => emit_spatial_concat(io, sc, task, addrs, &mut regs),
         ScheduledOpKind::AtomTranspose(at) => emit_atom_transpose(at, task, addrs, &mut regs),
+        ScheduledOpKind::SpatialCrop2D(crop) => emit_spatial_crop_2d(io, crop, addrs, &mut regs),
+        ScheduledOpKind::SpatialScatter2D(sc) => emit_spatial_scatter_2d(io, sc, task, addrs, &mut regs),
         ScheduledOpKind::Resize => emit_resize(io, task, addrs, &mut regs),
         ScheduledOpKind::Conv(conv) => emit_conv_normal(io, conv, task, addrs, ctx, &mut regs),
     }

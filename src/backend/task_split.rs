@@ -110,6 +110,17 @@ pub fn split_tasks_f3(
             }
             return tasks;
         }
+        ScheduledOpKind::SpatialCrop2D(_) => {
+            return vec![SplitTask::default()];
+        }
+        ScheduledOpKind::SpatialScatter2D(sc) => {
+            return (0..sc.inputs.len())
+                .map(|k| SplitTask {
+                    num: k as u32,
+                    ..Default::default()
+                })
+                .collect();
+        }
         ScheduledOpKind::Resize => {
             let planes = io.input_channels.div_ceil(FEATURE_ATOMIC_SIZE);
             let in_plane = io.input_height * io.input_width * FEATURE_ATOMIC_SIZE;
