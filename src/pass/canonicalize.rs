@@ -72,23 +72,28 @@ impl GraphPass for CanonicalizePass {
                             QuantParam::PerTensor { scale, zp } => (scale.max(1e-6), zp),
                             _ => (1.0 / 127.0, 0),
                         };
-                        let xc_max = (127.0 * x_sc * 1.5).max(1.0);
+                        // Preserve full outlier range in `xc` and `sq = xc^2` (Transformer
+                        // residual streams often have single-channel outliers up to +/-35 whose
+                        // square > 1000 dominates `var = mean(xc^2)`), while keeping `Rsqrt` LUT
+                        // domain tight around actual variance (`[0, var_max]` -> `[0, 4.0]`) so
+                        // `inv_std = 1/sqrt(var + eps)` retains full 8-bit resolution.
+                        let xc_max = (127.0 * x_sc * 1.25).max(1.0);
                         let xc_sc = xc_max / 127.0;
                         let xc_quant = QuantParam::PerTensor { scale: xc_sc, zp: 0 };
-                        let sq_max = (xc_max * xc_max).clamp(1.0, 256.0);
+                        let sq_max = (xc_max * xc_max).max(1.0);
                         let sq_sc = sq_max / 255.0;
                         let sq_quant = QuantParam::PerTensor {
                             scale: sq_sc,
                             zp: -128,
                         };
-                        let rsqrt_x_max = sq_max.clamp(1.0, 64.0);
-                        let rsqrt_y_max = 16.0f32;
+                        let rsqrt_x_max = (sq_max / 64.0).clamp(1.0, 32.0);
+                        let rsqrt_y_max = 4.0f32;
                         let inv_sc = rsqrt_y_max / 255.0;
                         let inv_quant = QuantParam::PerTensor {
                             scale: inv_sc,
                             zp: -128,
                         };
-                        let norm_sc = 6.0f32 / 127.0;
+                        let norm_sc = 12.0f32 / 127.0;
                         let norm_quant = QuantParam::PerTensor {
                             scale: norm_sc,
                             zp: 0,
