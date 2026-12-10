@@ -2,11 +2,11 @@
 
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
-use crate::ir::engine::LutSpec;
+use crate::ir::engine::{EwBroadcast, LutSpec};
 use crate::ir::graph::ActKind;
 use crate::ir::schedule::{
-    is_fc_3x3_rgb, is_fc_4x4_rgb, ConcatDesc, ConvDesc, EwDesc, PoolDesc, ScheduledOpKind,
-    TensorIoMeta,
+    is_fc_3x3_rgb, is_fc_4x4_rgb, AtomTransposeDesc, ConcatDesc, ConvDesc, EwDesc, PoolDesc,
+    ScheduledOpKind, SpatialConcatDesc, TensorIoMeta,
 };
 
 // ---------------------------------------------------------------------------
@@ -110,6 +110,7 @@ const DPU_BN_CFG_LUT_F3: u32 = 0x0000_0020;
 const DPU_EW_CFG_BYPASS_F3: u32 = 0x0100_41c1;
 const DPU_EW_CFG_LUT_F3: u32 = 0x0100_4140; // clears [0] ew_bypass & [7] ew_lut_bypass
 const DPU_EW_CFG_ADD_F3: u32 = 0x8002_c0c0; // EW ALU Add, [31]=1 Add-first
+const DPU_EW_CFG_MAX_F3: u32 = 0x8000_c0c0; // EW ALU Max, [31]=1
 const DPU_EW_CFG_MUL_F3: u32 = 0x810f_4094; // EW MUL, [31]=1 Add-first
 
 /// `0x40b0` `DPU_OUT_CVT_SCALE` flags.
@@ -143,6 +144,7 @@ const RDMA_ERDMA_DISABLE: u32 = 0x0000_0001;
 const RDMA_ERDMA_DISABLE_CONV: u32 = 0x0000_0041; // [F3-EXT] disabled with [6:4]=4
 const RDMA_ERDMA_I8_PIX_F3: u32 = 0x4000_0044; // [F3-EXT] per-pixel 8-bit
 const RDMA_ERDMA_I8_CH_F3: u32 = 0x0000_0044; // [F3-EXT] per-channel 8-bit
+const RDMA_ERDMA_I8_CH_BY_PIX_F3: u32 = 0x8000_0044; // [F3-EXT] per-channel-by-pixel 8-bit ([1,1,H,W] -> [1,C,H,W])
 const RDMA_ERDMA_FP16_PIX_F3: u32 = 0x4000_0048; // [F3-EXT] per-pixel 16-bit FP16
 
 const RDMA_FEAT_FLY_I8: u32 = 0x0000_0009; // flying_mode=1, mrdma_fp16tofp32_en=1
@@ -458,8 +460,37 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
 fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf_stride = oh * ow;
-    let out_ratio = (ew.b_scale as f64) / ((io.output_scale as f64) * 16384.0);
+    let is_sub = ew.op == crate::ir::engine::EwOpKind::Sub;
+    let ew_cfg = match ew.op {
+        crate::ir::engine::EwOpKind::Max => DPU_EW_CFG_MAX_F3,
+        _ => DPU_EW_CFG_ADD_F3,
+    };
+    let (ew_scale_reg, common_scale) = if io.input_scale > ew.b_scale {
+        let ratio_b = 16384.0 * ((ew.b_scale as f64) / (io.input_scale as f64));
+        let (mul_b, sh_b) = quantize_ratio_f64(ratio_b, 31);
+        let mul_bits = if is_sub {
+            ((-(mul_b as i32)) as i16 as u16) as u32
+        } else {
+            mul_b
+        };
+        ((((sh_b as u32) & 0x3f) << 16) | mul_bits, io.input_scale as f64)
+    } else {
+        let base_mul = if is_sub {
+            ((-16384i16) as u16) as u32
+        } else {
+            0x0000_4000u32
+        };
+        (base_mul, ew.b_scale as f64)
+    };
+    let out_ratio = common_scale / ((io.output_scale as f64) * 16384.0);
     let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31);
+    let (erdma_cfg, erdma_stride) = match ew.broadcast {
+        EwBroadcast::PerPixel => (RDMA_ERDMA_I8_PIX_F3, surf_stride),
+        EwBroadcast::PerChannel => (RDMA_ERDMA_I8_CH_F3, 1),
+        EwBroadcast::PerChannelByPixel => (RDMA_ERDMA_I8_CH_BY_PIX_F3, surf_stride),
+    };
+    let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
+    let b_addr = addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride;
 
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
     r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
@@ -487,10 +518,10 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
-    r_dpu(regs, 0x407c, DPU_EW_CFG_ADD_F3);
+    r_dpu(regs, 0x407c, ew_cfg);
     // F3 0x4080[15:0] is a 16-bit signed offset; [31:16] is a separate hardware field.
     r_dpu(regs, 0x4080, ((-ew.b_zp) as u32) & 0xffff);
-    r_dpu(regs, 0x4084, 0x0000_4000);
+    r_dpu(regs, 0x4084, ew_scale_reg);
     r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
@@ -504,16 +535,16 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     r_rdma(regs, 0x500c, ow - 1);
     r_rdma(regs, 0x5010, oh - 1);
     r_rdma(regs, 0x5014, oc - 1);
-    r_rdma(regs, 0x5018, addrs.input_addr + task.input_offset);
+    r_rdma(regs, 0x5018, a_addr);
     r_rdma(regs, 0x501c, RDMA_BRDMA_ALU_MUL_TRT);
     r_rdma(regs, 0x5020, 0);
     r_rdma(regs, 0x5024, addrs.bias_addr);
     r_rdma(regs, 0x5028, 0);
     r_rdma(regs, 0x502c, 0);
     r_rdma(regs, 0x5030, 0);
-    r_rdma(regs, 0x5034, RDMA_ERDMA_I8_PIX_F3);
-    r_rdma(regs, 0x5038, addrs.input_b_addr + task.input_offset);
-    r_rdma(regs, 0x5040, surf_stride);
+    r_rdma(regs, 0x5034, erdma_cfg);
+    r_rdma(regs, 0x5038, b_addr);
+    r_rdma(regs, 0x5040, erdma_stride);
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
     r_rdma(regs, 0x5048, 0);
     r_rdma(regs, 0x504c, 0);
@@ -585,9 +616,14 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     r_rdma(regs, 0x5028, 0);
     r_rdma(regs, 0x502c, 0);
     r_rdma(regs, 0x5030, 0);
-    r_rdma(regs, 0x5034, RDMA_ERDMA_I8_CH_F3);
+    let (erdma_cfg, erdma_stride) = match ew.broadcast {
+        EwBroadcast::PerPixel => (RDMA_ERDMA_I8_PIX_F3, surf_stride),
+        EwBroadcast::PerChannel => (RDMA_ERDMA_I8_CH_F3, 1),
+        EwBroadcast::PerChannelByPixel => (RDMA_ERDMA_I8_CH_BY_PIX_F3, surf_stride),
+    };
+    r_rdma(regs, 0x5034, erdma_cfg);
     r_rdma(regs, 0x5038, addrs.input_b_addr);
-    r_rdma(regs, 0x5040, 1);
+    r_rdma(regs, 0x5040, erdma_stride);
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
     r_rdma(regs, 0x5048, 0);
     r_rdma(regs, 0x504c, 0);
@@ -729,6 +765,172 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
 }
 
+fn emit_spatial_concat(
+    io: &TensorIoMeta,
+    sc: &SpatialConcatDesc,
+    task: &SplitTask,
+    addrs: &RegCmdAddrs,
+    regs: &mut Vec<u64>,
+) {
+    let k = task.num as usize;
+    let bw = sc.in_widths[k];
+    let bh = sc.in_heights[k];
+    let c = io.output_channels;
+    let dst_surf = io.output_height * io.output_width;
+    let in_sc = *sc.scales.get(k).unwrap_or(&io.output_scale);
+    let in_zp = *sc.zps.get(k).unwrap_or(&io.output_zp);
+    let need_requant = (in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp;
+
+    let (out_zp_reg, out_mul_reg, out_sh_reg, bs_cfg, brdma_cfg, brdma_addr) = if need_requant {
+        let ratio = (in_sc as f64) / (io.output_scale as f64);
+        let (mul, sh) = quantize_ratio_f64(ratio, 31);
+        (
+            io.output_zp as u32,
+            DPU_OUT_CVT_SCALE_EN | mul,
+            sh as u32,
+            DPU_BS_CFG_SCALAR_BRDMA,
+            RDMA_BRDMA_ALU_MUL_TRT,
+            addrs.bias_addr + (k as u32) * 64,
+        )
+    } else {
+        (0u32, DPU_OUT_CVT_SCALE_ID, 0u32, DPU_BS_CFG_BYPASS, 0u32, 0u32)
+    };
+
+    r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
+    r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
+    r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
+    r_dpu(regs, 0x4010, DPU_FMT_I8_TO_I8);
+    r_dpu(regs, 0x4014, 0);
+    r_dpu(regs, 0x4018, addrs.output_addr + task.output_offset);
+    r_dpu(regs, 0x401c, dst_surf);
+    r_dpu(regs, 0x4020, bw - 1);
+    r_dpu(regs, 0x4024, bh - 1);
+    r_dpu(regs, 0x4028, 0);
+    r_dpu(regs, 0x402c, c - 1);
+    r_dpu(regs, 0x4030, ((c - 1) << 16) | DPU_WDMA_BURST16);
+    r_dpu(regs, 0x4034, ((bh - 1) << 16) | (bw - 1));
+    r_dpu(regs, 0x4038, bs_cfg);
+    r_dpu(regs, 0x403c, 0);
+    r_dpu(regs, 0x4044, if need_requant { 0 } else { DPU_BS_MUL_CFG_BYPASS });
+    r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4050, if need_requant { 0 } else { DPU_BS_OW_CFG_BYPASS_F3 });
+    r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
+    r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4080, 0);
+    r_dpu(regs, 0x4084, 1);
+    r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40ac, out_zp_reg);
+    r_dpu(regs, 0x40b0, out_mul_reg);
+    r_dpu(regs, 0x40b4, out_sh_reg);
+    r_dpu(regs, 0x40b8, dst_surf - bw * bh);
+    r_dpu(regs, 0x40bc, 0);
+    r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
+    r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+    r_rdma(regs, 0x500c, bw - 1);
+    r_rdma(regs, 0x5010, bh - 1);
+    r_rdma(regs, 0x5014, c - 1);
+    r_rdma(regs, 0x5018, addrs.input_addr + task.input_offset);
+    r_rdma(regs, 0x501c, brdma_cfg);
+    r_rdma(regs, 0x5020, 0);
+    r_rdma(regs, 0x5024, brdma_addr);
+    for r in [0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+    r_rdma(regs, 0x5034, RDMA_ERDMA_DISABLE);
+    r_rdma(regs, 0x5038, 0);
+    r_rdma(regs, 0x5040, 0);
+    r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
+    for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
+    emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
+}
+
+fn emit_atom_transpose(
+    at: &AtomTransposeDesc,
+    task: &SplitTask,
+    addrs: &RegCmdAddrs,
+    regs: &mut Vec<u64>,
+) {
+    let k = task.num as usize;
+    let s_in = at.s_in[k];
+    let p_total = at.p_in;
+    let p_chunk = task.input_banks.max(1);
+    let c_out = p_chunk * FEATURE_ATOMIC_SIZE;
+    let dst_surf = at.dst_surf_atoms;
+    let dst_addr = addrs.output_addr + task.output_offset + at.dst_pix_offs[k] * FEATURE_ATOMIC_SIZE;
+    let src_addr = addrs.input_addr + task.input_offset;
+    let line_notch = p_total.saturating_sub(1);
+    let surf_notch = (-(((s_in.saturating_sub(1)) * p_total) as i32)) as u32;
+
+    r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
+    r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
+    r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
+    r_dpu(regs, 0x4010, DPU_FMT_I8_TO_I8);
+    r_dpu(regs, 0x4014, 0);
+    r_dpu(regs, 0x4018, dst_addr);
+    r_dpu(regs, 0x401c, dst_surf);
+    r_dpu(regs, 0x4020, 0);
+    r_dpu(regs, 0x4024, s_in - 1);
+    r_dpu(regs, 0x4028, 0);
+    r_dpu(regs, 0x402c, c_out - 1);
+    r_dpu(regs, 0x4030, ((c_out - 1) << 16) | DPU_WDMA_BURST16);
+    r_dpu(regs, 0x4034, (s_in - 1) << 16);
+    r_dpu(regs, 0x4038, DPU_BS_CFG_BYPASS);
+    r_dpu(regs, 0x403c, 0);
+    r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
+    r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
+    r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4080, 0);
+    r_dpu(regs, 0x4084, 1);
+    r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40ac, 0);
+    r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
+    r_dpu(regs, 0x40b4, 0);
+    r_dpu(regs, 0x40b8, dst_surf.saturating_sub(s_in));
+    r_dpu(regs, 0x40bc, 0);
+    r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
+    r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+    r_rdma(regs, 0x500c, 0);
+    r_rdma(regs, 0x5010, s_in - 1);
+    r_rdma(regs, 0x5014, c_out - 1);
+    r_rdma(regs, 0x5018, src_addr);
+    for r in [0x501c, 0x5020, 0x5024, 0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+    r_rdma(regs, 0x5034, RDMA_ERDMA_DISABLE);
+    r_rdma(regs, 0x5038, 0);
+    r_rdma(regs, 0x5040, 0);
+    r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
+    r_rdma(regs, 0x5048, 0);
+    r_rdma(regs, 0x504c, surf_notch);
+    r_rdma(regs, 0x5064, 0);
+    r_rdma(regs, 0x506c, 0);
+    r_rdma(regs, 0x5078, line_notch);
+    r_rdma(regs, 0x507c, 0);
+    emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
+}
+
 fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
     let (iw, ih, ow) = (io.input_width, io.input_height, io.output_width);
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
@@ -817,7 +1019,7 @@ fn emit_conv_normal(
     let k_word = ((kw - 1) << 8) | (kh - 1);
     let reuse = if wnum > 0 { task.cbuf_reuse_row * surf } else { 0 };
     let dpu_lines = win_orows - 1;
-    let feature_addr = addrs.input_addr + task.input_offset;
+    let feature_addr = addrs.input_addr + task.input_offset + conv.in_ch_offset * inw * full_inh;
     let output_addr = addrs.output_addr + task.output_offset;
     let weight_addr = addrs.weight_addr;
     let bias_addr = addrs.bias_addr;
@@ -1043,18 +1245,15 @@ fn emit_conv_normal(
             r_cna(regs, 0x1144, 0);
             r_cna(regs, 0x118c, ((inw / 16) << 16) | ((inw / 16) - 1));
         } else {
-            let dw_split = capped || dw || is_deconv;
             let oc_pad = align_up(oc as usize, 2) as u32;
             let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
-            let data_banks = if dw_split {
-                task.input_banks.clamp(5, 6)
-            } else {
-                task.input_banks.clamp(4, 6)
-            };
+            let data_banks = task.input_banks.clamp(4, 6);
             let wt_banks = 8u32.saturating_sub(data_banks).max(1);
             // Weight reuse across tiled tasks (0x1038[31]) is only safe when the full weight
-            // tensor fits inside the CBUF weight banks without ring-buffer wrap-around.
-            let can_reuse_wt = wnum > 0 && wt_bytes <= wt_banks * 64 * 1024;
+            // tensor fits inside (wt_banks - 1) CBUF weight banks without ring-buffer wrap-around
+            // (silicon verified: wt_bytes == 4*64KB with wt_banks=4 overwrites the first 64KB).
+            let can_reuse_wt =
+                wnum > 0 && wt_bytes <= wt_banks.saturating_sub(1) * 64 * 1024;
             let cbuf_con1 = 0x4000_0000 | (data_banks << 8) | data_banks;
             let cbuf_addr_base = data_banks << 26;
             r_cna(regs, 0x100c, if dw { CNA_CONV_CON1_DW } else { CNA_CONV_CON1_NORMAL });
@@ -1295,10 +1494,14 @@ pub fn emit_regcmd_f3(
             emit_lut_init(&ctx.luts[lut_id.0], *sync_prev, addrs, &mut regs)
         }
         ScheduledOpKind::Fp16ToI8 => emit_fp16_to_i8(io, addrs, &mut regs),
-        ScheduledOpKind::Elementwise(ew) if ew.is_mul => emit_mul(io, ew, task, addrs, &mut regs),
+        ScheduledOpKind::Elementwise(ew) if ew.op == crate::ir::engine::EwOpKind::Mul => {
+            emit_mul(io, ew, task, addrs, &mut regs)
+        }
         ScheduledOpKind::Elementwise(ew) => emit_add(io, ew, task, addrs, &mut regs),
         ScheduledOpKind::MaxPool(pool) => emit_maxpool(io, pool, task, addrs, &mut regs),
         ScheduledOpKind::Concat(concat) => emit_concat(io, concat, task, addrs, &mut regs),
+        ScheduledOpKind::SpatialConcat(sc) => emit_spatial_concat(io, sc, task, addrs, &mut regs),
+        ScheduledOpKind::AtomTranspose(at) => emit_atom_transpose(at, task, addrs, &mut regs),
         ScheduledOpKind::Resize => emit_resize(io, task, addrs, &mut regs),
         ScheduledOpKind::Conv(conv) => emit_conv_normal(io, conv, task, addrs, ctx, &mut regs),
     }

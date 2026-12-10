@@ -57,6 +57,9 @@ impl<'a> ConvCoefParams<'a> {
     }
 
     fn weight_sum(&self, oc: usize) -> i32 {
+        if self.weights_oihw.is_empty() {
+            return 0;
+        }
         let mut sum: i32 = 0;
         if self.depthwise {
             for ky in 0..self.kh {

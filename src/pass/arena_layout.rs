@@ -144,12 +144,27 @@ impl SchedulePass for ArenaLayoutPass {
                             mark(ci, op_i);
                         }
                     }
+                    ScheduledOpKind::SpatialConcat(sc) => {
+                        for &ci in &sc.inputs {
+                            mark(ci, op_i);
+                        }
+                    }
+                    ScheduledOpKind::AtomTranspose(at) => {
+                        for &ci in &at.inputs {
+                            mark(ci, op_i);
+                        }
+                    }
                     ScheduledOpKind::Elementwise(ew) => {
                         mark(op.io.input_index, op_i);
-                        mark(ew.input_b_index, op_i);
+                        if !ew.input_b_is_const {
+                            mark(ew.input_b_index, op_i);
+                        }
                     }
                     ScheduledOpKind::Conv(c) => {
                         mark(op.io.input_index, op_i);
+                        if let Some((wt_idx, _)) = c.dynamic_weight {
+                            mark(wt_idx, op_i);
+                        }
                         if let Some((b_idx, _, _)) = c.ew_add {
                             mark(b_idx, op_i);
                         }

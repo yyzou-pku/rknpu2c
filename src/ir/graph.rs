@@ -72,6 +72,10 @@ pub enum ActKind {
     Clip { min_bits: u32, max_bits: u32 },
     /// LeakyReLU: x if x >= 0 else alpha * x.
     LeakyRelu { alpha_bits: u32 },
+    /// Exponential for Softmax: exp(min(x, 0)) over [-12, 0] -> [0, 1].
+    Exp,
+    /// Reciprocal for Softmax normalization: 1 / max(x * factor, 1) over [0, x_max] -> [0, 1].
+    Recip { x_max_bits: u32, factor_bits: u32 },
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -111,6 +115,14 @@ impl ActKind {
         }
     }
 
+    #[inline]
+    pub fn recip(x_max: f32, factor: f32) -> Self {
+        Self::Recip {
+            x_max_bits: x_max.to_bits(),
+            factor_bits: factor.to_bits(),
+        }
+    }
+
     pub fn eval(self, x: f64) -> f64 {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
@@ -130,6 +142,20 @@ impl ActKind {
             ActKind::LeakyRelu { alpha_bits } => {
                 let a = f32::from_bits(alpha_bits) as f64;
                 if x >= 0.0 { x } else { a * x }
+            }
+            ActKind::Exp => {
+                if x >= 0.0 {
+                    1.0
+                } else {
+                    x.exp()
+                }
+            }
+            ActKind::Recip {
+                x_max_bits: _,
+                factor_bits,
+            } => {
+                let f = f32::from_bits(factor_bits) as f64;
+                1.0 / (x * f).max(1.0)
             }
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
@@ -161,6 +187,11 @@ impl ActKind {
             ActKind::LeakyRelu { alpha_bits } => {
                 let a = f32::from_bits(alpha_bits) as f64;
                 Some((8.0, 8.0, 1.0, a))
+            }
+            ActKind::Exp => Some((12.0, 1.0, 0.0, 0.0)),
+            ActKind::Recip { x_max_bits, .. } => {
+                let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
+                Some((xm, 1.0, 0.0, 0.0))
             }
             ActKind::None | ActKind::Relu => None,
         }
@@ -194,7 +225,12 @@ pub enum GraphOp {
         trans_b: bool,
     },
     Add,
+    Sub,
     Mul,
+    Max {
+        a_ch_offset: u32,
+        b_ch_offset: u32,
+    },
     Sigmoid,
     Relu,
     Gelu,
@@ -214,6 +250,12 @@ pub enum GraphOp {
         splits: Vec<usize>,
     },
     ReduceSum {
+        axis: i32,
+    },
+    ReduceMean {
+        axis: i32,
+    },
+    ReduceMax {
         axis: i32,
     },
     ConvTranspose {
@@ -243,6 +285,42 @@ pub enum GraphOp {
     },
     Cast {
         to: DType,
+    },
+    /// Softmax along normalized axis (channel axis=1 or spatial axis=2/3).
+    Softmax {
+        axis: i32,
+    },
+    /// General tensor permutation (lowered to 4x4 block transpose + DPU AtomTranspose).
+    Transpose {
+        perm: Vec<usize>,
+    },
+    /// Activation x Activation (or static weight) matrix multiplication.
+    /// When `trans_a` is true, computes `A^T @ B` where `A` is `[1, K, M]` and `B` is `[1, K, N]`.
+    MatMul {
+        trans_a: bool,
+        trans_b: bool,
+        scale_mul: f32,
+    },
+    /// 16-channel chunk of dynamic 1x1 pointwise Conv (`X` in `[1, K, H, W]`, `W` in `[1, K, M_h, M_w]`),
+    /// where `W`'s surface `wt_ch_offset/16` in Scratch arena is consumed directly as CNA weights.
+    DynamicConv1x1 {
+        in_ch_offset: u32,
+        wt_ch_offset: u32,
+        oc: usize,
+        scale_mul: f32,
+    },
+    /// 16-channel 4x4 stride-4 block transpose Conv reading surface `in_ch_offset/16` as `[1, 16, 4*b_blocks, 4]`.
+    BlockTranspose4x4 {
+        in_ch_offset: u32,
+        b_blocks: u32,
+    },
+    /// DPU hardware atom-level transpose: swaps `[s_in surfaces, p_in pixels, 16]` -> `[p_in surfaces, s_in pixels, 16]`,
+    /// writing each input branch `k` at pixel offset `dst_pix_offs[k]` within `dst_surf_atoms` per surface.
+    AtomTranspose {
+        s_in: Vec<u32>,
+        p_in: u32,
+        dst_surf_atoms: u32,
+        dst_pix_offs: Vec<u32>,
     },
 }
 

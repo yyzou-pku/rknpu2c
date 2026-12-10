@@ -59,17 +59,24 @@ pub fn emit_rknn_v1004(
                     ActKind::Sigmoid => format!("{base}+Sigmoid"),
                     ActKind::Clip { .. } => format!("{base}+Clip"),
                     ActKind::LeakyRelu { .. } => format!("{base}+LeakyRelu"),
+                    ActKind::Exp => format!("{base}+Exp"),
+                    ActKind::Recip { .. } => format!("{base}+Recip"),
                 };
                 if c.ew_add.is_some() {
                     s.push_str("+Add");
                 }
                 s
             }
-            ScheduledOpKind::Elementwise(e) => {
-                if e.is_mul { "Mul".to_string() } else { "Add".to_string() }
-            }
+            ScheduledOpKind::Elementwise(e) => match e.op {
+                crate::ir::engine::EwOpKind::Add => "Add".to_string(),
+                crate::ir::engine::EwOpKind::Sub => "Sub".to_string(),
+                crate::ir::engine::EwOpKind::Mul => "Mul".to_string(),
+                crate::ir::engine::EwOpKind::Max => "Max".to_string(),
+            },
             ScheduledOpKind::MaxPool(_) => "MaxPool".to_string(),
             ScheduledOpKind::Concat(_) => "Concat".to_string(),
+            ScheduledOpKind::SpatialConcat(_) => "SpatialConcat".to_string(),
+            ScheduledOpKind::AtomTranspose(_) => "AtomTranspose".to_string(),
             ScheduledOpKind::Resize => "Resize".to_string(),
             ScheduledOpKind::LutInit { .. } => "LutInit".to_string(),
             ScheduledOpKind::Fp16ToI8 => "FP16ToI8".to_string(),
@@ -94,15 +101,31 @@ pub fn emit_rknn_v1004(
             is_last_op: op_i + 1 == num_ops,
         };
         let input_b_addr = match &op.kind {
-            ScheduledOpKind::Elementwise(ew) => prog.tensor_addr(ew.input_b_index),
+            ScheduledOpKind::Elementwise(ew) => {
+                if ew.input_b_is_const {
+                    op.packed.weight_arena_off
+                } else {
+                    prog.tensor_addr(ew.input_b_index)
+                }
+            }
             ScheduledOpKind::Conv(c) => c.ew_add.map_or(0, |(b_idx, _, _)| prog.tensor_addr(b_idx)),
             _ => 0,
+        };
+        let weight_addr = match &op.kind {
+            ScheduledOpKind::Conv(c) => {
+                if let Some((wt_idx, wt_off)) = c.dynamic_weight {
+                    prog.tensor_addr(wt_idx) + wt_off
+                } else {
+                    op.packed.weight_arena_off
+                }
+            }
+            _ => op.packed.weight_arena_off,
         };
         let addrs = RegCmdAddrs {
             input_addr: prog.tensor_addr(op.io.input_index),
             input_b_addr,
             output_addr: prog.tensor_addr(op.io.output_index),
-            weight_addr: op.packed.weight_arena_off,
+            weight_addr,
             bias_addr: op.packed.bias_arena_off,
         };
         let en_mask: u32 = match &op.kind {
@@ -120,6 +143,16 @@ pub fn emit_rknn_v1004(
             let task_addrs = if let ScheduledOpKind::Concat(c) = &op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(c.inputs[task.num as usize]),
+                    ..addrs
+                }
+            } else if let ScheduledOpKind::SpatialConcat(sc) = &op.kind {
+                RegCmdAddrs {
+                    input_addr: prog.tensor_addr(sc.inputs[task.num as usize]),
+                    ..addrs
+                }
+            } else if let ScheduledOpKind::AtomTranspose(at) = &op.kind {
+                RegCmdAddrs {
+                    input_addr: prog.tensor_addr(at.inputs[task.num as usize]),
                     ..addrs
                 }
             } else {
@@ -219,12 +252,7 @@ pub fn emit_rknn_v1004(
     }
 
     let mut io_list: Vec<RknnIoFfi> = Vec::new();
-    for idx in 0..prog.graph.tensors.len() {
-        let is_in = is_consumed[idx] && !is_produced[idx];
-        let is_out = is_produced[idx] && !is_consumed[idx];
-        if !is_in && !is_out {
-            continue;
-        }
+    let push_io = |io_list: &mut Vec<RknnIoFfi>, idx: usize, is_in: bool| {
         let s = &prog.eng.surfaces[idx];
         let dims = s.dims_nhwc;
         let (scale, zp) = tensor_scale_zp(&s.quant);
@@ -253,6 +281,22 @@ pub fn emit_rknn_v1004(
             scratch_off,
             byte_size,
         });
+    };
+    for idx in 0..prog.graph.tensors.len() {
+        if is_consumed[idx] && !is_produced[idx] {
+            push_io(&mut io_list, idx, true);
+        }
+    }
+    if !prog.graph.outputs.is_empty() {
+        for &out_tid in &prog.graph.outputs {
+            push_io(&mut io_list, out_tid.0, false);
+        }
+    } else {
+        for idx in 0..prog.graph.tensors.len() {
+            if is_produced[idx] && !is_consumed[idx] {
+                push_io(&mut io_list, idx, false);
+            }
+        }
     }
 
     let in_name = prog.graph.tensor(prog.graph.inputs[0]).name.as_str();

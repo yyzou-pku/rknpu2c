@@ -926,6 +926,12 @@ fn calc_asym_i8(rmin: f32, rmax: f32) -> (f32, i8) {
     (scale, zp)
 }
 
+fn calc_sym_i8(rmin: f32, rmax: f32) -> (f32, i8) {
+    let abs_max = rmin.abs().max(rmax.abs());
+    let scale = (abs_max / 127.0).max(1e-7);
+    (scale, 0i8)
+}
+
 fn ensure_act_qdq(
     tname: &str,
     act_qparams: &HashMap<String, (f32, i8)>,
@@ -995,6 +1001,8 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                 | "Squeeze"
                 | "Unsqueeze"
                 | "Split"
+                | "Slice"
+                | "ReduceMax"
         ) {
             if let Some(in0) = node.input.first() {
                 if let Some(&qp) = act_qparams.get(in0) {
@@ -1074,6 +1082,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                             | "Flatten"
                             | "Squeeze"
                             | "Unsqueeze"
+                            | "ReduceMax"
                     );
                     let uses = use_cnt.get(cur).copied().unwrap_or(0);
                     if is_passthrough {
@@ -1111,12 +1120,76 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                     | "Squeeze"
                     | "Unsqueeze"
                     | "Split"
+                    | "Slice"
+                    | "ReduceMax"
             ) {
                 if let Some(in0) = node.input.first() {
                     if let Some(&qp) = act_qparams.get(in0) {
                         for out in &node.output {
                             if !out.is_empty() {
                                 act_qparams.insert(out.clone(), qp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enforce symmetric quantization (zp = 0) on both operands of dynamic activation x activation
+        // MatMul nodes (and walk back through non-requantizing layout ops like Transpose/Split/Reshape)
+        // so CNA 1x1 dynamic MatMul has zero input/weight zero-point correction terms.
+        let mut sym_roots: Vec<String> = Vec::new();
+        for node in &g.node {
+            if node.op_type() == "MatMul"
+                && node.input.len() >= 2
+                && !init_map.contains_key(&node.input[0])
+                && !init_map.contains_key(&node.input[1])
+            {
+                for inp in &node.input[..2] {
+                    let mut cur = inp.as_str();
+                    while !cur.is_empty() {
+                        sym_roots.push(cur.to_string());
+                        if let Some(&pi) = prod_of.get(cur) {
+                            let pn = &g.node[pi];
+                            if matches!(
+                                pn.op_type(),
+                                "Transpose" | "Reshape" | "Split" | "Slice" | "Flatten" | "Squeeze" | "Unsqueeze"
+                            ) {
+                                cur = pn.input.first().map(|s| s.as_str()).unwrap_or("");
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if !sym_roots.is_empty() {
+            for tname in sym_roots {
+                if let Some(&(rmin, rmax)) = calib.ranges.get(&tname) {
+                    act_qparams.insert(tname, calc_sym_i8(rmin, rmax));
+                }
+            }
+            for node in &g.node {
+                if matches!(
+                    node.op_type(),
+                    "MaxPool"
+                        | "Resize"
+                        | "Reshape"
+                        | "Transpose"
+                        | "Flatten"
+                        | "Squeeze"
+                        | "Unsqueeze"
+                        | "Split"
+                        | "Slice"
+                        | "ReduceMax"
+                ) {
+                    if let Some(in0) = node.input.first() {
+                        if let Some(&qp) = act_qparams.get(in0) {
+                            for out in &node.output {
+                                if !out.is_empty() {
+                                    act_qparams.insert(out.clone(), qp);
+                                }
                             }
                         }
                     }
@@ -1150,6 +1223,19 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
             }
         }
         for (idx, n) in orig_nodes.iter().enumerate() {
+            if n.op_type() == "MatMul" {
+                // Keep scalar Mul immediately after MatMul (e.g. attention 1/sqrt(d_k) scaling)
+                // intact so onnx.rs can fold it into MatMul scale_mul without a 4D DWConv.
+                if let Some(mm_out) = n.output.first() {
+                    if let Some(mm_users) = users_of.get(mm_out.as_str()) {
+                        for &ui in mm_users {
+                            if orig_nodes[ui].op_type() == "Mul" {
+                                gelu_protected_nodes.insert(ui);
+                            }
+                        }
+                    }
+                }
+            }
             if n.op_type() != "Erf" {
                 continue;
             }
@@ -1198,11 +1284,11 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
             }
         }
 
-        // Rewrite standalone Add/Mul/Div(4D_act, scalar_or_per_ch_const) into exact 1x1 DWConv
+        // Rewrite standalone Add/Sub/Mul/Div(4D_act, scalar_or_per_ch_const) into exact 1x1 DWConv
         // (excluding Erf-based GELU subgraphs).
         let is_gelu_part = gelu_protected_nodes.contains(&orig_idx);
         if !is_gelu_part
-            && matches!(op.as_str(), "Add" | "Mul" | "Div")
+            && matches!(op.as_str(), "Add" | "Sub" | "Mul" | "Div")
             && node.input.len() == 2
         {
             let a_is_init = init_map.contains_key(&node.input[0]);
@@ -1217,7 +1303,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                     .strip_suffix("_DequantizeLinear_Output")
                     .unwrap_or(&act_in);
                 if let Some(sh) = calib.shapes.get(act_raw) {
-                    if sh.len() == 4 {
+                    if sh.len() == 4 && sh[2] <= 4096 && sh[3] <= 4096 {
                         let c = sh[1];
                         let c_arr = extract_f32(&init_map[&const_in]);
                         if c_arr.len() == 1 || c_arr.len() == c {
@@ -1227,6 +1313,11 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                                 let cv = if c_arr.len() == 1 { c_arr[0] } else { c_arr[ch] };
                                 match op.as_str() {
                                     "Add" => b_vals[ch] = cv,
+                                    "Sub" if b_is_init => b_vals[ch] = -cv,
+                                    "Sub" => {
+                                        w_vals[ch] = -1.0;
+                                        b_vals[ch] = cv;
+                                    }
                                     "Mul" => w_vals[ch] = cv,
                                     "Div" => w_vals[ch] = if cv.abs() > 1e-12 { 1.0 / cv } else { 0.0 },
                                     _ => {}

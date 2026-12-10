@@ -405,14 +405,37 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
         }
     }
 
-    // Track zero-cost layout aliases (e.g. Flatten / Reshape [1, C, 1, 1] <-> [1, C]).
+    // Track zero-cost layout aliases (e.g. Flatten / Reshape [1, C, 1, 1] <-> [1, C]),
+    // channel-packed 4D views `[1, K, M, S]` stored physically as `[1, K*M, S]`,
+    // and split multi-head 4D tensors `[1, H, M, S]` represented as H separate 3D/4D head tensors
+    // plus a lazy-transpose flag (`is_transposed = true` => physical `[1, S, M]` represents logical `[1, M, S]`).
     let mut alias_map: HashMap<String, String> = HashMap::new();
+    let mut packed_4d: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut head_spatial: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut multi_head: HashMap<String, (Vec<TensorId>, bool)> = HashMap::new();
     let resolve_alias = |raw: &str, alias_map: &HashMap<String, String>| -> String {
         let mut cur = canonical_act(raw);
         while let Some(next) = alias_map.get(&cur) {
             cur = next.clone();
         }
         cur
+    };
+    let quantize_f32_asym_i8 = |vals: &[f32]| -> (Vec<u8>, f32, i32) {
+        let mut lo = 0.0f32;
+        let mut hi = 0.0f32;
+        for &v in vals {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        let scale = ((hi - lo) / 255.0).max(1e-7);
+        let zp = ((-128.0 - lo / scale).round() as i32).clamp(-128, 127);
+        let data: Vec<u8> = vals
+            .iter()
+            .map(|&v| ((v / scale).round() as i32 + zp).clamp(-128, 127) as i8 as u8)
+            .collect();
+        (data, scale, zp)
     };
 
     for (node_idx, n) in og.node.iter().enumerate() {
@@ -442,7 +465,8 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
 
         match ot {
             "Conv" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let w = get_quant_const(&mut graph, &n.input[1], true)?;
                 let b = if n.input.len() > 2 && dq_by_out.contains_key(n.input[2].as_str()) {
@@ -519,11 +543,53 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 let trans_b = attr_int(n, "transB", 1) != 0;
                 graph.add_node(node_name, GraphOp::Gemm { trans_b }, vec![x, w, b], vec![y]);
             }
-            "ReduceMean" | "GlobalAveragePool" => {
+            "GlobalAveragePool" => {
                 let x_name = resolve_alias(&n.input[0], &alias_map);
                 let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 graph.add_node(node_name, GraphOp::GlobalAvgPool, vec![x], vec![y]);
+            }
+            "ReduceMean" => {
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let rank = graph.tensors[x.0].shape.len() as i32;
+                let raw_axes: Vec<i32> = if let Some(ax_in) = n.input.get(1).filter(|s| !s.is_empty()) {
+                    inits
+                        .get(ax_in.as_str())
+                        .map(|tp| extract_ints(tp))
+                        .unwrap_or_else(|| vec![2, 3])
+                } else {
+                    attr_ints(n, "axes", &[2, 3]).into_iter().map(|v| v as i32).collect()
+                };
+                let mut axes: Vec<i32> = raw_axes
+                    .into_iter()
+                    .map(|a| if a < 0 { a + rank } else { a })
+                    .collect();
+                axes.sort_unstable();
+                if axes == [1] {
+                    graph.add_node(node_name, GraphOp::ReduceMean { axis: 1 }, vec![x], vec![y]);
+                } else if axes == [2, 3] {
+                    graph.add_node(node_name, GraphOp::GlobalAvgPool, vec![x], vec![y]);
+                } else {
+                    bail!("Unsupported ReduceMean axes={axes:?} (node {node_name})");
+                }
+            }
+            "ReduceMax" => {
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let rank = graph.tensors[x.0].shape.len() as i32;
+                let raw_axis = if let Some(ax_in) = n.input.get(1).filter(|s| !s.is_empty()) {
+                    inits
+                        .get(ax_in.as_str())
+                        .and_then(|tp| extract_ints(tp).first().copied())
+                        .unwrap_or(1)
+                } else {
+                    *attr_ints(n, "axes", &[1]).first().unwrap_or(&1) as i32
+                };
+                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
+                graph.add_node(node_name, GraphOp::ReduceMax { axis }, vec![x], vec![y]);
             }
             "ReduceSum" => {
                 let x_name = resolve_alias(&n.input[0], &alias_map);
@@ -542,9 +608,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 graph.add_node(node_name, GraphOp::ReduceSum { axis }, vec![x], vec![y]);
             }
             "Flatten" | "Reshape" | "Squeeze" | "Unsqueeze" => {
-                let x_name = resolve_alias(&n.input[0], &alias_map);
-                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
-                let in_sh = &graph.tensors[x.0].shape;
+                let in0_cname = canonical_act(&n.input[0]);
                 let out_raw = &n.output[0];
                 let out_cname = canonical_act(out_raw);
                 let out_sh = shapes
@@ -552,13 +616,99 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     .or_else(|| shapes.get(out_raw.as_str()))
                     .cloned()
                     .unwrap_or_default();
+
+                // Re-merging a split multi-head `[1, H, M, S]` tensor back to `[1, H*M, H_sp, W_sp]` (or `[1, H*M, S]`).
+                if let Some((heads, is_t)) = multi_head.get(&in0_cname).cloned() {
+                    let h_cnt = heads.len();
+                    let h0_sh = graph.tensors[heads[0].0].shape.clone();
+                    let (m_phys, s_phys) = if h0_sh.len() == 4 {
+                        (h0_sh[1], h0_sh[2] * h0_sh[3])
+                    } else {
+                        (h0_sh[1], h0_sh[2])
+                    };
+                    let (m_log, s_log) = if is_t { (s_phys, m_phys) } else { (m_phys, s_phys) };
+                    let out_matches = (out_sh.len() == 4
+                        && out_sh[0] == 1
+                        && out_sh[1] == h_cnt * m_log
+                        && out_sh[2] * out_sh[3] == s_log)
+                        || (out_sh.len() == 3
+                            && out_sh[0] == 1
+                            && out_sh[1] == h_cnt * m_log
+                            && out_sh[2] == s_log);
+                    if out_matches {
+                        let mut cat_ins = Vec::with_capacity(h_cnt);
+                        for (hi, htid) in heads.into_iter().enumerate() {
+                            if is_t {
+                                let h_dtype = graph.tensors[htid.0].dtype;
+                                let h_quant = graph.tensors[htid.0].quant.clone();
+                                let tr_sh = if out_sh.len() == 4 {
+                                    vec![1, m_log, out_sh[2], out_sh[3]]
+                                } else {
+                                    vec![1, m_log, s_log]
+                                };
+                                let tr_tid = graph.add_tensor(
+                                    format!("{node_name}_h{hi}_tr"),
+                                    tr_sh,
+                                    h_dtype,
+                                    h_quant,
+                                    TensorRole::Intermediate,
+                                    None,
+                                );
+                                graph.add_node(
+                                    format!("{node_name}_h{hi}_tr"),
+                                    GraphOp::Transpose { perm: vec![0, 2, 1] },
+                                    vec![htid],
+                                    vec![tr_tid],
+                                );
+                                cat_ins.push(tr_tid);
+                            } else {
+                                if out_sh.len() == 4 && graph.tensors[htid.0].shape.len() == 3 {
+                                    graph.tensors[htid.0].shape =
+                                        vec![1, m_log, out_sh[2], out_sh[3]];
+                                }
+                                cat_ins.push(htid);
+                            }
+                        }
+                        let y = get_act(&mut graph, out_raw, TensorRole::Intermediate)?;
+                        if cat_ins.len() == 1 {
+                            alias_map.insert(out_cname, graph.tensors[cat_ins[0].0].name.clone());
+                        } else {
+                            graph.add_node(node_name, GraphOp::Concat { axis: 1 }, cat_ins, vec![y]);
+                        }
+                        continue;
+                    }
+                }
+
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let in_sh = graph.tensors[x.0].shape.clone();
                 let is_spatial_flatten = in_sh.len() == 4
                     && out_sh.len() == 3
                     && in_sh[0] == out_sh[0]
                     && in_sh[1] == out_sh[1]
                     && in_sh[2] * in_sh[3] == out_sh[2];
-                let is_trivial = in_sh == &out_sh
+                let is_spatial_unflatten = in_sh.len() == 3
+                    && out_sh.len() == 4
+                    && in_sh[0] == out_sh[0]
+                    && in_sh[1] == out_sh[1]
+                    && in_sh[2] == out_sh[2] * out_sh[3];
+                let is_channel_pack_4d = in_sh.len() == 3
+                    && out_sh.len() == 4
+                    && in_sh[0] == 1
+                    && out_sh[0] == 1
+                    && in_sh[1] == out_sh[1] * out_sh[2]
+                    && in_sh[2] == out_sh[3];
+                let is_channel_pack_4d_from_4d = in_sh.len() == 4
+                    && out_sh.len() == 4
+                    && in_sh[0] == 1
+                    && out_sh[0] == 1
+                    && in_sh[1] == out_sh[1] * out_sh[2]
+                    && in_sh[2] * in_sh[3] == out_sh[3];
+                let is_trivial = in_sh == out_sh
                     || is_spatial_flatten
+                    || is_spatial_unflatten
+                    || is_channel_pack_4d
+                    || is_channel_pack_4d_from_4d
                     || (in_sh.len() == 4
                         && in_sh[2] == 1
                         && in_sh[3] == 1
@@ -566,8 +716,20 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     || (out_sh.len() == 4
                         && out_sh[2] == 1
                         && out_sh[3] == 1
-                        && in_sh == &vec![out_sh[0], out_sh[1]]);
-                if is_trivial {
+                        && in_sh == vec![out_sh[0], out_sh[1]]);
+                if is_channel_pack_4d || is_channel_pack_4d_from_4d {
+                    packed_4d.insert(out_cname.clone(), (out_sh[1], out_sh[2], out_sh[3]));
+                    if is_channel_pack_4d_from_4d {
+                        head_spatial.insert(out_cname.clone(), (in_sh[2], in_sh[3]));
+                    }
+                    alias_map.insert(out_cname, x_name);
+                } else if is_trivial {
+                    if let Some(&p) = packed_4d.get(&in0_cname) {
+                        packed_4d.insert(out_cname.clone(), p);
+                    }
+                    if let Some(&hs) = head_spatial.get(&in0_cname) {
+                        head_spatial.insert(out_cname.clone(), hs);
+                    }
                     alias_map.insert(out_cname, x_name);
                 } else {
                     bail!(
@@ -577,37 +739,363 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     );
                 }
             }
-            "Add" => {
-                let a = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
-                let b = get_act(&mut graph, &n.input[1], TensorRole::Intermediate)?;
-                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
-                graph.add_node(node_name, GraphOp::Add, vec![a, b], vec![y]);
+            "Slice" => {
+                let in0_cname = canonical_act(&n.input[0]);
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let starts = n
+                    .input
+                    .get(1)
+                    .and_then(|s| inits.get(s.as_str()))
+                    .map(|tp| extract_ints(tp))
+                    .unwrap_or_else(|| attr_ints(n, "starts", &[0]).into_iter().map(|v| v as i32).collect());
+                let ends = n
+                    .input
+                    .get(2)
+                    .and_then(|s| inits.get(s.as_str()))
+                    .map(|tp| extract_ints(tp))
+                    .unwrap_or_else(|| attr_ints(n, "ends", &[1]).into_iter().map(|v| v as i32).collect());
+                let axes = n
+                    .input
+                    .get(3)
+                    .and_then(|s| inits.get(s.as_str()))
+                    .map(|tp| extract_ints(tp))
+                    .unwrap_or_else(|| attr_ints(n, "axes", &[0]).into_iter().map(|v| v as i32).collect());
+                let steps = n
+                    .input
+                    .get(4)
+                    .and_then(|s| inits.get(s.as_str()))
+                    .map(|tp| extract_ints(tp))
+                    .unwrap_or_else(|| vec![1; starts.len()]);
+
+                if starts.len() == 1 && steps.first().copied().unwrap_or(1) == 1 {
+                    let st = starts[0].max(0) as usize;
+                    let raw_ax = axes.first().copied().unwrap_or(0);
+                    let out_cname = canonical_act(&n.output[0]);
+
+                    if let Some(&(k_dim, m_dim, s_dim)) = packed_4d.get(&in0_cname) {
+                        let ax = if raw_ax < 0 { raw_ax + 4 } else { raw_ax };
+                        if ax == 2 {
+                            let en = (ends[0].max(0) as usize).min(m_dim);
+                            let m_out = en.saturating_sub(st);
+                            let c_in = k_dim * m_dim;
+                            let c_out = k_dim * m_out;
+                            let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                            graph.tensors[y.0].shape = vec![1, c_out, s_dim];
+                            packed_4d.insert(out_cname, (k_dim, m_out, s_dim));
+
+                            let in_sc = match &graph.tensors[x.0].quant {
+                                QuantParam::PerTensor { scale, .. } => *scale,
+                                _ => 1.0,
+                            };
+                            let ws = 1.0f32 / 127.0f32;
+                            let mut w_data = vec![0u8; c_out * c_in];
+                            for ki in 0..k_dim {
+                                for ji in 0..m_out {
+                                    w_data[(ki * m_out + ji) * c_in + (ki * m_dim + st + ji)] = 127i8 as u8;
+                                }
+                            }
+                            let w_tid = graph.add_tensor(
+                                format!("{node_name}_sel_w"),
+                                vec![c_out, c_in, 1, 1],
+                                DType::Int8,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![ws; c_out],
+                                    zps: vec![0; c_out],
+                                },
+                                TensorRole::Constant,
+                                Some(w_data),
+                            );
+                            let b_tid = graph.add_tensor(
+                                format!("{node_name}_sel_b"),
+                                vec![c_out],
+                                DType::Int32,
+                                QuantParam::PerChannel {
+                                    axis: 0,
+                                    scales: vec![in_sc * ws; c_out],
+                                    zps: vec![0; c_out],
+                                },
+                                TensorRole::Constant,
+                                Some(vec![0u8; c_out * 4]),
+                            );
+                            graph.add_node(
+                                node_name,
+                                GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::None,
+                                },
+                                vec![x, w_tid, b_tid],
+                                vec![y],
+                            );
+                            continue;
+                        }
+                    }
+
+                    let x_sh = graph.tensors[x.0].shape.clone();
+                    let ax = if raw_ax < 0 { raw_ax + x_sh.len() as i32 } else { raw_ax };
+                    if (x_sh.len() == 4 || x_sh.len() == 3) && ax == 1 {
+                        let c_in = x_sh[1];
+                        let en = (ends[0].max(0) as usize).min(c_in);
+                        let c_out = en.saturating_sub(st);
+                        let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                        let in_sc = match &graph.tensors[x.0].quant {
+                            QuantParam::PerTensor { scale, .. } => *scale,
+                            _ => 1.0,
+                        };
+                        let ws = 1.0f32 / 127.0f32;
+                        let mut w_data = vec![0u8; c_out * c_in];
+                        for c in 0..c_out {
+                            w_data[c * c_in + (st + c)] = 127i8 as u8;
+                        }
+                        let w_tid = graph.add_tensor(
+                            format!("{node_name}_sel_w"),
+                            vec![c_out, c_in, 1, 1],
+                            DType::Int8,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: vec![ws; c_out],
+                                zps: vec![0; c_out],
+                            },
+                            TensorRole::Constant,
+                            Some(w_data),
+                        );
+                        let b_tid = graph.add_tensor(
+                            format!("{node_name}_sel_b"),
+                            vec![c_out],
+                            DType::Int32,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: vec![in_sc * ws; c_out],
+                                zps: vec![0; c_out],
+                            },
+                            TensorRole::Constant,
+                            Some(vec![0u8; c_out * 4]),
+                        );
+                        graph.add_node(
+                            node_name,
+                            GraphOp::Conv {
+                                stride: [1, 1],
+                                pads: [0, 0, 0, 0],
+                                group: 1,
+                                dilation: [1, 1],
+                                act: ActKind::None,
+                            },
+                            vec![x, w_tid, b_tid],
+                            vec![y],
+                        );
+                        continue;
+                    }
+                }
+                bail!("Unsupported Slice node {node_name} (axes={axes:?}, starts={starts:?}, ends={ends:?})");
             }
-            "Mul" => {
-                let a = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
-                let b = get_act(&mut graph, &n.input[1], TensorRole::Intermediate)?;
-                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
-                graph.add_node(node_name, GraphOp::Mul, vec![a, b], vec![y]);
+            "Add" | "Sub" | "Mul" | "Max" => {
+                let is_mul = ot == "Mul";
+                let is_sub = ot == "Sub";
+                let is_max = ot == "Max";
+                let a_is_init = inits.contains_key(n.input[0].as_str());
+                let b_is_init = inits.contains_key(n.input[1].as_str());
+                let make_op = || match ot {
+                    "Mul" => GraphOp::Mul,
+                    "Sub" => GraphOp::Sub,
+                    "Max" => GraphOp::Max { a_ch_offset: 0, b_ch_offset: 0 },
+                    _ => GraphOp::Add,
+                };
+                if a_is_init ^ b_is_init {
+                    let (act_raw, const_raw) = if b_is_init {
+                        (&n.input[0], &n.input[1])
+                    } else {
+                        (&n.input[1], &n.input[0])
+                    };
+                    let act_cname = canonical_act(act_raw);
+                    // Handle scalar Mul on multi-head attention tensors (e.g. Scores * 1/sqrt(d_k)):
+                    // fold the scalar directly into the producing MatMul's `scale_mul` for zero overhead!
+                    if is_mul {
+                        if let Some((heads, is_t)) = multi_head.get(&act_cname).cloned() {
+                            let c_tp = inits[const_raw.as_str()];
+                            let c_vals = extract_floats(c_tp);
+                            if c_vals.len() == 1 {
+                                let cv = c_vals[0];
+                                let out_cname = canonical_act(&n.output[0]);
+                                let (out_sc, out_zp) = qparams_of(out_cname.as_str())
+                                    .ok()
+                                    .unwrap_or_else(|| {
+                                        match graph.tensors[heads[0].0].quant {
+                                            QuantParam::PerTensor { scale, zp } => (scale * cv.abs(), zp),
+                                            _ => (1.0, 0),
+                                        }
+                                    });
+                                let out_q = QuantParam::PerTensor { scale: out_sc, zp: out_zp };
+                                let all_mm = heads.iter().all(|&htid| {
+                                    graph.tensors[htid.0].producer.is_some_and(|pid| {
+                                        matches!(graph.nodes[pid.0].op, GraphOp::MatMul { .. })
+                                    })
+                                });
+                                if all_mm {
+                                    for &htid in &heads {
+                                        if let Some(pid) = graph.tensors[htid.0].producer {
+                                            if let GraphOp::MatMul { scale_mul, .. } =
+                                                &mut graph.nodes[pid.0].op
+                                            {
+                                                *scale_mul *= cv;
+                                            }
+                                        }
+                                        graph.tensors[htid.0].quant = out_q.clone();
+                                    }
+                                    multi_head.insert(out_cname, (heads, is_t));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let x_name = resolve_alias(act_raw, &alias_map);
+                    let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                    let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                    let out_cname = canonical_act(&n.output[0]);
+                    if let Some(&p) = packed_4d.get(&act_cname) {
+                        graph.tensors[y.0].shape = vec![1, p.0 * p.1, p.2];
+                        packed_4d.insert(out_cname.clone(), p);
+                    }
+                    let c_tp = inits[const_raw.as_str()];
+                    let c_vals = extract_floats(c_tp);
+                    let c_dims: Vec<usize> = c_tp.dims.iter().map(|&d| d as usize).collect();
+                    let x_sh = graph.tensors[x.0].shape.clone();
+                    let in_sc = match &graph.tensors[x.0].quant {
+                        QuantParam::PerTensor { scale, .. } => *scale,
+                        _ => 1.0,
+                    };
+                    if c_vals.len() == 1 && !is_max {
+                        // Scalar Add/Sub/Mul -> exact 1x1 DWConv.
+                        let c_ch = x_sh[1];
+                        let cv = c_vals[0];
+                        let (w_f, b_f) = if is_mul {
+                            (cv, 0.0f32)
+                        } else if is_sub && b_is_init {
+                            (1.0f32, -cv)
+                        } else if is_sub {
+                            (-1.0f32, cv)
+                        } else {
+                            (1.0f32, cv)
+                        };
+                        let ws = (w_f.abs() / 127.0).max(1e-7);
+                        let wq = (w_f / ws).round().clamp(-127.0, 127.0) as i8 as u8;
+                        let bs = (in_sc * ws).max(1e-12);
+                        let bq = ((b_f as f64) / (bs as f64)).round() as i32;
+                        let mut b_bytes = Vec::with_capacity(c_ch * 4);
+                        for _ in 0..c_ch {
+                            b_bytes.extend_from_slice(&bq.to_le_bytes());
+                        }
+                        let w_tid = graph.add_tensor(
+                            format!("{node_name}_sc_w"),
+                            vec![c_ch, 1, 1, 1],
+                            DType::Int8,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: vec![ws; c_ch],
+                                zps: vec![0; c_ch],
+                            },
+                            TensorRole::Constant,
+                            Some(vec![wq; c_ch]),
+                        );
+                        let b_tid = graph.add_tensor(
+                            format!("{node_name}_sc_b"),
+                            vec![c_ch],
+                            DType::Int32,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: vec![bs; c_ch],
+                                zps: vec![0; c_ch],
+                            },
+                            TensorRole::Constant,
+                            Some(b_bytes),
+                        );
+                        graph.add_node(
+                            node_name,
+                            GraphOp::Conv {
+                                stride: [1, 1],
+                                pads: [0, 0, 0, 0],
+                                group: c_ch as u32,
+                                dilation: [1, 1],
+                                act: ActKind::None,
+                            },
+                            vec![x, w_tid, b_tid],
+                            vec![y],
+                        );
+                    } else if let Some(&(k_dim, m_dim, s_dim)) = packed_4d.get(&act_cname) {
+                        // Spatial broadcast constant (e.g. [2, 8400] or [1, 8400] for yolov8-pose).
+                        let c_tot = k_dim * m_dim;
+                        let mut bcast = vec![0.0f32; c_tot * s_dim];
+                        let c_m = if c_dims.len() >= 2 { c_dims[c_dims.len() - 2] } else { 1 };
+                        let c_s = *c_dims.last().unwrap_or(&1);
+                        for ki in 0..k_dim {
+                            for mi in 0..m_dim {
+                                let src_m = mi % c_m;
+                                let dst_base = (ki * m_dim + mi) * s_dim;
+                                for si in 0..s_dim {
+                                    bcast[dst_base + si] = c_vals[src_m * c_s + (si % c_s)];
+                                }
+                            }
+                        }
+                        let (q_data, q_sc, q_zp) = quantize_f32_asym_i8(&bcast);
+                        let c_tid = graph.add_tensor(
+                            format!("{node_name}_ew_const"),
+                            vec![1, c_tot, s_dim],
+                            DType::Int8,
+                            QuantParam::PerTensor { scale: q_sc, zp: q_zp },
+                            TensorRole::Constant,
+                            Some(q_data),
+                        );
+                        let ops = if b_is_init { vec![x, c_tid] } else { vec![c_tid, x] };
+                        graph.add_node(node_name, make_op(), ops, vec![y]);
+                    } else {
+                        bail!("Unsupported constant {ot} shape {:?} with activation {:?}", c_dims, x_sh);
+                    }
+                } else {
+                    let a_name = resolve_alias(&n.input[0], &alias_map);
+                    let b_name = resolve_alias(&n.input[1], &alias_map);
+                    let a = get_act(&mut graph, &a_name, TensorRole::Intermediate)?;
+                    let b = get_act(&mut graph, &b_name, TensorRole::Intermediate)?;
+                    let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                    if let Some(&p) = packed_4d
+                        .get(&canonical_act(&n.input[0]))
+                        .or_else(|| packed_4d.get(&canonical_act(&n.input[1])))
+                    {
+                        graph.tensors[y.0].shape = vec![1, p.0 * p.1, p.2];
+                        packed_4d.insert(canonical_act(&n.output[0]), p);
+                    }
+                    graph.add_node(node_name, make_op(), vec![a, b], vec![y]);
+                }
             }
             "Sigmoid" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                if let Some(&p) = packed_4d.get(&canonical_act(&n.input[0])) {
+                    graph.tensors[y.0].shape = vec![1, p.0 * p.1, p.2];
+                    packed_4d.insert(canonical_act(&n.output[0]), p);
+                }
                 graph.add_node(node_name, GraphOp::Sigmoid, vec![x], vec![y]);
             }
             "Relu" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 graph.add_node(node_name, GraphOp::Relu, vec![x], vec![y]);
             }
             "HardSigmoid" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let alpha = attr_float(n, "alpha", 0.2);
                 let beta = attr_float(n, "beta", 0.5);
                 graph.add_node(node_name, GraphOp::HardSigmoid { alpha, beta }, vec![x], vec![y]);
             }
             "Clip" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let mut min_v = attr_float(n, "min", f32::NEG_INFINITY);
                 let mut max_v = attr_float(n, "max", f32::INFINITY);
@@ -633,20 +1121,17 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 );
             }
             "LeakyRelu" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let alpha = attr_float(n, "alpha", 0.01);
                 graph.add_node(node_name, GraphOp::LeakyRelu { alpha }, vec![x], vec![y]);
             }
             "Split" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
-                let mut outs = Vec::with_capacity(n.output.len());
-                for o in &n.output {
-                    outs.push(get_act(&mut graph, o, TensorRole::Intermediate)?);
-                }
+                let in0_cname = canonical_act(&n.input[0]);
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let raw_axis = attr_int(n, "axis", 0) as i32;
-                let rank = graph.tensors[x.0].shape.len() as i32;
-                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
                 let mut splits: Vec<usize> = if let Some(sp_in) = n.input.get(1).filter(|s| !s.is_empty()) {
                     if let Some(tp) = inits.get(sp_in.as_str()) {
                         extract_ints(tp).into_iter().map(|v| v as usize).collect()
@@ -656,6 +1141,103 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 } else {
                     attr_ints(n, "split", &[]).into_iter().map(|v| v as usize).collect()
                 };
+
+                // Multi-head packed_4d Split along axis=2 (e.g. QKV [1, H, 128, 400] -> Q/K/V [1, H, 32/32/64, 400]).
+                if let Some(&(h_dim, m_dim, s_dim)) = packed_4d.get(&in0_cname) {
+                    let ax = if raw_axis < 0 { raw_axis + 4 } else { raw_axis };
+                    if ax == 2 {
+                        if splits.is_empty() && !n.output.is_empty() {
+                            let n_out = n.output.len();
+                            let base = m_dim / n_out;
+                            let rem = m_dim % n_out;
+                            splits = (0..n_out).map(|i| base + usize::from(i < rem)).collect();
+                        }
+                        let c_in = h_dim * m_dim;
+                        let x_dtype = graph.tensors[x.0].dtype;
+                        let x_quant = graph.tensors[x.0].quant.clone();
+                        let in_sc = match &x_quant {
+                            QuantParam::PerTensor { scale, .. } => *scale,
+                            _ => 1.0,
+                        };
+                        let sp_hw = head_spatial.get(&in0_cname).copied();
+                        let ws = 1.0f32 / 127.0f32;
+                        let mut m_off = 0usize;
+                        for (si, (&m_i, out_raw)) in splits.iter().zip(n.output.iter()).enumerate() {
+                            let out_cname = canonical_act(out_raw);
+                            let out_q = qparams_of(out_cname.as_str())
+                                .ok()
+                                .map(|(sc, zp)| QuantParam::PerTensor { scale: sc, zp })
+                                .unwrap_or_else(|| x_quant.clone());
+                            let mut heads = Vec::with_capacity(h_dim);
+                            for hi in 0..h_dim {
+                                let head_sh = if let Some((hh, hw)) = sp_hw {
+                                    vec![1, m_i, hh, hw]
+                                } else {
+                                    vec![1, m_i, s_dim]
+                                };
+                                let mut w_data = vec![0u8; m_i * c_in];
+                                for j in 0..m_i {
+                                    w_data[j * c_in + (hi * m_dim + m_off + j)] = 127i8 as u8;
+                                }
+                                let w_tid = graph.add_tensor(
+                                    format!("{node_name}_s{si}_h{hi}_w"),
+                                    vec![m_i, c_in, 1, 1],
+                                    DType::Int8,
+                                    QuantParam::PerChannel {
+                                        axis: 0,
+                                        scales: vec![ws; m_i],
+                                        zps: vec![0; m_i],
+                                    },
+                                    TensorRole::Constant,
+                                    Some(w_data),
+                                );
+                                let b_tid = graph.add_tensor(
+                                    format!("{node_name}_s{si}_h{hi}_b"),
+                                    vec![m_i],
+                                    DType::Int32,
+                                    QuantParam::PerChannel {
+                                        axis: 0,
+                                        scales: vec![in_sc * ws; m_i],
+                                        zps: vec![0; m_i],
+                                    },
+                                    TensorRole::Constant,
+                                    Some(vec![0u8; m_i * 4]),
+                                );
+                                let h_tid = graph.add_tensor(
+                                    format!("{out_cname}_h{hi}"),
+                                    head_sh,
+                                    x_dtype,
+                                    out_q.clone(),
+                                    TensorRole::Intermediate,
+                                    None,
+                                );
+                                graph.add_node(
+                                    format!("{node_name}_s{si}_h{hi}"),
+                                    GraphOp::Conv {
+                                        stride: [1, 1],
+                                        pads: [0, 0, 0, 0],
+                                        group: 1,
+                                        dilation: [1, 1],
+                                        act: ActKind::None,
+                                    },
+                                    vec![x, w_tid, b_tid],
+                                    vec![h_tid],
+                                );
+                                heads.push(h_tid);
+                            }
+                            multi_head.insert(out_cname, (heads, false));
+                            m_off += m_i;
+                        }
+                        continue;
+                    }
+                }
+
+                let mut outs = Vec::with_capacity(n.output.len());
+                for o in &n.output {
+                    outs.push(get_act(&mut graph, o, TensorRole::Intermediate)?);
+                }
+                let rank = graph.tensors[x.0].shape.len() as i32;
+                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
                 if splits.is_empty() && !outs.is_empty() {
                     let dim = graph.tensors[x.0].shape[axis as usize];
                     let n_out = outs.len();
@@ -670,8 +1252,229 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     outs,
                 );
             }
+            "Transpose" => {
+                let in0_cname = canonical_act(&n.input[0]);
+                let out_cname = canonical_act(&n.output[0]);
+                let perm: Vec<usize> = attr_ints(n, "perm", &[])
+                    .into_iter()
+                    .map(|v| v as usize)
+                    .collect();
+                if let Some((heads, is_t)) = multi_head.get(&in0_cname).cloned() {
+                    if perm == [0, 1, 3, 2] {
+                        multi_head.insert(out_cname, (heads, !is_t));
+                        continue;
+                    }
+                }
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let p = if perm.is_empty() {
+                    (0..graph.tensors[x.0].shape.len()).rev().collect()
+                } else {
+                    perm
+                };
+                graph.add_node(node_name, GraphOp::Transpose { perm: p }, vec![x], vec![y]);
+            }
+            "Softmax" => {
+                let in0_cname = canonical_act(&n.input[0]);
+                let out_cname = canonical_act(&n.output[0]);
+                let raw_axis = attr_int(n, "axis", -1) as i32;
+                if let Some((heads, is_t)) = multi_head.get(&in0_cname).cloned() {
+                    let ax = if raw_axis < 0 { raw_axis + 4 } else { raw_axis };
+                    if ax == 3 {
+                        let out_q = qparams_of(out_cname.as_str())
+                            .ok()
+                            .map(|(sc, zp)| QuantParam::PerTensor { scale: sc, zp })
+                            .unwrap_or(QuantParam::PerTensor { scale: 1.0 / 127.0, zp: 0 });
+                        let phys_ax = if is_t { 1 } else { 2 };
+                        let mut out_heads = Vec::with_capacity(heads.len());
+                        for (hi, htid) in heads.into_iter().enumerate() {
+                            let h_sh = graph.tensors[htid.0].shape.clone();
+                            let h_dtype = graph.tensors[htid.0].dtype;
+                            let oh = graph.add_tensor(
+                                format!("{out_cname}_h{hi}"),
+                                h_sh,
+                                h_dtype,
+                                out_q.clone(),
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            graph.add_node(
+                                format!("{node_name}_h{hi}"),
+                                GraphOp::Softmax { axis: phys_ax },
+                                vec![htid],
+                                vec![oh],
+                            );
+                            out_heads.push(oh);
+                        }
+                        multi_head.insert(out_cname, (out_heads, is_t));
+                        continue;
+                    }
+                }
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                let rank = graph.tensors[x.0].shape.len() as i32;
+                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
+                graph.add_node(node_name, GraphOp::Softmax { axis }, vec![x], vec![y]);
+            }
+            "MatMul" => {
+                let a_cname = canonical_act(&n.input[0]);
+                let b_cname = canonical_act(&n.input[1]);
+                let out_cname = canonical_act(&n.output[0]);
+
+                // Batched multi-head dynamic MatMul: [1, H, M, K] @ [1, H, K, N] -> [1, H, M, N].
+                if let (Some((a_heads, a_t)), Some((b_heads, b_t))) = (
+                    multi_head.get(&a_cname).cloned(),
+                    multi_head.get(&b_cname).cloned(),
+                ) {
+                    if a_heads.len() == b_heads.len() {
+                        let out_q = qparams_of(out_cname.as_str())
+                            .ok()
+                            .map(|(sc, zp)| QuantParam::PerTensor { scale: sc, zp })
+                            .unwrap_or(QuantParam::PerTensor { scale: 1.0 / 127.0, zp: 0 });
+                        let h_dtype = graph.tensors[a_heads[0].0].dtype;
+                        let out_sh_4d = shapes
+                            .get(out_cname.as_str())
+                            .or_else(|| shapes.get(n.output[0].as_str()))
+                            .cloned()
+                            .unwrap_or_default();
+                        let (m_out, n_out) = if out_sh_4d.len() == 4 {
+                            (out_sh_4d[2], out_sh_4d[3])
+                        } else {
+                            (1, 1)
+                        };
+                        // Algebraic identity: (A^T @ B) == (B^T @ A)^T.
+                        // When A is lazily transposed (Q^T) and B is not (K), computing K^T @ Q
+                        // needs zero transposes and outputs a lazily-transposed tensor [1, N, M]
+                        // so downstream Softmax(axis=3) runs along channel axis=1 and Transpose([0,1,3,2])
+                        // cancels out to zero cost!
+                        let swap_trans = a_t && !b_t;
+                        let mut out_heads = Vec::with_capacity(a_heads.len());
+                        for (hi, (&ha, &hb)) in a_heads.iter().zip(b_heads.iter()).enumerate() {
+                            let (lhs, rhs, ta, tb, phys_m, phys_n) = if swap_trans {
+                                (hb, ha, true, false, n_out, m_out)
+                            } else {
+                                (ha, hb, a_t, b_t, m_out, n_out)
+                            };
+                            let rhs_sh = graph.tensors[rhs.0].shape.clone();
+                            let h_out_sh = if !tb && rhs_sh.len() == 4 && rhs_sh[2] * rhs_sh[3] == phys_n {
+                                vec![1, phys_m, rhs_sh[2], rhs_sh[3]]
+                            } else {
+                                vec![1, phys_m, phys_n]
+                            };
+                            let oh = graph.add_tensor(
+                                format!("{out_cname}_h{hi}"),
+                                h_out_sh,
+                                h_dtype,
+                                out_q.clone(),
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            graph.add_node(
+                                format!("{node_name}_h{hi}"),
+                                GraphOp::MatMul {
+                                    trans_a: ta,
+                                    trans_b: tb,
+                                    scale_mul: 1.0,
+                                },
+                                vec![lhs, rhs],
+                                vec![oh],
+                            );
+                            out_heads.push(oh);
+                        }
+                        multi_head.insert(out_cname, (out_heads, swap_trans));
+                        continue;
+                    }
+                }
+
+                // Static-weight MatMul(X, W_const [K, N]) -> 1x1 Conv.
+                if let Some(w_tp) = inits.get(n.input[1].as_str()) {
+                    let x_name = resolve_alias(&n.input[0], &alias_map);
+                    let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                    let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                    let w_dims: Vec<usize> = w_tp.dims.iter().map(|&d| d as usize).collect();
+                    if w_dims.len() == 2 {
+                        let (k_dim, n_dim) = (w_dims[0], w_dims[1]);
+                        let wf = extract_floats(w_tp);
+                        let mut w_q = vec![0u8; n_dim * k_dim];
+                        let mut w_scales = vec![0.0f32; n_dim];
+                        for o in 0..n_dim {
+                            let mut ma = 0.0f32;
+                            for k in 0..k_dim {
+                                ma = ma.max(wf[k * n_dim + o].abs());
+                            }
+                            let sc = (ma / 127.0).max(1e-7);
+                            w_scales[o] = sc;
+                            for k in 0..k_dim {
+                                w_q[o * k_dim + k] =
+                                    (wf[k * n_dim + o] / sc).round().clamp(-127.0, 127.0) as i8 as u8;
+                            }
+                        }
+                        let in_sc = match graph.tensors[x.0].quant {
+                            QuantParam::PerTensor { scale, .. } => scale,
+                            _ => 1.0,
+                        };
+                        let w_tid = graph.add_tensor(
+                            format!("{node_name}_mm_w"),
+                            vec![n_dim, k_dim, 1, 1],
+                            DType::Int8,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: w_scales.clone(),
+                                zps: vec![0; n_dim],
+                            },
+                            TensorRole::Constant,
+                            Some(w_q),
+                        );
+                        let b_tid = graph.add_tensor(
+                            format!("{node_name}_mm_b"),
+                            vec![n_dim],
+                            DType::Int32,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: w_scales.iter().map(|&s| s * in_sc).collect(),
+                                zps: vec![0; n_dim],
+                            },
+                            TensorRole::Constant,
+                            Some(vec![0u8; n_dim * 4]),
+                        );
+                        graph.add_node(
+                            node_name,
+                            GraphOp::Conv {
+                                stride: [1, 1],
+                                pads: [0, 0, 0, 0],
+                                group: 1,
+                                dilation: [1, 1],
+                                act: ActKind::None,
+                            },
+                            vec![x, w_tid, b_tid],
+                            vec![y],
+                        );
+                        continue;
+                    }
+                }
+
+                // Dynamic 3D/4D single-head MatMul(A, B).
+                let a_name = resolve_alias(&n.input[0], &alias_map);
+                let b_name = resolve_alias(&n.input[1], &alias_map);
+                let a = get_act(&mut graph, &a_name, TensorRole::Intermediate)?;
+                let b = get_act(&mut graph, &b_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                graph.add_node(
+                    node_name,
+                    GraphOp::MatMul {
+                        trans_a: false,
+                        trans_b: false,
+                        scale_mul: 1.0,
+                    },
+                    vec![a, b],
+                    vec![y],
+                );
+            }
             "ConvTranspose" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let w = get_quant_const(&mut graph, &n.input[1], true)?;
                 let b = if n.input.len() > 2 && dq_by_out.contains_key(n.input[2].as_str()) {
@@ -740,7 +1543,8 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 );
             }
             "AveragePool" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let k = attr_ints(n, "kernel_shape", &[1, 1]);
                 let s = attr_ints(n, "strides", &[1, 1]);
@@ -757,7 +1561,8 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 );
             }
             "MaxPool" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let k = attr_ints(n, "kernel_shape", &[1, 1]);
                 let s = attr_ints(n, "strides", &[1, 1]);
@@ -791,19 +1596,132 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
             }
             "Concat" => {
                 let mut ins = Vec::with_capacity(n.input.len());
+                let mut packed_branches: Vec<(usize, usize, usize)> = Vec::new();
                 for inp in &n.input {
+                    if let Some(&p) = packed_4d.get(&canonical_act(inp)) {
+                        packed_branches.push(p);
+                    }
                     let resolved = resolve_alias(inp, &alias_map);
                     ins.push(get_act(&mut graph, &resolved, TensorRole::Intermediate)?);
                 }
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
-                let axis = attr_int(n, "axis", 1) as i32;
-                graph.add_node(node_name, GraphOp::Concat { axis }, ins, vec![y]);
+                let raw_axis = attr_int(n, "axis", 1) as i32;
+                let y_rank = graph.tensors[y.0].shape.len() as i32;
+                let axis = if raw_axis < 0 { raw_axis + y_rank } else { raw_axis };
+
+                if packed_branches.len() == ins.len() && !packed_branches.is_empty() && axis == 2 {
+                    // Interleave packed `(K, M_i, S)` branches along M into `[1, K * sum(M_i), S]`.
+                    let k_dim = packed_branches[0].0;
+                    let s_dim = packed_branches[0].2;
+                    let m_tot: usize = packed_branches.iter().map(|p| p.1).sum();
+                    let c_tot = k_dim * m_tot;
+                    graph.tensors[y.0].shape = vec![1, c_tot, s_dim];
+                    packed_4d.insert(canonical_act(&n.output[0]), (k_dim, m_tot, s_dim));
+
+                    let y_dtype = graph.tensors[y.0].dtype;
+                    let y_quant = graph.tensors[y.0].quant.clone();
+                    let ws = 1.0f32 / 127.0f32;
+                    let mut m_off = 0usize;
+                    let mut scattered = Vec::with_capacity(ins.len());
+                    for (bi, (&in_tid, &(_, m_i, _))) in
+                        ins.iter().zip(packed_branches.iter()).enumerate()
+                    {
+                        let c_in = k_dim * m_i;
+                        let in_sc = match &graph.tensors[in_tid.0].quant {
+                            QuantParam::PerTensor { scale, .. } => *scale,
+                            _ => 1.0,
+                        };
+                        let mut w_data = vec![0u8; c_tot * c_in];
+                        for ki in 0..k_dim {
+                            for ji in 0..m_i {
+                                w_data[(ki * m_tot + m_off + ji) * c_in + (ki * m_i + ji)] =
+                                    127i8 as u8;
+                            }
+                        }
+                        let w_tid = graph.add_tensor(
+                            format!("{node_name}_pcat{bi}_w"),
+                            vec![c_tot, c_in, 1, 1],
+                            DType::Int8,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: vec![ws; c_tot],
+                                zps: vec![0; c_tot],
+                            },
+                            TensorRole::Constant,
+                            Some(w_data),
+                        );
+                        let b_tid = graph.add_tensor(
+                            format!("{node_name}_pcat{bi}_b"),
+                            vec![c_tot],
+                            DType::Int32,
+                            QuantParam::PerChannel {
+                                axis: 0,
+                                scales: vec![in_sc * ws; c_tot],
+                                zps: vec![0; c_tot],
+                            },
+                            TensorRole::Constant,
+                            Some(vec![0u8; c_tot * 4]),
+                        );
+                        let sc_out = graph.add_tensor(
+                            format!("{node_name}_pcat{bi}_out"),
+                            vec![1, c_tot, s_dim],
+                            y_dtype,
+                            y_quant.clone(),
+                            TensorRole::Intermediate,
+                            None,
+                        );
+                        graph.add_node(
+                            format!("{node_name}_pcat{bi}"),
+                            GraphOp::Conv {
+                                stride: [1, 1],
+                                pads: [0, 0, 0, 0],
+                                group: 1,
+                                dilation: [1, 1],
+                                act: ActKind::None,
+                            },
+                            vec![in_tid, w_tid, b_tid],
+                            vec![sc_out],
+                        );
+                        scattered.push(sc_out);
+                        m_off += m_i;
+                    }
+                    let mut acc = scattered[0];
+                    for (ai, &rhs) in scattered[1..].iter().enumerate() {
+                        let is_last = ai + 1 == scattered.len() - 1;
+                        let add_out = if is_last {
+                            y
+                        } else {
+                            graph.add_tensor(
+                                format!("{node_name}_psum{ai}"),
+                                vec![1, c_tot, s_dim],
+                                y_dtype,
+                                y_quant.clone(),
+                                TensorRole::Intermediate,
+                                None,
+                            )
+                        };
+                        graph.add_node(
+                            format!("{node_name}_psum{ai}"),
+                            GraphOp::Add,
+                            vec![acc, rhs],
+                            vec![add_out],
+                        );
+                        acc = add_out;
+                    }
+                } else {
+                    graph.add_node(node_name, GraphOp::Concat { axis }, ins, vec![y]);
+                }
             }
             "Resize" => {
-                let x = get_act(&mut graph, &n.input[0], TensorRole::Intermediate)?;
-                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
-                let xsh = &graph.tensors[x.0].shape;
-                let ysh = &graph.tensors[y.0].shape;
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let out_cname = canonical_act(&n.output[0]);
+                let xsh = graph.tensors[x.0].shape.clone();
+                let ysh = shapes
+                    .get(out_cname.as_str())
+                    .or_else(|| shapes.get(n.output[0].as_str()))
+                    .cloned()
+                    .unwrap_or_default();
                 let sh = if xsh.len() == 4 && ysh.len() == 4 && xsh[2] > 0 {
                     (ysh[2] / xsh[2]).max(1) as u32
                 } else {
@@ -814,6 +1732,11 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 } else {
                     2
                 };
+                if sh == 1 && sw == 1 && xsh == ysh {
+                    alias_map.insert(out_cname, x_name);
+                    continue;
+                }
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 graph.add_node(
                     node_name,
                     GraphOp::ResizeNearest {
@@ -828,10 +1751,18 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
         }
     }
 
-    let out_tid = get_act(&mut graph, out_name, TensorRole::Output)?;
-    graph.tensors[out_tid.0].role = TensorRole::Output;
-    graph.outputs.push(out_tid);
+    for ovi in &og.output {
+        let oname = ovi.name();
+        let resolved = resolve_alias(oname, &alias_map);
+        let out_tid = get_act(&mut graph, &resolved, TensorRole::Output)?;
+        graph.tensors[out_tid.0].role = TensorRole::Output;
+        if !graph.outputs.contains(&out_tid) {
+            graph.outputs.push(out_tid);
+        }
+        if oname == out_name {
+            graph.tensors[out_tid.0].name = out_name.to_string();
+        }
+    }
     graph.tensors[in_tid.0].name = in_name.to_string();
-    graph.tensors[out_tid.0].name = out_name.to_string();
     Ok(graph)
 }

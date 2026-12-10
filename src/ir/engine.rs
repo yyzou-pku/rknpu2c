@@ -206,6 +206,30 @@ pub struct CnaCoreDesc {
     pub is_deconv: bool,
     pub depthwise: bool,
     pub pointwise: bool,
+    /// Optional 16-aligned channel offset into `inputs[0]` (for 16-ch sliced Convs).
+    pub in_ch_offset: u32,
+    /// Optional `[in_h, in_w, in_c]` view override (for 4x4 block transpose & 16-ch dynamic MatMul).
+    pub in_view_override: Option<[u32; 3]>,
+    /// Optional dynamic weight in Scratch arena: `(wt_surface, byte_offset, extra_scale_mul)`.
+    pub dynamic_weight: Option<(SurfaceId, u32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EwOpKind {
+    Add,
+    Sub,
+    Mul,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EwBroadcast {
+    /// Element-by-element `[1, C, H, W]` op `[1, C, H, W]`.
+    PerPixel,
+    /// Per-channel broadcast `[1, C, H, W]` op `[1, C, 1, 1]`.
+    PerChannel,
+    /// Spatial broadcast across channels `[1, C, H, W]` op `[1, 1, H, W]`.
+    PerChannelByPixel,
 }
 
 #[derive(Debug, Clone)]
@@ -217,11 +241,21 @@ pub enum DpuOp {
         ew_add: Option<SurfaceId>,
     },
     Elementwise {
-        is_mul: bool,
+        op: EwOpKind,
         input_b: SurfaceId,
+        broadcast: EwBroadcast,
+        a_ch_offset: u32,
+        b_ch_offset: u32,
         out_fp16: bool,
     },
     Concat,
+    SpatialConcat,
+    AtomTranspose {
+        s_in: Vec<u32>,
+        p_in: u32,
+        dst_surf_atoms: u32,
+        dst_pix_offs: Vec<u32>,
+    },
     Resize,
     LutInit {
         lut_id: LutId,

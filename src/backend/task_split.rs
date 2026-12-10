@@ -71,6 +71,45 @@ pub fn split_tasks_f3(
             }
             return tasks;
         }
+        ScheduledOpKind::SpatialConcat(sc) => {
+            let mut tasks = Vec::with_capacity(sc.inputs.len());
+            let mut elem_off = 0u32;
+            for k in 0..sc.inputs.len() {
+                let bh = sc.in_heights[k];
+                let bw = sc.in_widths[k];
+                tasks.push(SplitTask {
+                    num: k as u32,
+                    input_width: bw,
+                    input_height: bh,
+                    output_width: bw,
+                    output_height: bh,
+                    input_offset: 0,
+                    output_offset: elem_off * FEATURE_ATOMIC_SIZE,
+                    ..Default::default()
+                });
+                elem_off += bh * bw;
+            }
+            return tasks;
+        }
+        ScheduledOpKind::AtomTranspose(at) => {
+            // 13-bit channel field caps each task at 512 surfaces (8192 channels).
+            let mut tasks = Vec::new();
+            for k in 0..at.inputs.len() {
+                let mut p0 = 0u32;
+                while p0 < at.p_in {
+                    let p_chunk = (at.p_in - p0).min(512);
+                    tasks.push(SplitTask {
+                        num: k as u32,
+                        input_offset: p0 * FEATURE_ATOMIC_SIZE,
+                        output_offset: p0 * at.dst_surf_atoms * FEATURE_ATOMIC_SIZE,
+                        input_banks: p_chunk,
+                        ..Default::default()
+                    });
+                    p0 += p_chunk;
+                }
+            }
+            return tasks;
+        }
         ScheduledOpKind::Resize => {
             let planes = io.input_channels.div_ceil(FEATURE_ATOMIC_SIZE);
             let in_plane = io.input_height * io.input_width * FEATURE_ATOMIC_SIZE;
@@ -93,9 +132,11 @@ pub fn split_tasks_f3(
             let full_iw = io.input_width;
             let full_ow = io.output_width;
             let kw = if pool.kw > 0 { pool.kw } else { 5 };
+            let kh = if pool.kh > 0 { pool.kh } else { 5 };
             let st = if pool.stride > 0 { pool.stride } else { 1 };
-            // Use 64-px PPU horizontal strips (fits RV1126B PPU line buffer with good DDR locality).
-            let max_ow = if 64 >= kw { (64 - kw) / st + 1 } else { 1 };
+            // RV1126B PPU line buffer holds fewer horizontal pixels for tall kernels (kh >= 5 -> max_iw <= 14, matching RK's ow=10 for W=20 k=5).
+            let max_iw = if kh >= 5 { 14 } else { 64 };
+            let max_ow = if max_iw >= kw { (max_iw - kw) / st + 1 } else { 1 };
             let mut tasks = Vec::new();
             let mut x0 = 0u32;
             while x0 < full_ow {
@@ -415,6 +456,8 @@ mod tests {
             bn_offset: 0,
             lut_id: None,
             ew_add: None,
+            in_ch_offset: 0,
+            dynamic_weight: None,
         });
         (io, kind)
     }

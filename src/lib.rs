@@ -15,7 +15,7 @@ use crate::ir::graph::Graph;
 use crate::ir::schedule::ScheduledProgram;
 use crate::pass::arena_layout::ArenaLayoutPass;
 use crate::pass::buffer_alloc::BufferAliasPass;
-use crate::pass::canonicalize::{CanonicalizePass, StandaloneActPass};
+use crate::pass::canonicalize::{CanonicalizePass, ConvOcSplitPass, StandaloneActPass};
 use crate::pass::fusion::ActivationFusionPass;
 use crate::pass::layout::LayoutPropagationPass;
 use crate::pass::lower_engine::lower_graph_to_engine;
@@ -38,6 +38,7 @@ pub fn compile_graph_to_rknn(
     gpm.add(CanonicalizePass);
     gpm.add(ActivationFusionPass);
     gpm.add(StandaloneActPass);
+    gpm.add(ConvOcSplitPass);
     gpm.run(graph, target, dump_ir)?;
 
     // Level 2: Engine IR passes

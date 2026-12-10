@@ -3,7 +3,7 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
-use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, LutId};
+use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EwBroadcast, EwOpKind, LutId};
 use crate::ir::graph::{ActKind, Graph, QuantParam};
 use anyhow::{bail, Context, Result};
 use std::fmt::Write;
@@ -45,14 +45,22 @@ pub struct ConvDesc {
     pub lut_id: Option<LutId>,
     /// Optional fused residual Add input `(surface_idx, b_scale, b_zp)`.
     pub ew_add: Option<(usize, f32, i32)>,
+    /// Optional 16-aligned channel offset into `input_index` (byte offset = `in_ch_offset * full_in_h * full_in_w`).
+    pub in_ch_offset: u32,
+    /// Optional dynamic weight in Scratch arena `(wt_surface_idx, byte_offset)`.
+    pub dynamic_weight: Option<(usize, u32)>,
 }
 
-/// Elementwise Add / Mul hardware parameters.
+/// Elementwise Add / Sub / Mul / Max hardware parameters.
 pub struct EwDesc {
-    pub is_mul: bool,
+    pub op: EwOpKind,
     pub input_b_index: usize,
     pub b_scale: f32,
     pub b_zp: i32,
+    pub broadcast: EwBroadcast,
+    pub a_ch_offset: u32,
+    pub b_ch_offset: u32,
+    pub input_b_is_const: bool,
 }
 
 /// MaxPool (PPU) hardware parameters.
@@ -77,12 +85,32 @@ pub struct ConcatDesc {
     pub aliased: bool,
 }
 
+/// Spatial Concat hardware parameters (concatenating NC1HWC2 planes along spatial H*W).
+pub struct SpatialConcatDesc {
+    pub inputs: Vec<usize>,
+    pub in_heights: Vec<u32>,
+    pub in_widths: Vec<u32>,
+    pub scales: Vec<f32>,
+    pub zps: Vec<i32>,
+}
+
+/// DPU hardware atom-level transpose parameters.
+pub struct AtomTransposeDesc {
+    pub inputs: Vec<usize>,
+    pub s_in: Vec<u32>,
+    pub p_in: u32,
+    pub dst_surf_atoms: u32,
+    pub dst_pix_offs: Vec<u32>,
+}
+
 /// Strongly-typed per-operator hardware descriptor in Level 3 Schedule IR.
 pub enum ScheduledOpKind {
     Conv(ConvDesc),
     Elementwise(EwDesc),
     MaxPool(PoolDesc),
     Concat(ConcatDesc),
+    SpatialConcat(SpatialConcatDesc),
+    AtomTranspose(AtomTransposeDesc),
     Resize,
     LutInit { lut_id: LutId, sync_prev: bool },
     Fp16ToI8,
@@ -360,6 +388,53 @@ fn lower_engine_node(
                     }),
                 ));
             }
+            DpuOp::SpatialConcat => {
+                let out_sid = node.outputs[0].0;
+                let io = surface_io_meta(eng, node.inputs[0].0, out_sid);
+                let mut inputs = Vec::with_capacity(node.inputs.len());
+                let mut in_heights = Vec::with_capacity(node.inputs.len());
+                let mut in_widths = Vec::with_capacity(node.inputs.len());
+                let mut scales = Vec::with_capacity(node.inputs.len());
+                let mut zps = Vec::with_capacity(node.inputs.len());
+                for &sid in &node.inputs {
+                    let s = &eng.surfaces[sid.0];
+                    let (cs, cz) = tensor_scale_zp(&s.quant);
+                    inputs.push(sid.0);
+                    in_heights.push(s.dims_nhwc[1]);
+                    in_widths.push(s.dims_nhwc[2]);
+                    scales.push(cs);
+                    zps.push(cz);
+                }
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::SpatialConcat(SpatialConcatDesc {
+                        inputs,
+                        in_heights,
+                        in_widths,
+                        scales,
+                        zps,
+                    }),
+                ));
+            }
+            DpuOp::AtomTranspose {
+                s_in,
+                p_in,
+                dst_surf_atoms,
+                dst_pix_offs,
+            } => {
+                let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
+                let inputs: Vec<usize> = node.inputs.iter().map(|s| s.0).collect();
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::AtomTranspose(AtomTransposeDesc {
+                        inputs,
+                        s_in: s_in.clone(),
+                        p_in: *p_in,
+                        dst_surf_atoms: *dst_surf_atoms,
+                        dst_pix_offs: dst_pix_offs.clone(),
+                    }),
+                ));
+            }
             DpuOp::Resize => {
                 let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
                 return Ok(ScheduledOp::new(io, ScheduledOpKind::Resize));
@@ -370,18 +445,42 @@ fn lower_engine_node(
                     .as_ref()
                     .context("DpuOp::ConvPost node missing cna_core")?;
                 let mut io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
-                let w_s = &eng.surfaces[cna.weight_surface.0];
-                let (wt_scale_scalar, _) = tensor_scale_zp(&w_s.quant);
-                let wt_scale_max = match &w_s.quant {
-                    QuantParam::PerChannel { scales, .. } if !scales.is_empty() => {
-                        scales.iter().copied().fold(scales[0], f32::max)
-                    }
-                    _ => wt_scale_scalar,
+                if let Some([vh, vw, vc]) = cna.in_view_override {
+                    io.input_height = vh;
+                    io.input_width = vw;
+                    io.input_channels = vc;
+                }
+                let (wt_scale_max, kh, kw, dyn_wt) = if let Some((wsid, woff, extra_mul)) =
+                    cna.dynamic_weight
+                {
+                    let (wsc, _) = tensor_scale_zp(&eng.surfaces[wsid.0].quant);
+                    (wsc * extra_mul, 1u32, 1u32, Some((wsid.0, woff)))
+                } else {
+                    let w_s = &eng.surfaces[cna.weight_surface.0];
+                    let (wt_scale_scalar, _) = tensor_scale_zp(&w_s.quant);
+                    let wsm = match &w_s.quant {
+                        QuantParam::PerChannel { scales, .. } if !scales.is_empty() => {
+                            scales.iter().copied().fold(scales[0], f32::max)
+                        }
+                        _ => wt_scale_scalar,
+                    };
+                    (wsm, w_s.dims_nhwc[2], w_s.dims_nhwc[3], None)
                 };
-                let kh = w_s.dims_nhwc[2];
-                let kw = w_s.dims_nhwc[3];
 
-                if !cna.is_deconv && kw == 1 && kh == 1 {
+                if !cna.is_deconv
+                    && cna.in_view_override.is_none()
+                    && kw == 1
+                    && kh == 1
+                    && cna.stride == [1, 1]
+                    && cna.pads == [0, 0, 0, 0]
+                    && io.input_height * io.input_width == io.output_height * io.output_width
+                {
+                    // Zero-copy spatial reshape before 1x1 Conv (e.g. [1, C, 4, 8] -> [1, C, 1, 32]):
+                    // NC1HWC2 memory layout is identical, so match CNA input H/W to output H/W.
+                    io.input_height = io.output_height;
+                    io.input_width = io.output_width;
+                }
+                if !cna.is_deconv && cna.in_view_override.is_none() && kw == 1 && kh == 1 {
                     if let Some(prod) = prior_ops.iter().find(|op| {
                         !matches!(op.kind, ScheduledOpKind::LutInit { .. })
                             && op.io.output_index == io.input_index
@@ -411,10 +510,18 @@ fn lower_engine_node(
                         bn_offset: 0,
                         lut_id: *lut_id,
                         ew_add: ew_add_desc,
+                        in_ch_offset: cna.in_ch_offset,
+                        dynamic_weight: dyn_wt,
                     }),
                 ));
             }
-            DpuOp::Elementwise { is_mul, .. } => {
+            DpuOp::Elementwise {
+                op,
+                broadcast,
+                a_ch_offset,
+                b_ch_offset,
+                ..
+            } => {
                 let s0_id = node.inputs[0].0;
                 let s1_id = node.inputs[1].0;
                 let out_id = node.outputs[0].0;
@@ -422,26 +529,47 @@ fn lower_engine_node(
                 let s1 = &eng.surfaces[s1_id];
                 let (sc0, zp0) = tensor_scale_zp(&s0.quant);
                 let (sc1, zp1) = tensor_scale_zp(&s1.quant);
+                let s0_const = matches!(s0.domain, crate::ir::engine::MemoryDomain::DdrWeight);
+                let s1_const = matches!(s1.domain, crate::ir::engine::MemoryDomain::DdrWeight);
 
-                let (a_id, b_id, b_scale, b_zp) = if *is_mul {
+                let (a_id, b_id, b_scale, b_zp, b_const, a_off, b_off) = if *op == EwOpKind::Sub {
+                    // Sub(A, B) is non-commutative: preserve A and B order.
+                    (s0_id, s1_id, sc1, zp1, s1_const, *a_ch_offset, *b_ch_offset)
+                } else if s1_const {
+                    (s0_id, s1_id, sc1, zp1, true, *a_ch_offset, *b_ch_offset)
+                } else if s0_const {
+                    (s1_id, s0_id, sc0, zp0, true, *b_ch_offset, *a_ch_offset)
+                } else if *broadcast == EwBroadcast::PerChannel {
                     if s0.dims_nhwc[1] * s0.dims_nhwc[2] >= s1.dims_nhwc[1] * s1.dims_nhwc[2] {
-                        (s0_id, s1_id, sc1, zp1)
+                        (s0_id, s1_id, sc1, zp1, false, *a_ch_offset, *b_ch_offset)
                     } else {
-                        (s1_id, s0_id, sc0, zp0)
+                        (s1_id, s0_id, sc0, zp0, false, *b_ch_offset, *a_ch_offset)
                     }
+                } else if *broadcast == EwBroadcast::PerChannelByPixel {
+                    if s0.dims_nhwc[3] >= s1.dims_nhwc[3] {
+                        (s0_id, s1_id, sc1, zp1, false, *a_ch_offset, *b_ch_offset)
+                    } else {
+                        (s1_id, s0_id, sc0, zp0, false, *b_ch_offset, *a_ch_offset)
+                    }
+                } else if *op == EwOpKind::Mul {
+                    (s0_id, s1_id, sc1, zp1, false, *a_ch_offset, *b_ch_offset)
                 } else if sc0 > sc1 {
-                    (s1_id, s0_id, sc0, zp0)
+                    (s1_id, s0_id, sc0, zp0, false, *b_ch_offset, *a_ch_offset)
                 } else {
-                    (s0_id, s1_id, sc1, zp1)
+                    (s0_id, s1_id, sc1, zp1, false, *a_ch_offset, *b_ch_offset)
                 };
                 let io = surface_io_meta(eng, a_id, out_id);
                 return Ok(ScheduledOp::new(
                     io,
                     ScheduledOpKind::Elementwise(EwDesc {
-                        is_mul: *is_mul,
+                        op: *op,
                         input_b_index: b_id,
                         b_scale,
                         b_zp,
+                        broadcast: *broadcast,
+                        a_ch_offset: a_off,
+                        b_ch_offset: b_off,
+                        input_b_is_const: b_const,
                     }),
                 ));
             }

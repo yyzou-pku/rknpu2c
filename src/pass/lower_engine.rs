@@ -1,21 +1,71 @@
 //! Lowers canonicalized Level 1 `Graph IR` into Level 2 `Engine IR`.
 
 use crate::ir::engine::{
-    CnaCoreDesc, DpuOp, EngineGraph, EngineNode, EngineNodeId, LutSpec, MemoryDomain, PpuDesc,
-    SurfaceId, SurfaceLayout, SurfaceTensor, TilePlan, WeightLayout,
+    CnaCoreDesc, DpuOp, EngineGraph, EngineNode, EngineNodeId, EwBroadcast, EwOpKind, LutSpec,
+    MemoryDomain, PpuDesc, SurfaceId, SurfaceLayout, SurfaceTensor, TilePlan, WeightLayout,
 };
 use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
 use crate::target::TargetSpec;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 
+/// Factor a flattened 1D spatial length `L` into `(H, W)` with `H * W == L`,
+/// `H <= 8192`, `W <= 8192` (and preferring `W <= 256` for CBUF row-tiling efficiency).
+/// In NC1HWC2, `[1, C, H, W]` and `[1, C, 1, H*W]` have identical memory layout `[C1, H*W, 16]`.
+pub fn factor_spatial_len(l: usize) -> (u32, u32) {
+    if l <= 256 {
+        return (1, l.max(1) as u32);
+    }
+    // Prefer largest width <= 256 that divides l with h <= 8192 (e.g. 8400 -> 42 x 200).
+    for w in (1..=256).rev() {
+        if l % w == 0 {
+            let h = l / w;
+            if h <= 8192 {
+                return (h as u32, w as u32);
+            }
+        }
+    }
+    // Fallback: largest divisor <= 8192 with h <= 8192.
+    let mut best = (1usize, l);
+    let mut best_max = l;
+    let mut w = 2usize;
+    while w * w <= l {
+        if l % w == 0 {
+            let h = l / w;
+            if h <= 8192 && w <= 8192 && h.max(w) < best_max {
+                best = (h, w);
+                best_max = h.max(w);
+            }
+        }
+        w += 1;
+    }
+    (best.0 as u32, best.1 as u32)
+}
+
 fn nchw_to_nhwc_u32(shape: &[usize]) -> [u32; 4] {
     match shape.len() {
         4 => [shape[0] as u32, shape[2] as u32, shape[3] as u32, shape[1] as u32],
-        3 => [shape[0] as u32, 1, shape[2] as u32, shape[1] as u32],
+        3 => {
+            let (h, w) = factor_spatial_len(shape[2]);
+            [shape[0] as u32, h, w, shape[1] as u32]
+        }
         2 => [shape[0] as u32, 1, 1, shape[1] as u32],
         1 => [shape[0] as u32, 1, 1, 1],
         _ => [1, 1, 1, 1],
+    }
+}
+
+fn infer_ew_broadcast(a_dims: [u32; 4], b_dims: [u32; 4], y_dims: [u32; 4]) -> EwBroadcast {
+    let a_sp = a_dims[1] * a_dims[2];
+    let b_sp = b_dims[1] * b_dims[2];
+    if a_sp == b_sp && a_dims[3] >= y_dims[3] && b_dims[3] >= y_dims[3] {
+        EwBroadcast::PerPixel
+    } else if a_dims[3] == b_dims[3] && (a_sp == 1 || b_sp == 1) {
+        EwBroadcast::PerChannel
+    } else if a_sp == b_sp && y_dims[3] > 1 && (a_dims[3] == 1 || b_dims[3] == 1) {
+        EwBroadcast::PerChannelByPixel
+    } else {
+        EwBroadcast::PerPixel
     }
 }
 
@@ -43,11 +93,24 @@ pub fn lower_graph_to_engine(
         };
 
         let dims_nhwc = if is_const {
-            match t.shape.len() {
-                4 => [t.shape[0] as u32, t.shape[1] as u32, t.shape[2] as u32, t.shape[3] as u32],
-                2 => [t.shape[0] as u32, t.shape[1] as u32, 1, 1],
-                1 => [t.shape[0] as u32, 1, 1, 1],
-                _ => [1, 1, 1, 1],
+            // Check if this constant tensor is a 4D/3D activation operand (used by Add/Mul)
+            // vs a Conv weight/bias: only Conv/Gemm/ConvTranspose weights use OIHW dims.
+            let used_as_ew_const = t.users.iter().any(|&uid| {
+                !graph.nodes[uid.0].dead
+                    && matches!(
+                        graph.nodes[uid.0].op,
+                        GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. }
+                    )
+            });
+            if used_as_ew_const {
+                nchw_to_nhwc_u32(&t.shape)
+            } else {
+                match t.shape.len() {
+                    4 => [t.shape[0] as u32, t.shape[1] as u32, t.shape[2] as u32, t.shape[3] as u32],
+                    2 => [t.shape[0] as u32, t.shape[1] as u32, 1, 1],
+                    1 => [t.shape[0] as u32, 1, 1, 1],
+                    _ => [1, 1, 1, 1],
+                }
             }
         } else {
             nchw_to_nhwc_u32(&t.shape)
@@ -221,6 +284,9 @@ pub fn lower_graph_to_engine(
                             is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
+                            in_ch_offset: 0,
+                            in_view_override: None,
+                            dynamic_weight: None,
                         }),
                         dpu: Some(DpuOp::ConvPost {
                             act: final_act,
@@ -259,6 +325,9 @@ pub fn lower_graph_to_engine(
                             is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
+                            in_ch_offset: 0,
+                            in_view_override: None,
+                            dynamic_weight: None,
                         }),
                         dpu: Some(DpuOp::ConvPost {
                             act: final_act,
@@ -278,11 +347,18 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
+                let bcast = infer_ew_broadcast(
+                    eg.surfaces[a.0].dims_nhwc,
+                    eg.surfaces[b.0].dims_nhwc,
+                    eg.surfaces[y.0].dims_nhwc,
+                );
+                let has_const = matches!(eg.surfaces[a.0].domain, MemoryDomain::DdrWeight)
+                    || matches!(eg.surfaces[b.0].domain, MemoryDomain::DdrWeight);
 
                 // Fuse single-use Conv(act=None, !deconv, !dw) + residual Add into Conv's DPU EW
                 // stage (scaling input_b via DPU_EW_CVT_SCALE_VALUE 0x4084, BN bypassed).
                 let mut fused = false;
-                if !(fp16_io && is_last) {
+                if !(fp16_io && is_last) && !has_const && bcast == EwBroadcast::PerPixel {
                     for &(cand_tid, cand_sid, other_sid) in
                         &[(n.inputs[0], a, b), (n.inputs[1], b, a)]
                     {
@@ -297,6 +373,7 @@ pub fn lower_graph_to_engine(
                         else {
                             continue;
                         };
+                        // Ensure `other_sid` is already produced before `conv_idx` (or is a graph input).
                         let other_prod = eg
                             .nodes
                             .iter()
@@ -323,12 +400,21 @@ pub fn lower_graph_to_engine(
                                     QuantParam::PerTensor { scale, .. } => *scale as f64,
                                     _ => 0.0,
                                 };
-                                let w_sc = match &eg.surfaces[cna.weight_surface.0].quant {
-                                    QuantParam::PerTensor { scale, .. } => *scale as f64,
-                                    QuantParam::PerChannel { scales, .. } => {
-                                        scales.iter().copied().fold(0.0f32, f32::max) as f64
+                                let w_sc = if let Some((wsid, _, extra_mul)) = cna.dynamic_weight {
+                                    match &eg.surfaces[wsid.0].quant {
+                                        QuantParam::PerTensor { scale, .. } => {
+                                            (*scale as f64) * (extra_mul as f64)
+                                        }
+                                        _ => 0.0,
                                     }
-                                    _ => 0.0,
+                                } else {
+                                    match &eg.surfaces[cna.weight_surface.0].quant {
+                                        QuantParam::PerTensor { scale, .. } => *scale as f64,
+                                        QuantParam::PerChannel { scales, .. } => {
+                                            scales.iter().copied().fold(0.0f32, f32::max) as f64
+                                        }
+                                        _ => 0.0,
+                                    }
                                 };
                                 let b_sc = match &eg.surfaces[other_sid.0].quant {
                                     QuantParam::PerTensor { scale, .. } => *scale as f64,
@@ -363,8 +449,11 @@ pub fn lower_graph_to_engine(
                         name: n.name.clone(),
                         cna_core: None,
                         dpu: Some(DpuOp::Elementwise {
-                            is_mul: false,
+                            op: EwOpKind::Add,
                             input_b: b,
+                            broadcast: bcast,
+                            a_ch_offset: 0,
+                            b_ch_offset: 0,
                             out_fp16: fp16_io && is_last,
                         }),
                         ppu: None,
@@ -373,6 +462,65 @@ pub fn lower_graph_to_engine(
                         tile_plan: TilePlan::Full,
                     });
                 }
+            }
+            GraphOp::Sub => {
+                let a = tid_to_sid[&n.inputs[0]];
+                let b = tid_to_sid[&n.inputs[1]];
+                let y = tid_to_sid[&n.outputs[0]];
+                let bcast = infer_ew_broadcast(
+                    eg.surfaces[a.0].dims_nhwc,
+                    eg.surfaces[b.0].dims_nhwc,
+                    eg.surfaces[y.0].dims_nhwc,
+                );
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(DpuOp::Elementwise {
+                        op: EwOpKind::Sub,
+                        input_b: b,
+                        broadcast: bcast,
+                        a_ch_offset: 0,
+                        b_ch_offset: 0,
+                        out_fp16: fp16_io && is_last,
+                    }),
+                    ppu: None,
+                    inputs: vec![a, b],
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::Max {
+                a_ch_offset,
+                b_ch_offset,
+            } => {
+                let a = tid_to_sid[&n.inputs[0]];
+                let b = tid_to_sid[&n.inputs[1]];
+                let y = tid_to_sid[&n.outputs[0]];
+                let bcast = infer_ew_broadcast(
+                    eg.surfaces[a.0].dims_nhwc,
+                    eg.surfaces[b.0].dims_nhwc,
+                    eg.surfaces[y.0].dims_nhwc,
+                );
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(DpuOp::Elementwise {
+                        op: EwOpKind::Max,
+                        input_b: b,
+                        broadcast: bcast,
+                        a_ch_offset: *a_ch_offset,
+                        b_ch_offset: *b_ch_offset,
+                        out_fp16: fp16_io && is_last,
+                    }),
+                    ppu: None,
+                    inputs: vec![a, b],
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
             }
             GraphOp::MaxPool {
                 kernel,
@@ -398,15 +546,20 @@ pub fn lower_graph_to_engine(
                     tile_plan: TilePlan::Full,
                 });
             }
-            GraphOp::Concat { .. } => {
+            GraphOp::Concat { axis } => {
                 let ins: Vec<SurfaceId> = n.inputs.iter().map(|i| tid_to_sid[i]).collect();
                 let y = tid_to_sid[&n.outputs[0]];
                 let eid = EngineNodeId(eg.nodes.len());
+                let dpu_op = if *axis == 2 {
+                    DpuOp::SpatialConcat
+                } else {
+                    DpuOp::Concat
+                };
                 eg.nodes.push(EngineNode {
                     id: eid,
                     name: n.name.clone(),
                     cna_core: None,
-                    dpu: Some(DpuOp::Concat),
+                    dpu: Some(dpu_op),
                     ppu: None,
                     inputs: ins,
                     outputs: vec![y],
@@ -469,6 +622,9 @@ pub fn lower_graph_to_engine(
                         is_deconv: true,
                         depthwise: false,
                         pointwise: false,
+                        in_ch_offset: 0,
+                        in_view_override: None,
+                        dynamic_weight: None,
                     }),
                     dpu: Some(DpuOp::ConvPost {
                         act: *act,
@@ -486,18 +642,127 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
+                let bcast = infer_ew_broadcast(
+                    eg.surfaces[a.0].dims_nhwc,
+                    eg.surfaces[b.0].dims_nhwc,
+                    eg.surfaces[y.0].dims_nhwc,
+                );
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,
                     name: n.name.clone(),
                     cna_core: None,
                     dpu: Some(DpuOp::Elementwise {
-                        is_mul: true,
+                        op: EwOpKind::Mul,
                         input_b: b,
+                        broadcast: bcast,
+                        a_ch_offset: 0,
+                        b_ch_offset: 0,
                         out_fp16: fp16_io && is_last,
                     }),
                     ppu: None,
                     inputs: vec![a, b],
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::DynamicConv1x1 {
+                in_ch_offset,
+                wt_ch_offset,
+                oc,
+                scale_mul,
+            } => {
+                let x_sid = tid_to_sid[&n.inputs[0]];
+                let w_sid = tid_to_sid[&n.inputs[1]];
+                let y_sid = tid_to_sid[&n.outputs[0]];
+                let out_dims = eg.surfaces[y_sid.0].dims_nhwc;
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: Some(CnaCoreDesc {
+                        weight_surface: w_sid,
+                        bias_surface: w_sid,
+                        weight_layout: WeightLayout::CbufPointwise,
+                        stride: [1, 1],
+                        pads: [0, 0, 0, 0],
+                        is_deconv: false,
+                        depthwise: false,
+                        pointwise: true,
+                        in_ch_offset: *in_ch_offset,
+                        in_view_override: Some([out_dims[1], out_dims[2], 16]),
+                        dynamic_weight: Some((w_sid, (*wt_ch_offset) * (*oc as u32), *scale_mul)),
+                    }),
+                    dpu: Some(DpuOp::ConvPost {
+                        act: ActKind::None,
+                        lut_id: None,
+                        out_fp16: fp16_io && is_last,
+                        ew_add: None,
+                    }),
+                    ppu: None,
+                    inputs: vec![x_sid, w_sid],
+                    outputs: vec![y_sid],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::BlockTranspose4x4 {
+                in_ch_offset,
+                b_blocks,
+            } => {
+                let x_sid = tid_to_sid[&n.inputs[0]];
+                let w_sid = tid_to_sid[&n.inputs[1]];
+                let b_sid = tid_to_sid[&n.inputs[2]];
+                let y_sid = tid_to_sid[&n.outputs[0]];
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: Some(CnaCoreDesc {
+                        weight_surface: w_sid,
+                        bias_surface: b_sid,
+                        weight_layout: WeightLayout::CbufStandard,
+                        stride: [4, 4],
+                        pads: [0, 0, 0, 0],
+                        is_deconv: false,
+                        depthwise: false,
+                        pointwise: false,
+                        in_ch_offset: *in_ch_offset,
+                        in_view_override: Some([4 * (*b_blocks), 4, 16]),
+                        dynamic_weight: None,
+                    }),
+                    dpu: Some(DpuOp::ConvPost {
+                        act: ActKind::None,
+                        lut_id: None,
+                        out_fp16: false,
+                        ew_add: None,
+                    }),
+                    ppu: None,
+                    inputs: vec![x_sid],
+                    outputs: vec![y_sid],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::AtomTranspose {
+                s_in,
+                p_in,
+                dst_surf_atoms,
+                dst_pix_offs,
+            } => {
+                let ins: Vec<SurfaceId> = n.inputs.iter().map(|i| tid_to_sid[i]).collect();
+                let y = tid_to_sid[&n.outputs[0]];
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(DpuOp::AtomTranspose {
+                        s_in: s_in.clone(),
+                        p_in: *p_in,
+                        dst_surf_atoms: *dst_surf_atoms,
+                        dst_pix_offs: dst_pix_offs.clone(),
+                    }),
+                    ppu: None,
+                    inputs: ins,
                     outputs: vec![y],
                     tile_plan: TilePlan::Full,
                 });

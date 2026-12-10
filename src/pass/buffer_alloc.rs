@@ -40,19 +40,77 @@ impl SchedulePass for BufferAliasPass {
                         create_tensor(c.inputs[k], sz);
                     }
                 }
+                ScheduledOpKind::SpatialConcat(sc) => {
+                    let c1 = (op.io.output_channels as usize)
+                        .div_ceil(FEATURE_ATOMIC_SIZE as usize)
+                        * 2;
+                    for k in 0..sc.inputs.len() {
+                        let sz = (sc.in_widths[k] as usize)
+                            * (sc.in_heights[k] as usize)
+                            * c1
+                            * (FEATURE_ATOMIC_SIZE as usize);
+                        create_tensor(sc.inputs[k], sz);
+                    }
+                }
+                ScheduledOpKind::Elementwise(ew) => {
+                    let c1 = (op.io.input_channels as usize)
+                        .div_ceil(FEATURE_ATOMIC_SIZE as usize)
+                        * 2;
+                    let input_size = (op.io.input_width as usize)
+                        * (op.io.input_height as usize)
+                        * c1
+                        * (FEATURE_ATOMIC_SIZE as usize);
+                    create_tensor(op.io.input_index, input_size);
+                    if !ew.input_b_is_const {
+                        let sb = &prog.eng.surfaces[ew.input_b_index];
+                        let bc1 = (sb.dims_nhwc[3] as usize)
+                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
+                            * 2;
+                        let b_sz = (sb.dims_nhwc[2] as usize)
+                            * (sb.dims_nhwc[1] as usize)
+                            * bc1
+                            * (FEATURE_ATOMIC_SIZE as usize);
+                        create_tensor(ew.input_b_index, b_sz);
+                    }
+                }
+                ScheduledOpKind::AtomTranspose(at) => {
+                    for &in_idx in &at.inputs {
+                        let s = &prog.eng.surfaces[in_idx];
+                        let c1 = (s.dims_nhwc[3] as usize)
+                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
+                            * 2;
+                        let sz = (s.dims_nhwc[2] as usize)
+                            * (s.dims_nhwc[1] as usize)
+                            * c1
+                            * (FEATURE_ATOMIC_SIZE as usize);
+                        create_tensor(in_idx, sz);
+                    }
+                }
                 ScheduledOpKind::Conv(conv) => {
                     let input_size = if is_tight_rgb_conv(&op.io, conv) {
                         (op.io.input_width as usize) * (op.io.input_height as usize) * 3
                     } else {
-                        let c1 = (op.io.input_channels as usize)
+                        let s = &prog.eng.surfaces[op.io.input_index];
+                        let c1 = (s.dims_nhwc[3] as usize)
                             .div_ceil(FEATURE_ATOMIC_SIZE as usize)
                             * 2;
-                        (op.io.input_width as usize)
-                            * (op.io.input_height as usize)
+                        (s.dims_nhwc[2] as usize)
+                            * (s.dims_nhwc[1] as usize)
                             * c1
                             * (FEATURE_ATOMIC_SIZE as usize)
                     };
                     create_tensor(op.io.input_index, input_size);
+                    if let Some((wt_idx, _)) = conv.dynamic_weight {
+                        let sw = &prog.eng.surfaces[wt_idx];
+                        let wc1 = (sw.dims_nhwc[3] as usize)
+                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
+                            * 2;
+                        let w_sz = (sw.dims_nhwc[2] as usize)
+                            * (sw.dims_nhwc[1] as usize)
+                            * wc1
+                            * (FEATURE_ATOMIC_SIZE as usize);
+                        create_tensor(wt_idx, w_sz);
+                    }
                     if let Some((b_idx, _, _)) = conv.ew_add {
                         create_tensor(b_idx, calc_raw_output_size(&op.io));
                     }

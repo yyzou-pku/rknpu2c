@@ -3,7 +3,7 @@
 use crate::backend::coefs::{
     align_up, coef_table_bytes, pack_biases_f3, pack_weights_f3, scale_table_bytes, ConvCoefParams,
 };
-use crate::ir::engine::LutSpec;
+use crate::ir::engine::{EwOpKind, LutSpec};
 use crate::ir::graph::QuantParam;
 use crate::ir::schedule::{
     tensor_scale_zp, ConvDesc, ScheduledOpKind, ScheduledProgram, TensorIoMeta,
@@ -23,19 +23,17 @@ fn bytes_to_i32_vec(bytes: &[u8]) -> Vec<i32> {
         .collect()
 }
 
-fn write_lut_bn_record(
+fn write_bn_scale_record(
     io: &TensorIoMeta,
     conv: &mut ConvDesc,
     biases: &mut Option<Vec<u8>>,
-    spec: &LutSpec,
+    bn_ratio: f64,
 ) {
     let tb = coef_table_bytes(conv.depthwise, io.output_channels as usize);
     let sb = scale_table_bytes(io.output_channels as usize);
     let bn_off = align_up(tb + sb + 64, 64);
     conv.bn_offset = bn_off as u32;
 
-    let x_max = spec.x_max();
-    let bn_ratio = (io.input_scale as f64) * (conv.weights_scale as f64) * (16384.0 / x_max);
     let mut bn_shift: i32 = 0;
     while bn_shift < 14 && bn_ratio * ((1u64 << bn_shift) as f64) < 16384.0 {
         bn_shift += 1;
@@ -66,6 +64,17 @@ fn write_lut_bn_record(
     }
 }
 
+fn write_lut_bn_record(
+    io: &TensorIoMeta,
+    conv: &mut ConvDesc,
+    biases: &mut Option<Vec<u8>>,
+    spec: &LutSpec,
+) {
+    let x_max = spec.x_max();
+    let bn_ratio = (io.input_scale as f64) * (conv.weights_scale as f64) * (16384.0 / x_max);
+    write_bn_scale_record(io, conv, biases, bn_ratio);
+}
+
 impl SchedulePass for PackCoefsPass {
     fn name(&self) -> &'static str {
         "PackCoefs"
@@ -79,6 +88,39 @@ impl SchedulePass for PackCoefsPass {
                         .cna_core
                         .as_ref()
                         .context("Conv op missing EngineNode cna_core")?;
+                    if conv.dynamic_weight.is_some() {
+                        let oc = op.io.output_channels as usize;
+                        let zero_biases = vec![0i32; oc];
+                        let coef_p = ConvCoefParams {
+                            in_w: op.io.input_width as usize,
+                            in_h: op.io.input_height as usize,
+                            in_ch: op.io.input_channels as usize,
+                            out_ch: oc,
+                            kh: 1,
+                            kw: 1,
+                            stride_x: 1,
+                            depthwise: false,
+                            fp16_io: false,
+                            in_scale: op.io.input_scale,
+                            in_zp: 0,
+                            in_signed: true,
+                            out_scale: op.io.output_scale,
+                            wt_scale: conv.weights_scale,
+                            wt_scales: &[],
+                            wt_zp: 0,
+                            wt_signed: true,
+                            wt_ic_g: op.io.input_channels as usize,
+                            weights_oihw: &[],
+                            biases_i32: &zero_biases,
+                        };
+                        op.packed.weights = None;
+                        op.packed.biases = Some(pack_biases_f3(&coef_p));
+                        if let Some(lid) = conv.lut_id {
+                            let spec = prog.eng.lut(lid);
+                            write_lut_bn_record(&op.io, conv, &mut op.packed.biases, spec);
+                        }
+                        continue;
+                    }
                     let w_t = &prog.graph.tensors[cna.weight_surface.0];
                     let b_t = &prog.graph.tensors[cna.bias_surface.0];
                     let w_raw = w_t
@@ -124,7 +166,11 @@ impl SchedulePass for PackCoefsPass {
                         (w_raw, ic_g)
                     };
 
-                    let orig_in_ch = prog.eng.surfaces[op.io.input_index].dims_nhwc[3] as usize;
+                    let orig_in_ch = if cna.in_view_override.is_some() {
+                        op.io.input_channels as usize
+                    } else {
+                        prog.eng.surfaces[op.io.input_index].dims_nhwc[3] as usize
+                    };
                     let coef_p = ConvCoefParams {
                         in_w: op.io.input_width as usize,
                         in_h: op.io.input_height as usize,
@@ -170,13 +216,33 @@ impl SchedulePass for PackCoefsPass {
                         op.packed.biases = Some(bm);
                     }
                 }
+                ScheduledOpKind::SpatialConcat(sc) => {
+                    let need_req = sc.scales.iter().zip(sc.zps.iter()).any(|(&cs, &cz)| {
+                        (cs - op.io.output_scale).abs() > 1e-6 || cz != op.io.output_zp
+                    });
+                    if need_req {
+                        let mut bm = vec![0u8; sc.zps.len() * 64];
+                        for (bk, &cz) in sc.zps.iter().enumerate() {
+                            let alu: i32 = -cz;
+                            bm[bk * 64..bk * 64 + 4].copy_from_slice(&alu.to_le_bytes());
+                            bm[bk * 64 + 0x10..bk * 64 + 0x14].copy_from_slice(&alu.to_le_bytes());
+                            bm[bk * 64 + 0x20..bk * 64 + 0x22].copy_from_slice(&1u16.to_le_bytes());
+                            bm[bk * 64 + 0x30..bk * 64 + 0x32].copy_from_slice(&0u16.to_le_bytes());
+                        }
+                        op.packed.biases = Some(bm);
+                    }
+                }
                 ScheduledOpKind::Elementwise(ew) => {
                     let mut bm = vec![0u8; 64];
                     let alu_a: i32 = -op.io.input_zp;
                     bm[0x00..0x04].copy_from_slice(&alu_a.to_le_bytes());
                     bm[0x10..0x14].copy_from_slice(&alu_a.to_le_bytes());
-                    if ew.is_mul {
+                    if ew.op == EwOpKind::Mul {
                         bm[0x20..0x22].copy_from_slice(&1u16.to_le_bytes());
+                        bm[0x30..0x32].copy_from_slice(&0u16.to_le_bytes());
+                    } else if op.io.input_scale > ew.b_scale {
+                        // A has larger scale than B: keep A at 16384 (shift=0), scale B in EW (0x4084).
+                        bm[0x20..0x22].copy_from_slice(&16384u16.to_le_bytes());
                         bm[0x30..0x32].copy_from_slice(&0u16.to_le_bytes());
                     } else {
                         let ratio_a = 16384.0 * ((op.io.input_scale as f64) / (ew.b_scale as f64));
@@ -193,6 +259,34 @@ impl SchedulePass for PackCoefsPass {
                         bm[0x30..0x32].copy_from_slice(&sh_w.to_le_bytes());
                     }
                     op.packed.biases = Some(bm);
+
+                    if ew.input_b_is_const {
+                        // Pack NCHW constant INT8 tensor into NC1HWC2 (C2=16) in weights arena.
+                        let b_t = &prog.graph.tensors[ew.input_b_index];
+                        let b_raw = b_t
+                            .const_data
+                            .as_deref()
+                            .context("Constant Elementwise input_b missing const_data")?;
+                        let sb = &prog.eng.surfaces[ew.input_b_index];
+                        let (h, w, c) = (
+                            sb.dims_nhwc[1] as usize,
+                            sb.dims_nhwc[2] as usize,
+                            sb.dims_nhwc[3] as usize,
+                        );
+                        let hw = h * w;
+                        let c1 = c.div_ceil(16);
+                        let mut nc1 = vec![0u8; c1 * hw * 16];
+                        for ch in 0..c {
+                            let g = ch / 16;
+                            let lane = ch % 16;
+                            let src_base = ch * hw;
+                            let dst_base = g * hw * 16;
+                            for p in 0..hw {
+                                nc1[dst_base + p * 16 + lane] = b_raw[src_base + p];
+                            }
+                        }
+                        op.packed.weights = Some(nc1);
+                    }
                 }
                 _ => {}
             }
