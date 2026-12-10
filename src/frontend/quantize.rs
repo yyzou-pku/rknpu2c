@@ -23,6 +23,8 @@ pub enum CalibMethod {
     Percentile,
     /// 2048-bin Entropy / KL-divergence minimization (matches TensorRT / ORT Entropy).
     Kl,
+    /// 2048-bin asymmetric L2/MSE minimization (matches Rockchip MMSE / PyTorch HistogramObserver).
+    Mse,
     /// Exact observed min/max without tail clipping.
     Minmax,
 }
@@ -670,6 +672,87 @@ fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) ->
     (rmin.max(min_v), rmax.min(max_v))
 }
 
+/// Compute optimal asymmetric `[rmin, rmax]` minimizing exact L2 quantization error (MSE)
+/// over the 2048-bin histogram (matches Rockchip MMSE / PyTorch HistogramObserver).
+fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
+    if total == 0 || (max_v - min_v).abs() < 1e-12 {
+        return (min_v, max_v);
+    }
+    let n = hist.len();
+    let bin_w = (max_v - min_v) / (n as f32);
+    let mut nz: Vec<(f64, f64)> = Vec::with_capacity(n);
+    for (b, &cnt) in hist.iter().enumerate() {
+        if cnt > 0 {
+            let x = (min_v as f64) + ((b as f64) + 0.5) * (bin_w as f64);
+            nz.push((x, cnt as f64));
+        }
+    }
+    if nz.len() <= 1 {
+        return (min_v, max_v);
+    }
+
+    let mse_for = |lo: f64, hi: f64| -> f64 {
+        let lo0 = lo.min(0.0);
+        let hi0 = hi.max(0.0);
+        let sc = ((hi0 - lo0) / 255.0).max(1e-7);
+        let zp = (-128.0 - lo0 / sc).round().clamp(-128.0, 127.0);
+        let inv_sc = 1.0 / sc;
+        let mut err = 0.0f64;
+        for &(x, cnt) in &nz {
+            let q = (x * inv_sc + zp).round().clamp(-128.0, 127.0);
+            let dq = (q - zp) * sc;
+            let d = x - dq;
+            err += cnt * d * d;
+        }
+        err
+    };
+
+    let lo_orig = (min_v as f64).min(0.0);
+    let hi_orig = (max_v as f64).max(0.0);
+    let mut best_lo = lo_orig;
+    let mut best_hi = hi_orig;
+    let mut best_mse = mse_for(best_lo, best_hi);
+
+    // Coordinate descent on positive and negative tails independently so asymmetric
+    // distributions (e.g. GELU [-0.17, 3.03]) clip extreme positive tails without
+    // losing negative precision.
+    let fracs = [
+        1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25,
+        0.2, 0.16, 0.13, 0.1, 0.08, 0.06,
+    ];
+    for _pass in 0..2 {
+        if hi_orig > 1e-9 {
+            let mut cur_hi = best_hi;
+            for &f in &fracs {
+                let cand = hi_orig * f;
+                let m = mse_for(best_lo, cand);
+                if m < best_mse {
+                    best_mse = m;
+                    cur_hi = cand;
+                }
+            }
+            best_hi = cur_hi;
+        }
+        if lo_orig < -1e-9 {
+            let mut cur_lo = best_lo;
+            for &f in &fracs {
+                let cand = lo_orig * f;
+                let m = mse_for(cand, best_hi);
+                if m < best_mse {
+                    best_mse = m;
+                    cur_lo = cand;
+                }
+            }
+            best_lo = cur_lo;
+        }
+    }
+
+    (
+        (best_lo as f32).max(min_v),
+        (best_hi as f32).min(max_v),
+    )
+}
+
 /// Compute optimal `[rmin, rmax]` minimizing KL-divergence $D_{KL}(P \| Q)$
 /// between the full 2048-bin distribution and its 255-level INT8 quantized expansion.
 fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
@@ -684,7 +767,8 @@ fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f
     let kl_for = |lo: usize, hi: usize| -> f64 {
         let len = hi - lo + 1;
         if len <= Q_BINS {
-            return 0.0;
+            // Do not falsely return 0.0 when over-clipping shrinks the window below Q_BINS.
+            return f64::INFINITY;
         }
         // Build reference distribution P with tails folded into boundary bins
         let mut p = vec![0.0f64; len];
@@ -907,6 +991,7 @@ fn calibrate_with_tract(
                     compute_percentile_range(mins[i], maxs[i], &hists[i], counts[i])
                 }
                 CalibMethod::Kl => compute_kl_range(mins[i], maxs[i], &hists[i], counts[i]),
+                CalibMethod::Mse => compute_mse_range(mins[i], maxs[i], &hists[i], counts[i]),
             };
             ranges.insert(tap_names[i].clone(), (rmin, rmax));
         }
