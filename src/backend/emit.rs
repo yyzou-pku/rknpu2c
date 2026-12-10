@@ -4,9 +4,9 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
-use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi};
+use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
-use crate::ir::graph::{GraphOp, TensorRole};
+use crate::ir::graph::{ActKind, GraphOp, TensorRole};
 use crate::ir::schedule::{
     is_tight_rgb_conv, tensor_scale_zp, ScheduledOpKind, ScheduledProgram, ALIGN_ARENA,
 };
@@ -34,10 +34,54 @@ pub fn emit_rknn_v1004(
     let mut tasks_buf = vec![0u8; task_size];
 
     let mut g = 0usize;
+    let mut op_metas: Vec<RknnOpMeta> = Vec::with_capacity(num_ops);
     for (op_i, op) in prog.ops.iter().enumerate() {
         if op.tasks.is_empty() {
             continue;
         }
+        let emitted_op_idx = op_metas.len();
+        let op_type = match &op.kind {
+            ScheduledOpKind::Conv(c) => {
+                let base = if c.is_deconv {
+                    "ConvTranspose"
+                } else if c.depthwise {
+                    "DWConv"
+                } else {
+                    "Conv"
+                };
+                match c.act {
+                    ActKind::None => base.to_string(),
+                    ActKind::Relu => format!("{base}+ReLU"),
+                    ActKind::Silu => format!("{base}+SiLU"),
+                    ActKind::Gelu => format!("{base}+GELU"),
+                    ActKind::HardSigmoid { .. } => format!("{base}+HardSigmoid"),
+                    ActKind::HardSwish => format!("{base}+HardSwish"),
+                    ActKind::Sigmoid => format!("{base}+Sigmoid"),
+                }
+            }
+            ScheduledOpKind::Elementwise(e) => {
+                if e.is_mul { "Mul".to_string() } else { "Add".to_string() }
+            }
+            ScheduledOpKind::MaxPool(_) => "MaxPool".to_string(),
+            ScheduledOpKind::Concat(_) => "Concat".to_string(),
+            ScheduledOpKind::Resize => "Resize".to_string(),
+            ScheduledOpKind::LutInit { .. } => "LutInit".to_string(),
+            ScheduledOpKind::Fp16ToI8 => "FP16ToI8".to_string(),
+        };
+        let op_name = match &op.kind {
+            ScheduledOpKind::LutInit { lut_id, .. } => format!("lut_init_{}", lut_id.0),
+            _ => prog
+                .graph
+                .tensors
+                .get(op.io.output_index)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("op_{emitted_op_idx}")),
+        };
+        op_metas.push(RknnOpMeta {
+            op_type,
+            name: op_name,
+            task_count: op.tasks.len() as u32,
+        });
         let ctx = EmitCtx {
             luts: &prog.eng.luts,
             fp16_io,
@@ -118,7 +162,7 @@ pub fn emit_rknn_v1004(
             let td = &mut tasks_buf[g * 40..(g + 1) * 40];
             let regcfg_amount = if packed > 4 { (packed - 4) as u32 } else { packed as u32 };
             td[0..4].copy_from_slice(&0u32.to_le_bytes());
-            td[4..8].copy_from_slice(&((op_i + 1) as u32).to_le_bytes());
+            td[4..8].copy_from_slice(&(emitted_op_idx as u32).to_le_bytes());
             td[8..12].copy_from_slice(&en_mask.to_le_bytes());
             td[12..16].copy_from_slice(&imask.to_le_bytes());
             td[16..20].copy_from_slice(&0x1FFFFu32.to_le_bytes());
@@ -216,6 +260,7 @@ pub fn emit_rknn_v1004(
         wt_slice,
         prog.internal_size,
         &io_list,
+        &op_metas,
         fp16_io,
         in_name,
         out_name,

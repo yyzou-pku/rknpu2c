@@ -197,6 +197,13 @@ pub struct RknnIoFfi {
     pub byte_size: u32,
 }
 
+/// Per-operator metadata recorded in the RKNN v1004 FlatBuffer `operators` table.
+pub struct RknnOpMeta {
+    pub op_type: String,
+    pub name: String,
+    pub task_count: u32,
+}
+
 pub fn write_rknn_v1004(
     out_path: &Path,
     tasks_bytes: &[u8],
@@ -206,11 +213,12 @@ pub fn write_rknn_v1004(
     weight_bytes: &[u8],
     internal_size: u32,
     io_list: &[RknnIoFfi],
+    ops: &[RknnOpMeta],
     fp16_io: bool,
     in_name: &str,
     out_name: &str,
 ) -> std::io::Result<()> {
-    let mut fb = FbBuilder::new(65536);
+    let mut fb = FbBuilder::new(65536 + ops.len() * 256);
 
     let mut in_io_indices = Vec::new();
     let mut out_io_indices = Vec::new();
@@ -296,25 +304,55 @@ pub fn write_rknn_v1004(
         tensor_refs.push(fb.table(&tf, 12));
     }
 
-    let s_optype = fb.string("RocketGraph");
-    let s_opname = fb.string("subgraph_0");
-    let v_op_in = fb.u32_vec(&in_io_indices);
-    let v_op_out = fb.u32_vec(&out_io_indices);
-    let v_tc = fb.u32_vec(&[total_tasks]);
-    let v_tf = fb.u32_vec(&[0]);
-    let opf = [
-        FbField { slot: 1, val: FbFieldVal::Ref(s_optype) },
-        FbField { slot: 2, val: FbFieldVal::Ref(s_opname) },
-        FbField { slot: 3, val: FbFieldVal::U8(0) },
-        FbField { slot: 4, val: FbFieldVal::Ref(v_op_in) },
-        FbField { slot: 5, val: FbFieldVal::Ref(v_op_out) },
-        FbField { slot: 9, val: FbFieldVal::Ref(v_tc) },
-        FbField { slot: 10, val: FbFieldVal::Ref(v_tf) },
-    ];
-    let op_ref = fb.table(&opf, 10);
+    let mut op_refs = Vec::with_capacity(ops.len().max(1));
+    if ops.is_empty() {
+        let s_optype = fb.string("RocketGraph");
+        let s_opname = fb.string("subgraph_0");
+        let v_op_in = fb.u32_vec(&in_io_indices);
+        let v_op_out = fb.u32_vec(&out_io_indices);
+        let v_tc = fb.u32_vec(&[total_tasks]);
+        let v_tf = fb.u32_vec(&[0]);
+        let opf = [
+            FbField { slot: 1, val: FbFieldVal::Ref(s_optype) },
+            FbField { slot: 2, val: FbFieldVal::Ref(s_opname) },
+            FbField { slot: 3, val: FbFieldVal::U8(0) },
+            FbField { slot: 4, val: FbFieldVal::Ref(v_op_in) },
+            FbField { slot: 5, val: FbFieldVal::Ref(v_op_out) },
+            FbField { slot: 9, val: FbFieldVal::Ref(v_tc) },
+            FbField { slot: 10, val: FbFieldVal::Ref(v_tf) },
+        ];
+        op_refs.push(fb.table(&opf, 10));
+    } else {
+        for (idx, op) in ops.iter().enumerate() {
+            let s_optype = fb.string(&op.op_type);
+            let s_opname = fb.string(&op.name);
+            let v_op_in = if idx == 0 {
+                fb.u32_vec(&in_io_indices)
+            } else {
+                fb.u32_vec(&[])
+            };
+            let v_op_out = if idx + 1 == ops.len() {
+                fb.u32_vec(&out_io_indices)
+            } else {
+                fb.u32_vec(&[])
+            };
+            let v_tc = fb.u32_vec(&[op.task_count]);
+            let v_tf = fb.u32_vec(&[0]);
+            let opf = [
+                FbField { slot: 1, val: FbFieldVal::Ref(s_optype) },
+                FbField { slot: 2, val: FbFieldVal::Ref(s_opname) },
+                FbField { slot: 3, val: FbFieldVal::U8(0) },
+                FbField { slot: 4, val: FbFieldVal::Ref(v_op_in) },
+                FbField { slot: 5, val: FbFieldVal::Ref(v_op_out) },
+                FbField { slot: 9, val: FbFieldVal::Ref(v_tc) },
+                FbField { slot: 10, val: FbFieldVal::Ref(v_tf) },
+            ];
+            op_refs.push(fb.table(&opf, 10));
+        }
+    }
 
     let v_tensors = fb.ref_vec(&tensor_refs);
-    let v_ops = fb.ref_vec(&[op_ref]);
+    let v_ops = fb.ref_vec(&op_refs);
     let v_sg_in = fb.u32_vec(&in_io_indices);
     let v_sg_out = fb.u32_vec(&out_io_indices);
     let sgf = [

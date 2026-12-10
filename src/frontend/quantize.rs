@@ -44,7 +44,7 @@ fn extract_f32(t: &proto::TensorProto) -> Vec<f32> {
     Vec::new()
 }
 
-fn make_f32_tensor(name: String, dims: Vec<i64>, data: &[f32]) -> proto::TensorProto {
+pub fn make_f32_tensor(name: String, dims: Vec<i64>, data: &[f32]) -> proto::TensorProto {
     let mut raw = Vec::with_capacity(data.len() * 4);
     for &v in data {
         raw.extend_from_slice(&v.to_le_bytes());
@@ -83,7 +83,7 @@ fn make_i32_tensor(name: String, dims: Vec<i64>, data: &[i32]) -> proto::TensorP
     }
 }
 
-fn make_value_info(name: String, shape: &[usize], elem_type: i32) -> proto::ValueInfoProto {
+pub fn make_value_info(name: String, shape: &[usize], elem_type: i32) -> proto::ValueInfoProto {
     let dims = shape
         .iter()
         .map(|&d| proto::tensor_shape_proto::Dimension {
@@ -110,7 +110,7 @@ fn make_value_info(name: String, shape: &[usize], elem_type: i32) -> proto::Valu
 // ---------------------------------------------------------------------------
 // Step 1: Pure-Rust ONNX preprocessing (static shape, strip Identity, fold BN/bias)
 // ---------------------------------------------------------------------------
-fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option<&[usize]>) -> Result<()> {
+pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option<&[usize]>) -> Result<()> {
     for op in &mut model.opset_import {
         let dom = op.domain();
         if (dom.is_empty() || dom == "ai.onnx") && op.version() < 13 {

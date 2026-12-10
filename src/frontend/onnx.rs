@@ -153,6 +153,10 @@ pub fn load_onnx_to_graph(
         model = quantize_float_onnx(model, cal_npy, cal_method, &in_shape, override_shape, save_qdq)?;
     }
 
+    load_qdq_proto_to_graph(&model)
+}
+
+pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
     let og = model.graph.as_ref().ok_or_else(|| anyhow!("ONNX model has no graph"))?;
 
     let mut inits: HashMap<&str, &proto::TensorProto> = HashMap::new();

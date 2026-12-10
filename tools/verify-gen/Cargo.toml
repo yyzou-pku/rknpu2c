@@ -1,0 +1,12 @@
+[package]
+name = "verify-gen"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side test suite generator for RV1126B NPU on-board correctness and performance verification"
+
+[dependencies]
+rknpu2c-open = { path = "../.." }
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+prost = "0.13"
+tract-onnx = "0.23"
