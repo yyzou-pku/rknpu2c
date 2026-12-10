@@ -385,8 +385,11 @@ pub enum GraphOp {
         axis: i32,
     },
     /// Channel-axis LayerNorm: inputs = [x, gamma_const, beta_const], output = [y].
+    /// Optional `var_max` carries the calibrated upper bound of `var = mean((x - mean)^2)` from the
+    /// decomposed ONNX `ReduceMean(xc^2)` QDQ node so `var` INT8 quantization and `Rsqrt` LUT stay tight.
     LayerNorm {
         eps: f32,
+        var_max: Option<f32>,
     },
     ConvTranspose {
         stride: [u32; 2],

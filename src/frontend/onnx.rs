@@ -428,7 +428,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
     //   ReduceMean(x) -> Sub(x, mu) -> Pow(_, 2) -> ReduceMean(_) -> Add(_, eps)
     //   -> Sqrt(_) -> Div(sub, _) -> Mul(_, gamma) -> Add(_, beta)
     let mut ln_skip_nodes: HashSet<usize> = HashSet::new();
-    let mut ln_emit_at: HashMap<usize, (String, String, String, f32)> = HashMap::new();
+    let mut ln_emit_at: HashMap<usize, (String, String, String, f32, Option<f32>)> = HashMap::new();
     let mut use_count: HashMap<String, usize> = HashMap::new();
     {
         let mut prod_idx: HashMap<String, usize> = HashMap::new();
@@ -534,9 +534,14 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
             for &si in &[rm1_idx, sub_idx, pow_idx, rm2_idx, add_e_idx, sqrt_idx, div_idx, mul_g_idx] {
                 ln_skip_nodes.insert(si);
             }
+            let cal_var_max = qparams_of(&canonical_act(&og.node[rm2_idx].output[0]))
+                .or_else(|_| qparams_of(&og.node[rm2_idx].output[0]))
+                .ok()
+                .map(|(sc, zp)| ((127 - zp).max(1) as f32) * sc * 1.25)
+                .filter(|v| v.is_finite() && *v > 0.0);
             ln_emit_at.insert(
                 add_b_idx,
-                (sub_n.input[0].clone(), gamma_name, beta_name, eps),
+                (sub_n.input[0].clone(), gamma_name, beta_name, eps, cal_var_max),
             );
         }
     }
@@ -1683,7 +1688,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
             graph.add_node(node_name, GraphOp::Concat { axis: 1 }, g_outs, vec![y]);
             continue;
         }
-        if let Some((x_raw, gamma_name, beta_name, eps)) = ln_emit_at.get(&node_idx) {
+        if let Some((x_raw, gamma_name, beta_name, eps, cal_var_max)) = ln_emit_at.get(&node_idx) {
             let x_cname = canonical_act(x_raw);
             let x_name = resolve_alias(x_raw, &alias_map);
             let mut x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
@@ -1742,7 +1747,10 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
             );
             graph.add_node(
                 node_name,
-                GraphOp::LayerNorm { eps: *eps },
+                GraphOp::LayerNorm {
+                    eps: *eps,
+                    var_max: *cal_var_max,
+                },
                 vec![x, g_tid, b_tid],
                 vec![y],
             );
@@ -4224,7 +4232,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 transposed_3d.insert(out_cname);
                 graph.add_node(
                     node_name,
-                    GraphOp::LayerNorm { eps },
+                    GraphOp::LayerNorm { eps, var_max: None },
                     vec![x, g_tid, b_tid],
                     vec![y],
                 );

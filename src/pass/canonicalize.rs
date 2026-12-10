@@ -58,7 +58,7 @@ impl GraphPass for CanonicalizePass {
             let mut new_nodes = Vec::with_capacity(old_nodes.len() + 32);
             for n in old_nodes {
                 if !n.dead {
-                    if let GraphOp::LayerNorm { eps } = n.op {
+                    if let GraphOp::LayerNorm { eps, var_max } = n.op {
                         let x_tid = n.inputs[0];
                         let g_tid = n.inputs[1];
                         let b_tid = n.inputs[2];
@@ -89,7 +89,10 @@ impl GraphPass for CanonicalizePass {
                             scale: sq_sc,
                             zp: -128,
                         };
-                        let rsqrt_x_max = (sq_max / 8.0).max(1e-6);
+                        let rsqrt_x_max = var_max
+                            .map(|vm| vm.clamp((sq_max / 256.0).max(1e-6), sq_max))
+                            .unwrap_or_else(|| (sq_max / 8.0).max(1e-6))
+                            .max(1e-6);
                         let rsqrt_y_max = (96.0 / xc_max)
                             .min(1.0 / eps.max(1e-12).sqrt())
                             .max(1e-4);
