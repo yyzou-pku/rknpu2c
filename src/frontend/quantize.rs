@@ -1,217 +1,835 @@
-//! In-process CPython bridge via `pyo3` to official `onnxruntime.quantization`.
-//! Only invoked when the input ONNX model is unquantized float.
+//! Pure Rust ONNX static PTQ quantizer (zero Python / zero PyO3):
+//! 1. Preprocesses ONNX protobuf (`override_shape`, strip `Identity`, fold `Conv+BN` and `Conv/ConvTranspose+Add(bias)`).
+//! 2. Runs full-operator f32 forward calibration & static shape inference via pure-Rust `tract-onnx`.
+//! 3. Computes 2048-bin Percentile (99.99%) activation ranges (matching ORT `CalibrationMethod.Percentile`).
+//! 4. Emits a standard ONNX QDQ `ModelProto` (`QuantizeLinear` / `DequantizeLinear`, per-channel INT8 weights, INT32 biases).
 
-use anyhow::{Context, Result};
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use crate::frontend::onnx::proto;
+use anyhow::{anyhow, bail, Context, Result};
+use prost::Message;
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::path::Path;
+use tract_onnx::prelude::*;
 
-pub fn quantize_float_onnx_inprocess(
-    in_path: &Path,
-    out_qdq_path: &Path,
+const HIST_BINS: usize = 2048;
+const PERCENTILE: f64 = 99.99;
+
+// ---------------------------------------------------------------------------
+// Protobuf tensor helpers
+// ---------------------------------------------------------------------------
+fn extract_f32(t: &proto::TensorProto) -> Vec<f32> {
+    if !t.float_data.is_empty() {
+        return t.float_data.clone();
+    }
+    let raw = t.raw_data();
+    if !raw.is_empty() {
+        return raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn make_f32_tensor(name: String, dims: Vec<i64>, data: &[f32]) -> proto::TensorProto {
+    let mut raw = Vec::with_capacity(data.len() * 4);
+    for &v in data {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    proto::TensorProto {
+        dims,
+        data_type: Some(1), // FLOAT
+        name: Some(name),
+        raw_data: Some(raw),
+        ..Default::default()
+    }
+}
+
+fn make_i8_tensor(name: String, dims: Vec<i64>, data: &[i8]) -> proto::TensorProto {
+    let raw: Vec<u8> = data.iter().map(|&v| v as u8).collect();
+    proto::TensorProto {
+        dims,
+        data_type: Some(3), // INT8
+        name: Some(name),
+        raw_data: Some(raw),
+        ..Default::default()
+    }
+}
+
+fn make_i32_tensor(name: String, dims: Vec<i64>, data: &[i32]) -> proto::TensorProto {
+    let mut raw = Vec::with_capacity(data.len() * 4);
+    for &v in data {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    proto::TensorProto {
+        dims,
+        data_type: Some(6), // INT32
+        name: Some(name),
+        raw_data: Some(raw),
+        ..Default::default()
+    }
+}
+
+fn make_value_info(name: String, shape: &[usize], elem_type: i32) -> proto::ValueInfoProto {
+    let dims = shape
+        .iter()
+        .map(|&d| proto::tensor_shape_proto::Dimension {
+            value: Some(proto::tensor_shape_proto::dimension::Value::DimValue(d as i64)),
+            denotation: None,
+        })
+        .collect();
+    proto::ValueInfoProto {
+        name: Some(name),
+        r#type: Some(proto::TypeProto {
+            value: Some(proto::type_proto::Value::TensorType(
+                proto::type_proto::Tensor {
+                    elem_type: Some(elem_type),
+                    shape: Some(proto::TensorShapeProto { dim: dims }),
+                },
+            )),
+            denotation: None,
+        }),
+        doc_string: None,
+        metadata_props: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Pure-Rust ONNX preprocessing (static shape, strip Identity, fold BN/bias)
+// ---------------------------------------------------------------------------
+fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option<&[usize]>) -> Result<()> {
+    for op in &mut model.opset_import {
+        let dom = op.domain();
+        if (dom.is_empty() || dom == "ai.onnx") && op.version() < 13 {
+            op.version = Some(13);
+        }
+    }
+
+    let g = model
+        .graph
+        .as_mut()
+        .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
+
+    if let Some(shape) = override_shape {
+        if let Some(in0) = g.input.first_mut() {
+            let name = in0.name().to_string();
+            *in0 = make_value_info(name, shape, 1);
+        }
+        // Clear stale dynamic value_info / output shapes so tract-onnx infers concrete shapes cleanly.
+        g.value_info.clear();
+        for out in &mut g.output {
+            out.r#type = None;
+        }
+    }
+
+    // 1. Strip Identity nodes
+    let mut alias: HashMap<String, String> = HashMap::new();
+    let old_nodes = std::mem::take(&mut g.node);
+    let mut new_nodes = Vec::with_capacity(old_nodes.len());
+    for mut n in old_nodes {
+        for inp in &mut n.input {
+            if let Some(a) = alias.get(inp.as_str()) {
+                *inp = a.clone();
+            }
+        }
+        if n.op_type() == "Identity" && !n.input.is_empty() && !n.output.is_empty() {
+            alias.insert(n.output[0].clone(), n.input[0].clone());
+            continue;
+        }
+        new_nodes.push(n);
+    }
+    g.node = new_nodes;
+    for out in &mut g.output {
+        if let Some(a) = alias.get(out.name()) {
+            out.name = Some(a.clone());
+        }
+    }
+
+    // 2. Fold Conv + BatchNormalization and Conv/ConvTranspose + Add(const bias)
+    let mut init_map: HashMap<String, proto::TensorProto> = g
+        .initializer
+        .iter()
+        .map(|t| (t.name().to_string(), t.clone()))
+        .collect();
+    let mut users: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, n) in g.node.iter().enumerate() {
+        for inp in &n.input {
+            users.entry(inp.clone()).or_default().push(idx);
+        }
+    }
+
+    let mut dead = vec![false; g.node.len()];
+    let mut extra_inits: Vec<proto::TensorProto> = Vec::new();
+
+    for i in 0..g.node.len() {
+        if dead[i] {
+            continue;
+        }
+        let op_type = g.node[i].op_type().to_string();
+        let out_name = match g.node[i].output.first() {
+            Some(s) => s.clone(),
+            None => continue,
+        };
+        let u_list = match users.get(&out_name) {
+            Some(v) if v.len() == 1 => v.clone(),
+            _ => continue,
+        };
+        let u_idx = u_list[0];
+        if dead[u_idx] {
+            continue;
+        }
+
+        if op_type == "Conv" && g.node[u_idx].op_type() == "BatchNormalization" {
+            let bn = &g.node[u_idx];
+            if bn.input.len() >= 5 && bn.input[1..5].iter().all(|k| init_map.contains_key(k)) {
+                let w_name_orig = g.node[i].input[1].clone();
+                if let Some(w_tp) = init_map.get(&w_name_orig) {
+                    let w = extract_f32(w_tp);
+                    let w_dims = w_tp.dims.clone();
+                    let oc = w_dims[0] as usize;
+                    let b = if g.node[i].input.len() > 2 {
+                        init_map
+                            .get(&g.node[i].input[2])
+                            .map(extract_f32)
+                            .unwrap_or_else(|| vec![0.0; oc])
+                    } else {
+                        vec![0.0; oc]
+                    };
+                    let gamma = extract_f32(&init_map[&bn.input[1]]);
+                    let beta = extract_f32(&init_map[&bn.input[2]]);
+                    let mean = extract_f32(&init_map[&bn.input[3]]);
+                    let var = extract_f32(&init_map[&bn.input[4]]);
+                    let eps = bn
+                        .attribute
+                        .iter()
+                        .find(|a| a.name() == "epsilon")
+                        .map_or(1e-5f32, |a| a.f());
+
+                    let stride_c = w.len() / oc.max(1);
+                    let mut w_new = vec![0.0f32; w.len()];
+                    let mut b_new = vec![0.0f32; oc];
+                    for c in 0..oc {
+                        let scale = gamma[c] / (var[c] + eps).sqrt();
+                        b_new[c] = (b[c] - mean[c]) * scale + beta[c];
+                        let base = c * stride_c;
+                        for k in 0..stride_c {
+                            w_new[base + k] = w[base + k] * scale;
+                        }
+                    }
+
+                    let new_w_name = format!("{w_name_orig}_bnf");
+                    let new_b_name = format!("{}_bnf_b", g.node[i].name());
+                    let w_new_tp = make_f32_tensor(new_w_name.clone(), w_dims, &w_new);
+                    let b_new_tp = make_f32_tensor(new_b_name.clone(), vec![oc as i64], &b_new);
+                    init_map.insert(new_w_name.clone(), w_new_tp.clone());
+                    init_map.insert(new_b_name.clone(), b_new_tp.clone());
+                    extra_inits.push(w_new_tp);
+                    extra_inits.push(b_new_tp);
+
+                    g.node[i].input[1] = new_w_name;
+                    if g.node[i].input.len() > 2 {
+                        g.node[i].input[2] = new_b_name;
+                    } else {
+                        g.node[i].input.push(new_b_name);
+                    }
+                    g.node[i].output[0] = g.node[u_idx].output[0].clone();
+                    dead[u_idx] = true;
+                }
+            }
+        } else if (op_type == "Conv" || op_type == "ConvTranspose")
+            && g.node[i].input.len() == 2
+            && g.node[u_idx].op_type() == "Add"
+            && g.node[u_idx].input.len() == 2
+        {
+            let other = if g.node[u_idx].input[0] == out_name {
+                g.node[u_idx].input[1].clone()
+            } else {
+                g.node[u_idx].input[0].clone()
+            };
+            if let Some(b_tp) = init_map.get(&other) {
+                let b_arr = extract_f32(b_tp);
+                let new_b_name = format!("{}_folded_b", g.node[i].name());
+                let b_new_tp =
+                    make_f32_tensor(new_b_name.clone(), vec![b_arr.len() as i64], &b_arr);
+                init_map.insert(new_b_name.clone(), b_new_tp.clone());
+                extra_inits.push(b_new_tp);
+                g.node[i].input.push(new_b_name);
+                g.node[i].output[0] = g.node[u_idx].output[0].clone();
+                dead[u_idx] = true;
+            }
+        }
+    }
+
+    g.initializer.extend(extra_inits);
+    let mut keep_idx = 0usize;
+    g.node.retain(|_| {
+        let k = !dead[keep_idx];
+        keep_idx += 1;
+        k
+    });
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: Calibration sample loader (.npy v1/v2/v3 or deterministic random)
+// ---------------------------------------------------------------------------
+fn load_npy_f32(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
+    let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
+        bail!("{} is not a valid .npy file", path.display());
+    }
+    let major = bytes[6];
+    let (hdr_len, hdr_start) = if major == 1 {
+        (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
+    } else {
+        (
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+            12,
+        )
+    };
+    let data_start = hdr_start + hdr_len;
+    let hdr = std::str::from_utf8(&bytes[hdr_start..data_start])
+        .context("Invalid UTF-8 in .npy header")?;
+    if !hdr.contains("<f4") && !hdr.contains("=f4") {
+        bail!("Calibration .npy must have float32 ('<f4') dtype; got header: {hdr}");
+    }
+    let shape_pos = hdr
+        .find("'shape'")
+        .or_else(|| hdr.find("\"shape\""))
+        .context("Missing 'shape' in .npy header")?;
+    let lparen = hdr[shape_pos..].find('(').context("Missing '(' in shape")? + shape_pos;
+    let rparen = hdr[lparen..].find(')').context("Missing ')' in shape")? + lparen;
+    let shape: Vec<usize> = hdr[lparen + 1..rparen]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().context("Invalid dim in .npy shape"))
+        .collect::<Result<Vec<_>>>()?;
+
+    let raw = &bytes[data_start..];
+    let expected: usize = shape.iter().product();
+    if raw.len() < expected * 4 {
+        bail!(
+            ".npy data truncated: expected {} f32 elements, got {} bytes",
+            expected,
+            raw.len()
+        );
+    }
+    let data: Vec<f32> = raw[..expected * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Ok((shape, data))
+}
+
+fn load_calibration_samples(cal_npy: Option<&Path>, in_shape: &[usize]) -> Result<Vec<Vec<f32>>> {
+    let elem_per_sample: usize = in_shape.iter().product();
+    if let Some(p) = cal_npy {
+        let (shape, data) = load_npy_f32(p)?;
+        if shape.len() == 4 && shape[0] > 1 {
+            let n = shape[0];
+            let single = data.len() / n;
+            return Ok((0..n)
+                .map(|i| data[i * single..(i + 1) * single].to_vec())
+                .collect());
+        }
+        if data.len() == elem_per_sample {
+            return Ok(vec![data]);
+        }
+        bail!(
+            "Calibration .npy shape {:?} does not match input shape {:?}",
+            shape,
+            in_shape
+        );
+    }
+
+    // Deterministic Xorshift64 PRNG in [0.0, 1.0), 4 samples (matching previous default)
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut samples = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mut buf = Vec::with_capacity(elem_per_sample);
+        for _ in 0..elem_per_sample {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            buf.push(u);
+        }
+        samples.push(buf);
+    }
+    Ok(samples)
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: tract-onnx full-operator calibration & static shape inference
+// ---------------------------------------------------------------------------
+struct CalibResult {
+    ranges: HashMap<String, (f32, f32)>,
+    shapes: HashMap<String, Vec<usize>>,
+}
+
+fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
+    if total == 0 || (max_v - min_v).abs() < 1e-12 {
+        return (min_v, max_v);
+    }
+    let tail = ((1.0 - PERCENTILE / 100.0) * 0.5 * (total as f64)).round() as u64;
+    let bin_w = (max_v - min_v) / (HIST_BINS as f32);
+
+    let mut lo_bin = 0usize;
+    let mut acc = 0u64;
+    for (b, &cnt) in hist.iter().enumerate() {
+        acc += cnt;
+        if acc > tail {
+            lo_bin = b;
+            break;
+        }
+    }
+
+    let mut hi_bin = HIST_BINS - 1;
+    acc = 0;
+    for (b, &cnt) in hist.iter().enumerate().rev() {
+        acc += cnt;
+        if acc > tail {
+            hi_bin = b;
+            break;
+        }
+    }
+
+    let rmin = min_v + (lo_bin as f32) * bin_w;
+    let rmax = min_v + ((hi_bin + 1) as f32) * bin_w;
+    (rmin.max(min_v), rmax.min(max_v))
+}
+
+fn calibrate_with_tract(
+    model_proto: &proto::ModelProto,
+    in_shape: &[usize],
+    samples: &[Vec<f32>],
+) -> Result<CalibResult> {
+    let bytes = model_proto.encode_to_vec();
+    let mut inf_model = tract_onnx::onnx()
+        .model_for_read(&mut Cursor::new(&bytes))
+        .context("tract-onnx failed to parse preprocessed ONNX model")?;
+
+    let i64_shape: Vec<usize> = in_shape.to_vec();
+    inf_model
+        .set_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), &i64_shape))
+        .context("tract-onnx failed to set input fact")?;
+
+    let mut typed = inf_model
+        .into_typed()
+        .context("tract-onnx failed static shape/type inference")?;
+
+    // Collect every known ONNX tensor name in the graph so we only tap real activations.
+    let g = model_proto.graph.as_ref().unwrap();
+    let mut known_tensors: HashSet<String> = HashSet::new();
+    for vi in &g.input {
+        known_tensors.insert(vi.name().to_string());
+    }
+    for n in &g.node {
+        for out in &n.output {
+            if !out.is_empty() {
+                known_tensors.insert(out.clone());
+            }
+        }
+    }
+
+    let mut tap_names: Vec<String> = Vec::new();
+    let mut tap_outlets: Vec<OutletId> = Vec::new();
+    let mut shapes: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    for node in typed.nodes() {
+        for slot in 0..node.outputs.len() {
+            let outlet = OutletId::new(node.id, slot);
+            let fact = &node.outputs[slot].fact;
+            if fact.datum_type != f32::datum_type() {
+                continue;
+            }
+            let Some(shape_vec) = fact.shape.as_concrete().map(|s| s.to_vec()) else {
+                continue;
+            };
+            let label = typed
+                .outlet_label(outlet)
+                .map(str::to_string)
+                .unwrap_or_else(|| node.name.clone());
+            if known_tensors.contains(&label) && seen_names.insert(label.clone()) {
+                shapes.insert(label.clone(), shape_vec);
+                tap_names.push(label);
+                tap_outlets.push(outlet);
+            }
+        }
+    }
+
+    typed
+        .select_output_outlets(&tap_outlets)
+        .context("tract-onnx failed to expose calibration outlets")?;
+    let runnable = typed
+        .into_runnable()
+        .context("tract-onnx failed to build runnable calibration plan")?;
+
+    let n_taps = tap_names.len();
+    let mut mins = vec![f32::INFINITY; n_taps];
+    let mut maxs = vec![f32::NEG_INFINITY; n_taps];
+
+    // Pass 1: exact global min/max per activation tensor across all calibration samples
+    for sample in samples {
+        let t = Tensor::from_shape(in_shape, sample)
+            .context("Failed to build calibration input tensor")?;
+        let outs = runnable
+            .run(tvec!(t.into()))
+            .context("tract-onnx calibration pass 1 failed")?;
+        for (i, tv) in outs.iter().enumerate() {
+            if let Ok(view) = tv.to_plain_array_view::<f32>() {
+                for &v in view.iter() {
+                    if v.is_finite() {
+                        if v < mins[i] { mins[i] = v; }
+                        if v > maxs[i] { maxs[i] = v; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: exact 2048-bin histogram per tensor for 99.99% percentile range
+    let mut hists = vec![vec![0u64; HIST_BINS]; n_taps];
+    let mut counts = vec![0u64; n_taps];
+    for sample in samples {
+        let t = Tensor::from_shape(in_shape, sample)?;
+        let outs = runnable
+            .run(tvec!(t.into()))
+            .context("tract-onnx calibration pass 2 failed")?;
+        for (i, tv) in outs.iter().enumerate() {
+            let (lo, hi) = (mins[i], maxs[i]);
+            let span = hi - lo;
+            if !span.is_finite() || span <= 1e-12 {
+                continue;
+            }
+            let inv = (HIST_BINS as f32) / span;
+            if let Ok(view) = tv.to_plain_array_view::<f32>() {
+                let h = &mut hists[i];
+                for &v in view.iter() {
+                    if v.is_finite() {
+                        let b = (((v - lo) * inv) as usize).min(HIST_BINS - 1);
+                        h[b] += 1;
+                        counts[i] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ranges = HashMap::with_capacity(n_taps);
+    for i in 0..n_taps {
+        if mins[i].is_finite() && maxs[i].is_finite() {
+            let (rmin, rmax) = compute_percentile_range(mins[i], maxs[i], &hists[i], counts[i]);
+            ranges.insert(tap_names[i].clone(), (rmin, rmax));
+        }
+    }
+
+    Ok(CalibResult { ranges, shapes })
+}
+
+// ---------------------------------------------------------------------------
+// Step 4: Build standard QDQ ModelProto (all ONNX op categories)
+// ---------------------------------------------------------------------------
+fn calc_asym_i8(rmin: f32, rmax: f32) -> (f32, i8) {
+    let lo = rmin.min(0.0);
+    let hi = rmax.max(0.0);
+    let scale = ((hi - lo) / 255.0).max(1e-7);
+    let zp = ((-128.0 - lo / scale).round() as i32).clamp(-128, 127) as i8;
+    (scale, zp)
+}
+
+fn ensure_act_qdq(
+    tname: &str,
+    act_qparams: &HashMap<String, (f32, i8)>,
+    act_dq_name: &mut HashMap<String, String>,
+    out_nodes: &mut Vec<proto::NodeProto>,
+    extra_inits: &mut Vec<proto::TensorProto>,
+) -> Option<String> {
+    if let Some(existing) = act_dq_name.get(tname) {
+        return Some(existing.clone());
+    }
+    let &(sc, zp) = act_qparams.get(tname)?;
+    let sc_name = format!("{tname}_scale");
+    let zp_name = format!("{tname}_zero_point");
+    let q_name = format!("{tname}_quantized");
+    let dq_name = format!("{tname}_DequantizeLinear_Output");
+
+    extra_inits.push(make_f32_tensor(sc_name.clone(), vec![], &[sc]));
+    extra_inits.push(make_i8_tensor(zp_name.clone(), vec![], &[zp]));
+
+    out_nodes.push(proto::NodeProto {
+        input: vec![tname.to_string(), sc_name.clone(), zp_name.clone()],
+        output: vec![q_name.clone()],
+        name: Some(format!("{tname}_QuantizeLinear")),
+        op_type: Some("QuantizeLinear".to_string()),
+        ..Default::default()
+    });
+    out_nodes.push(proto::NodeProto {
+        input: vec![q_name, sc_name, zp_name],
+        output: vec![dq_name.clone()],
+        name: Some(format!("{tname}_DequantizeLinear")),
+        op_type: Some("DequantizeLinear".to_string()),
+        ..Default::default()
+    });
+    act_dq_name.insert(tname.to_string(), dq_name.clone());
+    Some(dq_name)
+}
+
+fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<proto::ModelProto> {
+    let g = model
+        .graph
+        .as_mut()
+        .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
+
+    let init_map: HashMap<String, proto::TensorProto> = g
+        .initializer
+        .iter()
+        .map(|t| (t.name().to_string(), t.clone()))
+        .collect();
+
+    let mut extra_inits: Vec<proto::TensorProto> = Vec::new();
+    let mut act_qparams: HashMap<String, (f32, i8)> = HashMap::new();
+    for (name, &(rmin, rmax)) in &calib.ranges {
+        act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
+    }
+
+    // Track which activation tensors already have Q->DQ inserted (tensor_name -> dq_name)
+    let mut act_dq_name: HashMap<String, String> = HashMap::new();
+    let mut qdq_nodes: Vec<proto::NodeProto> = Vec::new();
+
+    // Quantize graph inputs upfront
+    let graph_input_names: Vec<String> = g.input.iter().map(|vi| vi.name().to_string()).collect();
+    for inp_name in &graph_input_names {
+        ensure_act_qdq(inp_name, &act_qparams, &mut act_dq_name, &mut qdq_nodes, &mut extra_inits);
+    }
+
+    let orig_nodes = std::mem::take(&mut g.node);
+    for mut node in orig_nodes {
+        let op = node.op_type().to_string();
+
+        // Wire activation inputs to their DequantizeLinear outputs
+        let input_count = node.input.len();
+        for idx in 0..input_count {
+            let inp = node.input[idx].clone();
+            if inp.is_empty() || init_map.contains_key(&inp) {
+                continue;
+            }
+            if let Some(dq) = act_dq_name.get(&inp) {
+                node.input[idx] = dq.clone();
+            }
+        }
+
+        // Quantize weights (per-channel symmetric INT8) and biases (INT32) for Conv / ConvTranspose / Gemm
+        if matches!(op.as_str(), "Conv" | "ConvTranspose" | "Gemm") && node.input.len() >= 2 {
+            let in_orig = {
+                // Recover pre-DQ activation name to look up input scale for bias quantization
+                let raw_in = &node.input[0];
+                raw_in
+                    .strip_suffix("_DequantizeLinear_Output")
+                    .unwrap_or(raw_in)
+                    .to_string()
+            };
+            let in_scale = act_qparams.get(&in_orig).map_or(1.0 / 128.0, |&(s, _)| s);
+            let w_name = node.input[1].clone();
+
+            if let Some(w_tp) = init_map.get(&w_name) {
+                let w_f32 = extract_f32(w_tp);
+                let w_dims = w_tp.dims.clone();
+                let ch_axis: usize = if op == "ConvTranspose" && w_dims.len() >= 2 {
+                    1
+                } else {
+                    0
+                };
+                let oc = w_dims[ch_axis] as usize;
+                let mut w_scales = vec![0.0f32; oc];
+                let mut w_q = vec![0i8; w_f32.len()];
+
+                if ch_axis == 0 {
+                    let inner = w_f32.len() / oc.max(1);
+                    for c in 0..oc {
+                        let slice = &w_f32[c * inner..(c + 1) * inner];
+                        let max_abs = slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let sc = (max_abs / 127.0).max(1e-7);
+                        w_scales[c] = sc;
+                        for (k, &v) in slice.iter().enumerate() {
+                            w_q[c * inner + k] = (v / sc).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    }
+                } else {
+                    // ConvTranspose: [IC, OC, KH, KW], quantize along axis 1 (OC)
+                    let ic = w_dims[0] as usize;
+                    let spatial: usize = w_dims[2..].iter().map(|&d| d as usize).product();
+                    for c in 0..oc {
+                        let mut max_abs = 0.0f32;
+                        for i_c in 0..ic {
+                            let base = (i_c * oc + c) * spatial;
+                            for k in 0..spatial {
+                                max_abs = max_abs.max(w_f32[base + k].abs());
+                            }
+                        }
+                        let sc = (max_abs / 127.0).max(1e-7);
+                        w_scales[c] = sc;
+                        for i_c in 0..ic {
+                            let base = (i_c * oc + c) * spatial;
+                            for k in 0..spatial {
+                                w_q[base + k] =
+                                    (w_f32[base + k] / sc).round().clamp(-127.0, 127.0) as i8;
+                            }
+                        }
+                    }
+                }
+
+                let w_q_name = format!("{w_name}_quantized");
+                let w_sc_name = format!("{w_name}_scale");
+                let w_zp_name = format!("{w_name}_zero_point");
+                let w_dq_name = format!("{w_name}_DequantizeLinear_Output");
+
+                extra_inits.push(make_i8_tensor(w_q_name.clone(), w_dims, &w_q));
+                extra_inits.push(make_f32_tensor(w_sc_name.clone(), vec![oc as i64], &w_scales));
+                extra_inits.push(make_i8_tensor(w_zp_name.clone(), vec![oc as i64], &vec![0i8; oc]));
+
+                let axis_attr = proto::AttributeProto {
+                    name: Some("axis".to_string()),
+                    i: Some(ch_axis as i64),
+                    r#type: Some(2), // INT
+                    ..Default::default()
+                };
+                qdq_nodes.push(proto::NodeProto {
+                    input: vec![w_q_name, w_sc_name, w_zp_name],
+                    output: vec![w_dq_name.clone()],
+                    name: Some(format!("{w_name}_DequantizeLinear")),
+                    op_type: Some("DequantizeLinear".to_string()),
+                    attribute: vec![axis_attr],
+                    ..Default::default()
+                });
+                node.input[1] = w_dq_name;
+
+                // Quantize bias to INT32 if present
+                if node.input.len() >= 3 {
+                    let b_name = node.input[2].clone();
+                    if let Some(b_tp) = init_map.get(&b_name) {
+                        let b_f32 = extract_f32(b_tp);
+                        let b_len = b_f32.len();
+                        let mut b_q = vec![0i32; b_len];
+                        let mut b_scales = vec![0.0f32; b_len];
+                        for c in 0..b_len {
+                            let ws = w_scales.get(c).copied().unwrap_or(w_scales[0]);
+                            let bs = (in_scale * ws).max(1e-12);
+                            b_scales[c] = bs;
+                            b_q[c] = ((b_f32[c] as f64) / (bs as f64)).round() as i32;
+                        }
+                        let b_q_name = format!("{b_name}_quantized");
+                        let b_sc_name = format!("{b_name}_scale");
+                        let b_zp_name = format!("{b_name}_zero_point");
+                        let b_dq_name = format!("{b_name}_DequantizeLinear_Output");
+
+                        extra_inits.push(make_i32_tensor(b_q_name.clone(), vec![b_len as i64], &b_q));
+                        extra_inits.push(make_f32_tensor(b_sc_name.clone(), vec![b_len as i64], &b_scales));
+                        extra_inits.push(make_i32_tensor(b_zp_name.clone(), vec![b_len as i64], &vec![0i32; b_len]));
+
+                        let b_axis_attr = proto::AttributeProto {
+                            name: Some("axis".to_string()),
+                            i: Some(0),
+                            r#type: Some(2), // INT
+                            ..Default::default()
+                        };
+                        qdq_nodes.push(proto::NodeProto {
+                            input: vec![b_q_name, b_sc_name, b_zp_name],
+                            output: vec![b_dq_name.clone()],
+                            name: Some(format!("{b_name}_DequantizeLinear")),
+                            op_type: Some("DequantizeLinear".to_string()),
+                            attribute: vec![b_axis_attr],
+                            ..Default::default()
+                        });
+                        node.input[2] = b_dq_name;
+                    }
+                }
+            }
+        }
+
+        let outs = node.output.clone();
+        qdq_nodes.push(node);
+
+        // Insert Q->DQ on every calibrated output tensor of this node
+        for out_name in &outs {
+            if !out_name.is_empty() {
+                ensure_act_qdq(out_name, &act_qparams, &mut act_dq_name, &mut qdq_nodes, &mut extra_inits);
+            }
+        }
+    }
+
+    // Redirect graph outputs to their DequantizeLinear outputs if quantized
+    for out in &mut g.output {
+        if let Some(dq) = act_dq_name.get(out.name()) {
+            out.name = Some(dq.clone());
+        }
+    }
+
+    g.node = qdq_nodes;
+    g.initializer.extend(extra_inits);
+
+    // Prune unused float initializers so saved QDQ models stay compact and warning-free.
+    let used_inputs: HashSet<String> = g
+        .node
+        .iter()
+        .flat_map(|n| n.input.iter().cloned())
+        .collect();
+    g.initializer.retain(|t| used_inputs.contains(t.name()));
+
+    // Populate full static value_info shapes from tract-onnx inference
+    let mut existing_vi: HashSet<String> = g
+        .input
+        .iter()
+        .chain(g.output.iter())
+        .chain(g.value_info.iter())
+        .map(|vi| vi.name().to_string())
+        .collect();
+    for (name, shape) in &calib.shapes {
+        if existing_vi.insert(name.clone()) {
+            g.value_info.push(make_value_info(name.clone(), shape, 1));
+        }
+        if let Some(dq) = act_dq_name.get(name) {
+            if existing_vi.insert(dq.clone()) {
+                g.value_info.push(make_value_info(dq.clone(), shape, 1));
+            }
+        }
+    }
+    // Ensure graph outputs have static shapes
+    for out in &mut g.output {
+        let raw = out
+            .name()
+            .strip_suffix("_DequantizeLinear_Output")
+            .unwrap_or(out.name());
+        if let Some(shape) = calib.shapes.get(raw) {
+            *out = make_value_info(out.name().to_string(), shape, 1);
+        }
+    }
+
+    Ok(model)
+}
+
+/// Pure-Rust static PTQ quantization entry point: takes a float ONNX `ModelProto`,
+/// calibrates via `tract-onnx`, and returns a standard QDQ `ModelProto` (optionally saving it).
+pub fn quantize_float_onnx(
+    mut model: proto::ModelProto,
     cal_npy: Option<&Path>,
-    in_name: &str,
     in_shape: &[usize],
     override_shape: Option<&[usize]>,
-) -> Result<()> {
-    Python::with_gil(|py| -> PyResult<()> {
-        let quant = PyModule::import_bound(py, "onnxruntime.quantization")?;
-        let onnx_mod = PyModule::import_bound(py, "onnx")?;
-        let np = PyModule::import_bound(py, "numpy")?;
+    save_qdq: Option<&Path>,
+) -> Result<proto::ModelProto> {
+    prepare_static_onnx(&mut model, override_shape)?;
+    let samples = load_calibration_samples(cal_npy, in_shape)?;
+    let calib = calibrate_with_tract(&model, in_shape, &samples)?;
+    let qdq_model = build_qdq_model(model, calib)?;
 
-        let ns = PyDict::new_bound(py);
-        ns.set_item("CalibrationDataReader", quant.getattr("CalibrationDataReader")?)?;
-        ns.set_item("onnx", &onnx_mod)?;
-        ns.set_item("np", np)?;
-
-        py.run_bound(
-            r#"
-def _prepare_static_onnx(in_path, out_static_path, override_shape):
-    m = onnx.load(in_path)
-    g = m.graph
-    has_dyn = any(
-        d.dim_value <= 0 for d in g.input[0].type.tensor_type.shape.dim
-    )
-    has_cleanable = any(
-        n.op_type in ("Identity", "BatchNormalization", "ConvTranspose")
-        for n in g.node
-    )
-    if override_shape is None and not has_dyn and not has_cleanable:
-        return in_path
-
-    for op in m.opset_import:
-        if (op.domain == "" or op.domain == "ai.onnx") and op.version < 13:
-            op.version = 13
-    if override_shape is not None:
-        for i, d in enumerate(override_shape):
-            dim = g.input[0].type.tensor_type.shape.dim[i]
-            dim.ClearField("dim_param")
-            dim.dim_value = int(d)
-
-    # 1. Strip Identity nodes
-    alias = {}
-    new_nodes = []
-    for n in g.node:
-        for idx, inp in enumerate(n.input):
-            if inp in alias:
-                n.input[idx] = alias[inp]
-        if n.op_type == "Identity":
-            alias[n.output[0]] = n.input[0]
-            continue
-        new_nodes.append(n)
-    del g.node[:]
-    g.node.extend(new_nodes)
-    for out in g.output:
-        if out.name in alias:
-            out.name = alias[out.name]
-
-    # 2. Fold Conv + BatchNormalization and ConvTranspose + Add(const [1,C,1,1])
-    inits = {t.name: t for t in g.initializer}
-    users = {}
-    for n in g.node:
-        for inp in n.input:
-            users.setdefault(inp, []).append(n)
-
-    dead = set()
-    for n in list(g.node):
-        if id(n) in dead:
-            continue
-        if n.op_type == "Conv" and len(users.get(n.output[0], [])) == 1:
-            u = users[n.output[0]][0]
-            if u.op_type == "BatchNormalization" and all(x in inits for x in u.input[1:]):
-                w = onnx.numpy_helper.to_array(inits[n.input[1]]).astype(np.float32)
-                oc = w.shape[0]
-                b = (
-                    onnx.numpy_helper.to_array(inits[n.input[2]]).astype(np.float32)
-                    if len(n.input) > 2 and n.input[2] in inits
-                    else np.zeros(oc, dtype=np.float32)
-                )
-                gamma = onnx.numpy_helper.to_array(inits[u.input[1]]).astype(np.float32)
-                beta = onnx.numpy_helper.to_array(inits[u.input[2]]).astype(np.float32)
-                mean = onnx.numpy_helper.to_array(inits[u.input[3]]).astype(np.float32)
-                var = onnx.numpy_helper.to_array(inits[u.input[4]]).astype(np.float32)
-                eps = 1e-5
-                for a in u.attribute:
-                    if a.name == "epsilon":
-                        eps = a.f
-                scale = gamma / np.sqrt(var + eps)
-                w_new = w * scale.reshape(oc, 1, 1, 1)
-                b_new = (b - mean) * scale + beta
-                w_name = n.input[1] + "_bnf"
-                b_name = n.name + "_bnf_b"
-                g.initializer.append(onnx.numpy_helper.from_array(w_new.astype(np.float32), w_name))
-                g.initializer.append(onnx.numpy_helper.from_array(b_new.astype(np.float32), b_name))
-                n.input[1] = w_name
-                if len(n.input) > 2:
-                    n.input[2] = b_name
-                else:
-                    n.input.append(b_name)
-                n.output[0] = u.output[0]
-                dead.add(id(u))
-        elif n.op_type in ("Conv", "ConvTranspose") and len(n.input) == 2 and len(users.get(n.output[0], [])) == 1:
-            u = users[n.output[0]][0]
-            if u.op_type == "Add":
-                other = u.input[1] if u.input[0] == n.output[0] else u.input[0]
-                if other in inits:
-                    b_arr = onnx.numpy_helper.to_array(inits[other]).astype(np.float32).reshape(-1)
-                    b_name = n.name + "_folded_b"
-                    g.initializer.append(onnx.numpy_helper.from_array(b_arr, b_name))
-                    n.input.append(b_name)
-                    n.output[0] = u.output[0]
-                    dead.add(id(u))
-
-    if dead:
-        kept = [n for n in g.node if id(n) not in dead]
-        del g.node[:]
-        g.node.extend(kept)
-
-    m = onnx.shape_inference.infer_shapes(m)
-    onnx.save(m, out_static_path)
-    return out_static_path
-
-class _InProcCalReader(CalibrationDataReader):
-    def __init__(self, in_name, shape, cal_npy):
-        if cal_npy:
-            arr = np.load(cal_npy).astype(np.float32)
-            samples = [arr[i:i+1] for i in range(arr.shape[0])] if arr.ndim == 4 else [arr]
-        else:
-            n, c, h, w = [int(d) if d > 0 else 1 for d in shape]
-            rng = np.random.RandomState(42)
-            n_rand = 4 if (h * w >= 200000) else 16
-            n_pat = 2 if (h * w >= 200000) else 8
-            n_norm = 2 if (h * w >= 200000) else 8
-            samples = [rng.uniform(0.0, 1.0, (n, c, h, w)).astype(np.float32) for _ in range(n_rand)]
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32) / max(h - 1, 1)
-            for k in range(n_pat):
-                pat = (0.5 + 0.5 * np.sin((k + 1) * 3.14 * xx) * np.cos((k + 1) * 3.14 * yy)).astype(np.float32)
-                samples.append(np.broadcast_to(pat[None, None, :, :], (n, c, h, w)).copy())
-            for _ in range(n_norm):
-                samples.append(np.clip(rng.normal(0.5, 0.25, (n, c, h, w)), 0.0, 1.0).astype(np.float32))
-        self._iter = iter([{in_name: s} for s in samples])
-    def get_next(self):
-        return next(self._iter, None)
-"#,
-            Some(&ns),
-            None,
-        )?;
-
-        let static_path = format!("{}.static.onnx", out_qdq_path.display());
-        let ov_arg: Option<Vec<usize>> = override_shape.map(|s| s.to_vec());
-        let effective_in: String = ns
-            .get_item("_prepare_static_onnx")?
-            .unwrap()
-            .call1((in_path.to_string_lossy().as_ref(), static_path.as_str(), ov_arg))?
-            .extract()?;
-
-        let prep_path = format!("{}.prep.onnx", out_qdq_path.display());
-        let prep_kwargs = PyDict::new_bound(py);
-        prep_kwargs.set_item("skip_symbolic_shape", true)?;
-        quant.getattr("quant_pre_process")?.call(
-            (effective_in.as_str(), prep_path.as_str()),
-            Some(&prep_kwargs),
-        )?;
-
-        let cal_arg = cal_npy
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let reader = ns
-            .get_item("_InProcCalReader")?
-            .unwrap()
-            .call1((in_name, in_shape.to_vec(), cal_arg))?;
-
-        let extra = PyDict::new_bound(py);
-        extra.set_item("ActivationSymmetric", false)?;
-        extra.set_item("WeightSymmetric", true)?;
-        extra.set_item("CalibMovingAverage", false)?;
-
-        let q_kwargs = PyDict::new_bound(py);
-        q_kwargs.set_item("quant_format", quant.getattr("QuantFormat")?.getattr("QDQ")?)?;
-        q_kwargs.set_item("per_channel", true)?;
-        q_kwargs.set_item("activation_type", quant.getattr("QuantType")?.getattr("QInt8")?)?;
-        q_kwargs.set_item("weight_type", quant.getattr("QuantType")?.getattr("QInt8")?)?;
-        q_kwargs.set_item(
-            "calibrate_method",
-            quant.getattr("CalibrationMethod")?.getattr("Percentile")?,
-        )?;
-        q_kwargs.set_item("extra_options", extra)?;
-
-        quant.getattr("quantize_static")?.call(
-            (prep_path.as_str(), out_qdq_path.to_string_lossy().as_ref(), reader),
-            Some(&q_kwargs),
-        )?;
-
-        // Run official ONNX shape inference so the saved QDQ file contains full value_info shapes.
-        let m = onnx_mod.call_method1("load", (out_qdq_path.to_string_lossy().as_ref(),))?;
-        let inferred = onnx_mod
-            .getattr("shape_inference")?
-            .call_method1("infer_shapes", (m,))?;
-        onnx_mod.call_method1("save", (inferred, out_qdq_path.to_string_lossy().as_ref()))?;
-
-        let _ = std::fs::remove_file(&prep_path);
-        if effective_in == static_path {
-            let _ = std::fs::remove_file(&static_path);
-        }
-        Ok(())
-    })
-    .context("In-process onnxruntime.quantization failed")
+    if let Some(p) = save_qdq {
+        let encoded = qdq_model.encode_to_vec();
+        std::fs::write(p, encoded)
+            .with_context(|| format!("Failed to save QDQ ONNX to {}", p.display()))?;
+    }
+    Ok(qdq_model)
 }

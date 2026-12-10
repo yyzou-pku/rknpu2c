@@ -1,14 +1,15 @@
 # rknpu2c-open
 
-Offline ONNX-to-RKNN (v1004) compiler targeting Rockchip RKNPU (`rv1126b` F3 primary, `rk3576` F2, `rk3588` V2).
+Pure-Rust offline ONNX-to-RKNN (v1004) compiler targeting Rockchip RKNPU (`rv1126b` F3 primary, `rk3576` F2, `rk3588` V2). Zero Python / C++ runtime dependencies (`#![forbid(unsafe_code)]`).
 
 ## Build & Run
-- All toolchain dependencies are prebuilt via `pixi` (`conda-forge`); do not build third-party C/C++ deps (Mesa, TensorFlow, Protobuf, ONNX) from source.
-- Build: `pixi run build`
-- Compile: `pixi run compile <in.onnx> <out.rknn> [--soc rv1126b] [--fp16-io] [--cal cal.npy]`
-- Float `.onnx` quantization invokes official `onnxruntime.quantization` in-process (never via shell/subprocess); pre-quantized QDQ `.onnx` compiles without initializing Python.
+- Build: `cargo build --release` (requires system `protoc` for `prost-build`)
+- Test: `cargo test`
+- Compile: `./target/release/rknpu2c-open <in.onnx> <out.rknn> [--soc rv1126b] [--fp16-io] [--cal cal.npy] [--input-shape 1,3,640,640]`
+- Float `.onnx` inputs are statically calibrated and quantized in-process in pure Rust via `tract-onnx` (2048-bin 99.99% Percentile QDQ); pre-quantized QDQ `.onnx` inputs bypass calibration directly.
 
 ## Architecture & Docs
+- 3-tier MLIR-style IR & pass pipeline: `Graph IR` (`src/ir/graph.rs`) -> `Engine IR` (`src/ir/engine.rs`) -> `Schedule IR` (`src/ir/schedule.rs`) -> pure backend emit (`src/backend/emit.rs`).
 - Keep `src/` free of Mesa/DRM/TFLite compatibility layers and fake device shims.
 - Write all repository documentation, design plans, and code comments in English.
 
