@@ -238,21 +238,68 @@ pub fn split_tasks_f3(
     let cbuf_entries_per_bank = 512u32;
     let cbuf_banks = target.cbuf_banks as u32;
     let eps = entries_per_slice(io.input_width, io.input_channels);
-    let mut wt_bytes = conv.weights_width * conv.weights_height * align_up(io.input_channels as usize, 16) as u32;
-    if conv.depthwise {
-        wt_bytes *= 2;
+    let ic_pad = align_up(io.input_channels as usize, 16) as u32;
+    let oc_pad = align_up(io.output_channels as usize, 32) as u32;
+    let kh = conv.weights_height;
+    let kw = conv.weights_width;
+    let wt_bytes = if conv.depthwise {
+        kw * kh * ic_pad * 2
     } else {
-        wt_bytes *= align_up(io.output_channels as usize, 32) as u32;
-    }
+        kw * kh * ic_pad * oc_pad
+    };
+    let grp_bytes = if conv.depthwise {
+        wt_bytes
+    } else {
+        kw * kh * ic_pad * 32
+    };
     let wt_entries = wt_bytes.div_ceil(CBUF_ENTRY_SIZE);
-    let wt_banks_need = (wt_entries.div_ceil(cbuf_entries_per_bank) + 1).clamp(2, 4);
     let (avail_in_banks, avail_wt_banks) = if target.soc == SocKind::Rv1126b {
-        let d = (cbuf_banks - wt_banks_need).clamp(4, 6);
-        (d, cbuf_banks - d)
-    } else if wt_banks_need + 1 < cbuf_banks {
-        (cbuf_banks - wt_banks_need, wt_banks_need)
+        // Choose data_banks in 4..=6 (wt_banks = 8 - data_banks >= 2; RV1126B F3 CNA weight
+        // ring-buffer requires >= 2 weight banks, d=7/wb=1 hangs silicon) minimizing total DDR
+        // weight reload + tile switch overhead.
+        let mut best_d = 4u32;
+        let mut best_cost = u64::MAX;
+        for d in 4u32..=6u32 {
+            let wb = cbuf_banks.saturating_sub(d);
+            let wb_bytes = wb * 64 * 1024;
+            if grp_bytes > wb_bytes {
+                continue;
+            }
+            let total_e = d * cbuf_entries_per_bank;
+            let overlap_e = kh.saturating_sub(1) * eps;
+            let usable_e = if eps * io.input_height <= total_e {
+                total_e
+            } else {
+                total_e.saturating_sub(overlap_e).max(eps.min(total_e))
+            };
+            let rows_per_tile = (usable_e / eps.max(1)).max(1);
+            let n_tiles = if eps * io.input_height <= total_e {
+                1u64
+            } else {
+                io.input_height.div_ceil(rows_per_tile) as u64
+            };
+            let reuses_wt = n_tiles > 1 && wt_bytes <= wb.saturating_sub(1) * 64 * 1024;
+            let ddr_wt = if reuses_wt {
+                wt_bytes as u64
+            } else {
+                (wt_bytes as u64) * n_tiles
+            };
+            // Weight each extra tile switch at 16 KB DDR-equivalent; slight tie-breaker for
+            // larger wt_banks (better double-buffering when tile count & DDR traffic are equal).
+            let cost = ddr_wt + n_tiles * 16_384 + (d as u64);
+            if cost < best_cost {
+                best_cost = cost;
+                best_d = d;
+            }
+        }
+        (best_d, cbuf_banks - best_d)
     } else {
-        (7, cbuf_banks.saturating_sub(7))
+        let wt_banks_need = (wt_entries.div_ceil(cbuf_entries_per_bank) + 1).clamp(2, 4);
+        if wt_banks_need + 1 < cbuf_banks {
+            (cbuf_banks - wt_banks_need, wt_banks_need)
+        } else {
+            (7, cbuf_banks.saturating_sub(7))
+        }
     };
 
     let (pad_top, pad_bottom, pad_left, pad_right) = calc_explicit_padding(conv);
@@ -338,12 +385,15 @@ pub fn split_tasks_f3(
         10
     };
     let usable_entries = if target.soc == SocKind::Rv1126b {
-        // Reserve 1 bank for CBUF overlap reuse when tiling; if the whole tensor fits in
-        // total_data_banks, allow single-task execution without splitting.
-        if eps * io.input_height <= total_data_banks * cbuf_entries_per_bank {
-            total_data_banks * cbuf_entries_per_bank
+        // Reserve only the actual vertical overlap rows `(kh - 1) * eps` for CBUF reuse when
+        // tiling (0 for 1x1 convolutions); if the whole tensor fits in total_data_banks, run
+        // as a single task without splitting.
+        let total_e = total_data_banks * cbuf_entries_per_bank;
+        if eps * io.input_height <= total_e {
+            total_e
         } else {
-            (total_data_banks - 1).max(4) * cbuf_entries_per_bank
+            let overlap_e = kh.saturating_sub(1) * eps;
+            total_e.saturating_sub(overlap_e).max(eps.min(total_e))
         }
     } else {
         5 * cbuf_entries_per_bank
