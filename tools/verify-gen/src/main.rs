@@ -51,6 +51,16 @@ struct Cli {
     /// Example: --model models/ppocrv6/PP-OCRv6_small_det.onnx:1,3,640,640:12
     #[arg(long = "model")]
     models: Vec<String>,
+    /// Optional cap on number of prefix checkpoints generated per --model (0 = all)
+    #[arg(long, default_value_t = 0)]
+    max_prefixes: usize,
+
+    /// Optional flat NCHW f32 input file for --model cases (uses deterministic random if omitted)
+    #[arg(long)]
+    input_f32: Option<PathBuf>,
+    /// Optional .npy calibration dataset for --model cases
+    #[arg(long)]
+    cal_npy: Option<PathBuf>,
 }
 
 struct CaseEntry {
@@ -289,17 +299,22 @@ fn emit_case(
     out_dir: &Path,
     min_cos_qdq: f32,
     min_cos_fp32: f32,
+    custom_input: Option<&[f32]>,
+    cal_npy: Option<&Path>,
 ) -> Result<CaseEntry> {
     let mut rng = Rng::new(0x5a5a_1234 ^ (name.len() as u64));
     let n_in: usize = in_shape.iter().product();
-    let test_in = rng.rand_vec(n_in, 0.0, 1.0);
+    let test_in: Vec<f32> = match custom_input {
+        Some(v) if v.len() == n_in => v.to_vec(),
+        _ => rng.rand_vec(n_in, 0.0, 1.0),
+    };
 
     // 1. Evaluate FP32 golden
     let (out_shape, fp32_out) = eval_model_tract(&float_model, in_shape, &test_in)
         .with_context(|| format!("[{name}] FP32 golden eval failed"))?;
 
     // 2. Quantize float ONNX -> QDQ ModelProto
-    let qdq_model = quantize_float_onnx(float_model, None, cal_method, in_shape, None, None)
+    let qdq_model = quantize_float_onnx(float_model, cal_npy, cal_method, in_shape, None, None)
         .with_context(|| format!("[{name}] PTQ failed"))?;
 
     // 3. Evaluate QDQ golden
@@ -486,6 +501,103 @@ fn build_unit_op_cases() -> Vec<(String, proto::ModelProto, Vec<usize>, bool)> {
         cases.push(("op_conv_transpose_2x2_s2".into(), make_model(g), vec![1, 32, 16, 16], false));
     }
 
+    // 7b. ConvTranspose 2x2 stride 2 tiled (multi-task, 24ch 160x160 -> 320x320)
+    {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 24, 160, 160], 1));
+        g.output.push(make_value_info("y".into(), &[1, 24, 320, 320], 1));
+        let w = rng.rand_vec(24 * 24 * 2 * 2, -0.15, 0.15);
+        let b = rng.rand_vec(24, -0.05, 0.05);
+        g.initializer
+            .push(make_f32_tensor("deconv_w".into(), vec![24, 24, 2, 2], &w));
+        g.initializer
+            .push(make_f32_tensor("deconv_b".into(), vec![24], &b));
+        g.node.push(proto::NodeProto {
+            name: Some("deconv0".into()),
+            op_type: Some("ConvTranspose".into()),
+            input: vec!["x".into(), "deconv_w".into(), "deconv_b".into()],
+            output: vec!["y".into()],
+            attribute: vec![
+                attr_ints("kernel_shape", &[2, 2]),
+                attr_ints("strides", &[2, 2]),
+                attr_ints("pads", &[0, 0, 0, 0]),
+            ],
+            ..Default::default()
+        });
+        cases.push((
+            "op_conv_transpose_2x2_s2_tiled".into(),
+            make_model(g),
+            vec![1, 24, 160, 160],
+            false,
+        ));
+    }
+
+    // 7c. ConvTranspose 2x2 s2 (24ch -> 1ch, 320x320 -> 640x640) + Sigmoid
+    {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 24, 320, 320], 1));
+        g.output.push(make_value_info("y".into(), &[1, 1, 640, 640], 1));
+        let w = rng.rand_vec(24 * 1 * 2 * 2, -0.2, 0.2);
+        let b = rng.rand_vec(1, -0.05, 0.05);
+        g.initializer
+            .push(make_f32_tensor("deconv_w".into(), vec![24, 1, 2, 2], &w));
+        g.initializer
+            .push(make_f32_tensor("deconv_b".into(), vec![1], &b));
+        g.node.push(proto::NodeProto {
+            name: Some("deconv0".into()),
+            op_type: Some("ConvTranspose".into()),
+            input: vec!["x".into(), "deconv_w".into(), "deconv_b".into()],
+            output: vec!["h0".into()],
+            attribute: vec![
+                attr_ints("kernel_shape", &[2, 2]),
+                attr_ints("strides", &[2, 2]),
+                attr_ints("pads", &[0, 0, 0, 0]),
+            ],
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            name: Some("sig0".into()),
+            op_type: Some("Sigmoid".into()),
+            input: vec!["h0".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+        cases.push((
+            "op_conv_transpose_1ch_sigmoid".into(),
+            make_model(g),
+            vec![1, 24, 320, 320],
+            false,
+        ));
+    }
+
+    // 7d. Tiled Conv 3x3 s1 (160x160, exercises CBUF row reuse across tasks)
+    {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 48, 160, 160], 1));
+        g.output.push(make_value_info("y".into(), &[1, 24, 160, 160], 1));
+        add_conv(&mut g, &mut rng, "c0", "x", "y", 48, 24, 3, 1, 1, 1);
+        cases.push((
+            "op_conv_3x3_s1_tiled".into(),
+            make_model(g),
+            vec![1, 48, 160, 160],
+            false,
+        ));
+    }
+
+    // 7e. Tiled DWConv 5x5 s1 (160x160, exercises DWConv CBUF tiling)
+    {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 24, 160, 160], 1));
+        g.output.push(make_value_info("y".into(), &[1, 24, 160, 160], 1));
+        add_conv(&mut g, &mut rng, "dw0", "x", "y", 24, 24, 5, 1, 2, 24);
+        cases.push((
+            "op_conv_dw_5x5_s1_tiled".into(),
+            make_model(g),
+            vec![1, 24, 160, 160],
+            false,
+        ));
+    }
+
     // 8. Residual Add (exercises DPU EW Add + 0x4080 signed offset)
     {
         let mut g = proto::GraphProto::default();
@@ -590,12 +702,19 @@ fn build_unit_op_cases() -> Vec<(String, proto::ModelProto, Vec<usize>, bool)> {
         cases.push(("op_resize_nearest_2x".into(), make_model(g), vec![1, 16, 16, 16], false));
     }
 
-    // 13. FP16 1-ch I/O firstconv + Fp16ToI8 + FP16 output
+    // 13. FP16 1-ch I/O firstconv + ReLU + Fp16ToI8 + FP16 output
     {
         let mut g = proto::GraphProto::default();
         g.input.push(make_value_info("x".into(), &[1, 1, 64, 64], 1));
         g.output.push(make_value_info("y".into(), &[1, 16, 32, 32], 1));
-        add_conv(&mut g, &mut rng, "fc0", "x", "h0", 1, 16, 3, 2, 1, 1);
+        add_conv(&mut g, &mut rng, "fc0", "x", "h0_pre", 1, 16, 3, 2, 1, 1);
+        g.node.push(proto::NodeProto {
+            name: Some("relu0".into()),
+            op_type: Some("Relu".into()),
+            input: vec!["h0_pre".into()],
+            output: vec!["h0".into()],
+            ..Default::default()
+        });
         add_conv(&mut g, &mut rng, "c1", "h0", "y", 16, 16, 3, 1, 1, 1);
         cases.push(("op_fp16_io_1ch".into(), make_model(g), vec![1, 1, 64, 64], true));
     }
@@ -611,6 +730,29 @@ fn slice_prefix_proto(full: &proto::ModelProto, stop_node_idx: usize) -> proto::
     let g = m.graph.as_mut().unwrap();
     let out_name = g.node[stop_node_idx].output[0].clone();
     g.node.truncate(stop_node_idx + 1);
+
+    // Backward liveness pass: keep only nodes that contribute to `out_name` so
+    // dead side-branches don't lack calibration stats during QDQ export.
+    let mut needed: HashSet<String> = HashSet::new();
+    needed.insert(out_name.clone());
+    let mut keep = vec![false; g.node.len()];
+    for i in (0..g.node.len()).rev() {
+        if g.node[i].output.iter().any(|o| needed.contains(o)) {
+            keep[i] = true;
+            for inp in &g.node[i].input {
+                if !inp.is_empty() {
+                    needed.insert(inp.clone());
+                }
+            }
+        }
+    }
+    let mut idx = 0usize;
+    g.node.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+
     let used: HashSet<String> = g.node.iter().flat_map(|n| n.input.iter().cloned()).collect();
     g.initializer.retain(|t| used.contains(t.name()));
     g.output = vec![proto::ValueInfoProto {
@@ -625,12 +767,15 @@ fn emit_model_layer_prefixes(
     cal_method: CalibMethod,
     target: &TargetSpec,
     out_dir: &Path,
+    max_prefixes: usize,
+    custom_input: Option<&[f32]>,
+    cal_npy: Option<&Path>,
 ) -> Result<Vec<CaseEntry>> {
-    // Format: PATH:N,C,H,W:STEP
+    // Format: PATH:N,C,H,W:STEP[:MIN_NODE]
     let parts: Vec<&str> = spec_str.split(':').collect();
-    if parts.len() != 3 {
+    if parts.len() != 3 && parts.len() != 4 {
         return Err(anyhow!(
-            "Invalid --model '{}'; expected PATH:N,C,H,W:STEP",
+            "Invalid --model '{}'; expected PATH:N,C,H,W:STEP[:MIN_NODE]",
             spec_str
         ));
     }
@@ -640,6 +785,11 @@ fn emit_model_layer_prefixes(
         .map(|d| d.parse::<usize>().context("Invalid shape dim"))
         .collect::<Result<Vec<_>>>()?;
     let step: usize = parts[2].parse().context("Invalid layer step")?;
+    let min_node: usize = if parts.len() == 4 {
+        parts[3].parse().context("Invalid min_node")?
+    } else {
+        0
+    };
 
     let stem = model_path
         .file_stem()
@@ -655,12 +805,22 @@ fn emit_model_layer_prefixes(
     let mut checkpoints: Vec<usize> = Vec::new();
     let mut compute_cnt = 0usize;
     for (idx, n) in g.node.iter().enumerate() {
-        if matches!(
-            n.op_type(),
-            "Conv" | "ConvTranspose" | "Add" | "Mul" | "Concat" | "MaxPool"
-        ) {
+        // Avoid cutting in the middle of a 5-node GELU (Div->Erf->Add->Mul->Mul) or HardSwish.
+        let prev_is_erf = idx > 0 && g.node[idx - 1].op_type() == "Erf";
+        let next_is_erf = idx + 1 < g.node.len() && g.node[idx + 1].op_type() == "Erf";
+        let is_gelu_out = n.op_type() == "Mul"
+            && idx >= 4
+            && g.node[idx - 3].op_type() == "Erf";
+        if (!prev_is_erf
+            && !next_is_erf
+            && matches!(
+                n.op_type(),
+                "Conv" | "ConvTranspose" | "Concat" | "MaxPool" | "Relu"
+            ))
+            || is_gelu_out
+        {
             compute_cnt += 1;
-            if compute_cnt % step == 0 {
+            if idx >= min_node && compute_cnt % step == 0 {
                 checkpoints.push(idx);
             }
         }
@@ -670,6 +830,9 @@ fn emit_model_layer_prefixes(
         checkpoints.push(last_idx);
     }
 
+    if max_prefixes > 0 && checkpoints.len() > max_prefixes {
+        checkpoints.truncate(max_prefixes);
+    }
     let mut entries = Vec::new();
     for (ci, &stop_idx) in checkpoints.iter().enumerate() {
         let is_full = stop_idx == last_idx;
@@ -690,6 +853,8 @@ fn emit_model_layer_prefixes(
             out_dir,
             0.985,
             0.90,
+            custom_input,
+            cal_npy,
         ) {
             Ok(e) => entries.push(e),
             Err(err) => {
@@ -730,6 +895,19 @@ fn main() -> Result<()> {
     let target = TargetSpec::from_name(&cli.soc)?;
     std::fs::create_dir_all(&cli.out_dir)?;
 
+    let custom_in: Option<Vec<f32>> = match &cli.input_f32 {
+        Some(p) => {
+            let bytes = std::fs::read(p)?;
+            Some(
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            )
+        }
+        None => None,
+    };
+
     let mut all_cases = Vec::new();
     if !cli.skip_unit_ops {
         for (name, model, in_shape, fp16_io) in build_unit_op_cases() {
@@ -744,14 +922,23 @@ fn main() -> Result<()> {
                 &cli.out_dir,
                 0.990,
                 0.950,
+                None,
+                None,
             )?;
             all_cases.push(entry);
         }
     }
 
     for mspec in &cli.models {
-        let mut prefix_cases =
-            emit_model_layer_prefixes(mspec, cli.cal_method, &target, &cli.out_dir)?;
+        let mut prefix_cases = emit_model_layer_prefixes(
+            mspec,
+            cli.cal_method,
+            &target,
+            &cli.out_dir,
+            cli.max_prefixes,
+            custom_in.as_deref(),
+            cli.cal_npy.as_deref(),
+        )?;
         all_cases.append(&mut prefix_cases);
     }
 

@@ -201,7 +201,8 @@ pub struct CnaCoreDesc {
     pub bias_surface: SurfaceId,
     pub weight_layout: WeightLayout,
     pub stride: [u32; 2],
-    pub padding_same: bool,
+    /// Explicit ONNX `[pad_top, pad_left, pad_bottom, pad_right]`.
+    pub pads: [u32; 4],
     pub is_deconv: bool,
     pub depthwise: bool,
     pub pointwise: bool,
@@ -232,7 +233,8 @@ pub enum DpuOp {
 pub struct PpuDesc {
     pub kernel: [u32; 2],
     pub stride: [u32; 2],
-    pub padding_same: bool,
+    /// Explicit ONNX `[pad_top, pad_left, pad_bottom, pad_right]`.
+    pub pads: [u32; 4],
     pub flying_from_dpu: bool,
 }
 

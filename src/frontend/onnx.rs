@@ -366,10 +366,13 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
     let mut shape_only_nodes: HashSet<usize> = HashSet::new();
     for (idx, n) in og.node.iter().enumerate() {
         let op = n.op_type();
+        if matches!(op, "QuantizeLinear" | "DequantizeLinear") {
+            continue;
+        }
         if op == "Shape" {
             shape_only_nodes.insert(idx);
             for o in &n.output {
-                shape_only_tensors.insert(o.clone());
+                shape_only_tensors.insert(canonical_act(o));
             }
         } else if matches!(
             op,
@@ -379,20 +382,25 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 | "Slice"
                 | "Concat"
                 | "Cast"
+                | "Floor"
                 | "Add"
                 | "Sub"
                 | "Mul"
                 | "Div"
                 | "Equal"
         ) && !n.input.is_empty()
-            && n.input.iter().any(|i| shape_only_tensors.contains(i))
             && n.input
                 .iter()
-                .all(|i| i.is_empty() || shape_only_tensors.contains(i) || inits.contains_key(i.as_str()))
+                .any(|i| shape_only_tensors.contains(&canonical_act(i)))
+            && n.input.iter().all(|i| {
+                i.is_empty()
+                    || shape_only_tensors.contains(&canonical_act(i))
+                    || inits.contains_key(i.as_str())
+            })
         {
             shape_only_nodes.insert(idx);
             for o in &n.output {
-                shape_only_tensors.insert(o.clone());
+                shape_only_tensors.insert(canonical_act(o));
             }
         }
     }
@@ -465,9 +473,30 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     )
                 };
                 let grp = attr_int(n, "group", 1) as u32;
-                let pads = attr_ints(n, "pads", &[0, 0, 0, 0]);
+                let mut pads = attr_ints(n, "pads", &[0, 0, 0, 0]);
                 let strides = attr_ints(n, "strides", &[1, 1]);
                 let dil = attr_ints(n, "dilations", &[1, 1]);
+                if pads.iter().all(|&v| v == 0) {
+                    if let Some(ap) = attr_str(n, "auto_pad") {
+                        if ap == "SAME_UPPER" || ap == "SAME_LOWER" {
+                            let xsh = &graph.tensors[x.0].shape;
+                            let ysh = &graph.tensors[y.0].shape;
+                            let wsh = &graph.tensors[w.0].shape;
+                            if xsh.len() == 4 && ysh.len() == 4 && wsh.len() == 4 {
+                                let eff_kh = (wsh[2] as i64 - 1) * dil[0] + 1;
+                                let eff_kw = (wsh[3] as i64 - 1) * dil[1] + 1;
+                                let ph = ((ysh[2] as i64 - 1) * strides[0] + eff_kh - xsh[2] as i64).max(0);
+                                let pw = ((ysh[3] as i64 - 1) * strides[1] + eff_kw - xsh[3] as i64).max(0);
+                                let (pt, pl) = if ap == "SAME_LOWER" {
+                                    ((ph + 1) / 2, (pw + 1) / 2)
+                                } else {
+                                    (ph / 2, pw / 2)
+                                };
+                                pads = vec![pt, pl, ph - pt, pw - pl];
+                            }
+                        }
+                    }
+                }
                 graph.add_node(
                     node_name,
                     GraphOp::Conv {
@@ -523,7 +552,13 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     .or_else(|| shapes.get(out_raw.as_str()))
                     .cloned()
                     .unwrap_or_default();
+                let is_spatial_flatten = in_sh.len() == 4
+                    && out_sh.len() == 3
+                    && in_sh[0] == out_sh[0]
+                    && in_sh[1] == out_sh[1]
+                    && in_sh[2] * in_sh[3] == out_sh[2];
                 let is_trivial = in_sh == &out_sh
+                    || is_spatial_flatten
                     || (in_sh.len() == 4
                         && in_sh[2] == 1
                         && in_sh[3] == 1
@@ -667,9 +702,30 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     )
                 };
                 let grp = attr_int(n, "group", 1) as u32;
-                let pads = attr_ints(n, "pads", &[0, 0, 0, 0]);
+                let mut pads = attr_ints(n, "pads", &[0, 0, 0, 0]);
                 let strides = attr_ints(n, "strides", &[1, 1]);
                 let dil = attr_ints(n, "dilations", &[1, 1]);
+                if pads.iter().all(|&v| v == 0) {
+                    if let Some(ap) = attr_str(n, "auto_pad") {
+                        if ap == "SAME_UPPER" || ap == "SAME_LOWER" {
+                            let xsh = &graph.tensors[x.0].shape;
+                            let ysh = &graph.tensors[y.0].shape;
+                            let wsh = &graph.tensors[w.0].shape;
+                            if xsh.len() == 4 && ysh.len() == 4 && wsh.len() == 4 {
+                                let eff_kh = (wsh[2] as i64 - 1) * dil[0] + 1;
+                                let eff_kw = (wsh[3] as i64 - 1) * dil[1] + 1;
+                                let ph = ((ysh[2] as i64 - 1) * strides[0] + eff_kh - xsh[2] as i64).max(0);
+                                let pw = ((ysh[3] as i64 - 1) * strides[1] + eff_kw - xsh[3] as i64).max(0);
+                                let (pt, pl) = if ap == "SAME_LOWER" {
+                                    ((ph + 1) / 2, (pw + 1) / 2)
+                                } else {
+                                    (ph / 2, pw / 2)
+                                };
+                                pads = vec![pt, pl, ph - pt, pw - pl];
+                            }
+                        }
+                    }
+                }
                 graph.add_node(
                     node_name,
                     GraphOp::ConvTranspose {
@@ -736,7 +792,8 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
             "Concat" => {
                 let mut ins = Vec::with_capacity(n.input.len());
                 for inp in &n.input {
-                    ins.push(get_act(&mut graph, inp, TensorRole::Intermediate)?);
+                    let resolved = resolve_alias(inp, &alias_map);
+                    ins.push(get_act(&mut graph, &resolved, TensorRole::Intermediate)?);
                 }
                 let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
                 let axis = attr_int(n, "axis", 1) as i32;

@@ -256,6 +256,14 @@ pub fn write_rknn_v1004(
                 let vl = fb.u32_vec(&log);
                 let bsz = io.dims[1] * io.dims[2] * io.dims[3] * 2;
                 (10u8, 64u8, vp, vl, v_sc, v_zp, bsz)
+            } else if io.dims[1] > 1 || io.dims[2] > 1 {
+                let c1 = io.dims[3].div_ceil(8);
+                let phys = [1u32, c1, io.dims[1], io.dims[2], 8];
+                let log = [1u32, io.dims[3], io.dims[1], io.dims[2]];
+                let vp = fb.u32_vec(&phys);
+                let vl = fb.u32_vec(&log);
+                let bsz = c1 * io.dims[1] * io.dims[2] * 8 * 2;
+                (10u8, 64u8, vp, vl, v_sc, v_zp, bsz)
             } else {
                 let phys = [1u32, io.dims[3]];
                 let log = [1u32, io.dims[3]];

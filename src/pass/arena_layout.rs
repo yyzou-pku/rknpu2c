@@ -129,8 +129,12 @@ impl SchedulePass for ArenaLayoutPass {
                     last_use[bid] = last_use[bid].max(step);
                 }
             };
+            let end_step = prog.ops.len() + 1;
+            // Pin graph inputs for the entire execution lifetime so intermediate ops
+            // never overwrite the caller's input buffer across repeated inferences.
             for &inp in &prog.eng.inputs {
                 mark(inp.0, 0);
+                mark(inp.0, end_step);
             }
             for (op_i, op) in prog.ops.iter().enumerate() {
                 match &op.kind {
@@ -148,7 +152,6 @@ impl SchedulePass for ArenaLayoutPass {
                 }
                 mark(op.io.output_index, op_i);
             }
-            let end_step = prog.ops.len() + 1;
             for &out in &prog.eng.outputs {
                 mark(out.0, end_step);
             }

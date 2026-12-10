@@ -6,9 +6,7 @@ use crate::pass::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 
-pub struct TaskSplitPass {
-    pub pytorch_pad: bool,
-}
+pub struct TaskSplitPass;
 
 impl SchedulePass for TaskSplitPass {
     fn name(&self) -> &'static str {
@@ -20,7 +18,7 @@ impl SchedulePass for TaskSplitPass {
             if op.is_concat_aliased() {
                 continue;
             }
-            op.tasks = split_tasks_f3(&op.io, &op.kind, target, self.pytorch_pad);
+            op.tasks = split_tasks_f3(&op.io, &op.kind, target);
         }
         Ok(())
     }

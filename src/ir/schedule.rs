@@ -33,7 +33,8 @@ pub struct TensorIoMeta {
 pub struct ConvDesc {
     pub is_deconv: bool,
     pub depthwise: bool,
-    pub padding_same: bool,
+    /// Explicit ONNX `[pad_top, pad_left, pad_bottom, pad_right]`.
+    pub pads: [u32; 4],
     pub act: ActKind,
     pub weights_width: u32,
     pub weights_height: u32,
@@ -392,7 +393,7 @@ fn lower_engine_node(
                     ScheduledOpKind::Conv(ConvDesc {
                         is_deconv: cna.is_deconv,
                         depthwise: cna.depthwise,
-                        padding_same: cna.padding_same,
+                        pads: cna.pads,
                         act: *act,
                         weights_height: kh,
                         weights_width: kw,
@@ -443,19 +444,7 @@ fn lower_engine_node(
         let pool_kh = ppu.kernel[0];
         let pool_kw = ppu.kernel[1];
         let pool_stride = ppu.stride[1];
-        let (pad_l, pad_r, pad_t, pad_b) = if ppu.padding_same {
-            let pw = (((io.output_width - 1) * pool_stride + pool_kw) as i32
-                - io.input_width as i32)
-                .max(0) as u32;
-            let ph = (((io.output_height - 1) * pool_stride + pool_kh) as i32
-                - io.input_height as i32)
-                .max(0) as u32;
-            let pl = pw / 2;
-            let pt = ph / 2;
-            (pl, pw - pl, pt, ph - pt)
-        } else {
-            (0, 0, 0, 0)
-        };
+        let [pad_t, pad_l, pad_b, pad_r] = ppu.pads;
         return Ok(ScheduledOp::new(
             io,
             ScheduledOpKind::MaxPool(PoolDesc {

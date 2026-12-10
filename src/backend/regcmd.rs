@@ -37,7 +37,8 @@ const S_POINTER_PP_GRP0: u32 = (1 << 3) | (1 << 2) | (1 << 1); // 0x0000_000e
 // ---------------------------------------------------------------------------
 const CNA_CONV_CON1_NORMAL: u32 = 0x0000_0000;
 const CNA_CONV_CON1_DW: u32 = 0x0000_0001;
-const CNA_CONV_CON1_FC_FP16_1CH: u32 = 0x2000_a006; // [F3-EXT] tight 1ch FP16 first-conv
+const CNA_CONV_CON1_FC_FP16_1CH: u32 = 0x2020_8122; // [F3-EXT] tight 1ch FP16 first-conv
+const CNA_CONV_CON1_FC_RGB_I8: u32 = 0x2000_a006; // [F3-EXT] tight 3ch INT8 RGB first-conv
 const CNA_CONV_CON1_FC_4X4_RGB: u32 = 0x2000_a002; // [F3-EXT] tight 3ch 4x4 s4 first-conv
 
 const CNA_CBUF_CON0_NORMAL: u32 = 0x0000_0fff;
@@ -58,7 +59,7 @@ const CORE_MISC_CFG_BASE: u32 = 0x1000_0000;
 const CORE_MISC_CFG_NORMAL: u32 = CORE_MISC_CFG_BASE | 0x01;
 const CORE_MISC_CFG_DW: u32 = CORE_MISC_CFG_BASE | 0x0a;
 const CORE_MISC_CFG_FC_4X4: u32 = CORE_MISC_CFG_BASE | 0x81;
-const CORE_MISC_CFG_FP16: u32 = CORE_MISC_CFG_BASE | 0x81;
+const CORE_MISC_CFG_FP16_1CH: u32 = CORE_MISC_CFG_BASE | 0x0280; // 0x1000_0280
 
 // ---------------------------------------------------------------------------
 // DPU constants (V2 + F3 extensions)
@@ -346,6 +347,11 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
     r_dpu(regs, 0x40c8, 0);
     r_dpu(regs, 0x40cc, 0);
     r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+    // LUT config & SRAM registers (0x4100..0x4194) are single-buffered (not ping-ponged);
+    // sync the previous task BEFORE touching any 0x41xx register.
+    if sync_prev {
+        emit_pc_sync(regs);
+    }
     r_dpu(regs, 0x4100, 0);
     r_dpu(regs, 0x4104, 0);
     r_dpu(regs, 0x4108, DPU_LUT_CFG_INIT_F3);
@@ -366,9 +372,6 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
     for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
 
-    if sync_prev {
-        emit_pc_sync(regs);
-    }
     r_dpu(regs, 0x4100, DPU_LUT_WRITE_LE);
     for &v in &spec.le_table {
         r_dpu(regs, 0x4104, (v as u16) as u32);
@@ -831,39 +834,39 @@ fn emit_conv_normal(
 
     let fc_fp16_1ch = ctx.fp16_io && !is_deconv && !dw && io.input_channels == 1 && kw == 3 && kh == 3 && sx == 2 && sy == 2;
     if fc_fp16_1ch {
-        let oc_pad = align_up(oc as usize, 2) as u32;
+        let oc_pad = align_up(oc as usize, 16) as u32;
+        let wt_bytes = 9 * oc_pad * 8;
+        let wt_entries = wt_bytes / 16;
         let in_units = inw / 8;
-        let row_atoms = inw / 4;
-        let surf_atoms = row_atoms * full_inh;
-        let cbuf_entries = in_units * full_inh;
-        let k_size = oc_pad * 16;
-        let wt_entries = k_size / 32;
+        let surf_atoms = in_units * win_irows;
+        let do_relu = conv.act == ActKind::Relu;
+
         r_cna(regs, 0x100c, CNA_CONV_CON1_FC_FP16_1CH);
         r_cna(regs, 0x1010, CNA_CBUF_CON0_FC);
-        r_cna(regs, 0x1014, encode_cna_stride(false, 2, 2));
-        r_cna(regs, 0x1018, CNA_CBUF_CON1_SPLIT_OR_DW);
-        r_cna(regs, 0x101c, k_size * 3);
-        r_cna(regs, 0x1020, wt_entries * 3);
+        r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
+        r_cna(regs, 0x1018, CNA_CBUF_CON1_NORMAL);
+        r_cna(regs, 0x101c, wt_bytes);
+        r_cna(regs, 0x1020, wt_entries);
         r_cna(regs, 0x1024, (k_word << 16) | (oc_pad - 1));
-        r_cna(regs, 0x1028, (cbuf_entries << 16) | 1);
-        r_cna(regs, 0x102c, ((inw - 1) << 16) | (full_inh - 1));
+        r_cna(regs, 0x1028, surf_atoms << 16);
+        r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
         r_cna(regs, 0x1030, (wt_entries << 16) | (ow - 1));
-        r_cna(regs, 0x1034, ow * full_oh - 1);
+        r_cna(regs, 0x1034, ow * win_orows - 1);
         r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE);
         r_cna(regs, 0x103c, in_units << 16);
-        r_cna(regs, 0x1040, CNA_CBUF_ADDR_SPLIT_OR_DW);
+        r_cna(regs, 0x1040, CNA_CBUF_ADDR_NORMAL);
         r_cna(regs, 0x1044, (inw << 16) | inw);
-        r_cna(regs, 0x1048, 0x0015_5550);
-        r_cna(regs, 0x104c, 0x4000_4000);
-        r_cna(regs, 0x1050, 0x0001_4000);
+        r_cna(regs, 0x1048, 0x0000_0169);
+        r_cna(regs, 0x104c, 0x0001_4040);
+        r_cna(regs, 0x1050, 0x0001_0001);
         for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
-        r_cna(regs, 0x1078, ((in_units - 1) << 16) | (full_inh - 1));
+        r_cna(regs, 0x1078, ((in_units - 1) << 16) | (win_irows - 1));
         r_cna(regs, 0x107c, 0);
         r_cna(regs, 0x1080, 0x0000_0101);
         r_cna(regs, 0x1084, 0);
         r_cna(regs, 0x1088, feature_addr);
         r_cna(regs, 0x108c, CNA_PAD_CLIP_DEFAULT);
-        r_cna(regs, 0x1090, row_atoms);
+        r_cna(regs, 0x1090, in_units);
         r_cna(regs, 0x1094, surf_atoms);
         r_cna(regs, 0x1098, surf_atoms);
         r_cna(regs, 0x109c, 0);
@@ -874,7 +877,7 @@ fn emit_conv_normal(
         r_cna(regs, 0x1144, 0);
         r_cna(regs, 0x118c, ((in_units - 1) << 16) | (in_units - 1));
 
-        r_core(regs, 0x3018, CORE_MISC_CFG_FP16);
+        r_core(regs, 0x3018, CORE_MISC_CFG_FP16_1CH);
         r_core(regs, 0x301c, ((win_orows - 1) << 16) | (ow - 1));
         r_core(regs, 0x3020, oc - 1);
         r_core(regs, 0x3024, 0);
@@ -898,10 +901,10 @@ fn emit_conv_normal(
         r_dpu(regs, 0x4050, DPU_BS_OW_CFG_FP16_1CH);
         r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
-        r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x4060, if do_relu { DPU_BN_CFG_RELU_F3 } else { DPU_BN_CFG_BYPASS_F3 });
+        r_dpu(regs, 0x406c, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x4074, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
         r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
         r_dpu(regs, 0x4080, 0);
@@ -996,7 +999,7 @@ fn emit_conv_normal(
                 | (task.pad_left << 8)
                 | task.pad_top;
 
-            r_cna(regs, 0x100c, CNA_CONV_CON1_FC_FP16_1CH); // 0x2000_a006
+            r_cna(regs, 0x100c, CNA_CONV_CON1_FC_RGB_I8); // 0x2000_a006
             r_cna(regs, 0x1010, CNA_CBUF_CON0_FC);          // 0x0000_3fff
             r_cna(regs, 0x1014, encode_cna_stride(false, 2, 2)); // 0x0000_0012
             r_cna(
@@ -1042,6 +1045,10 @@ fn emit_conv_normal(
         } else {
             let dw_split = capped || dw || is_deconv;
             let oc_pad = align_up(oc as usize, 2) as u32;
+            let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
+            // Weight reuse across tiled tasks (0x1038[31]) is only safe when the full weight
+            // tensor fits inside the CBUF weight banks without ring-buffer wrap-around.
+            let can_reuse_wt = wnum > 0 && wt_bytes <= 128 * 1024;
             r_cna(regs, 0x100c, if dw { CNA_CONV_CON1_DW } else { CNA_CONV_CON1_NORMAL });
             r_cna(regs, 0x1010, CNA_CBUF_CON0_NORMAL);
             r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
@@ -1051,14 +1058,14 @@ fn emit_conv_normal(
                 (if dw_split { CNA_CBUF_CON1_SPLIT_OR_DW } else { CNA_CBUF_CON1_NORMAL })
                     | if task.cbuf_input_row_start > 0 { CNA_CBUF_CON1_REUSE_FLAG } else { 0 },
             );
-            r_cna(regs, 0x101c, if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw });
+            r_cna(regs, 0x101c, wt_bytes);
             r_cna(regs, 0x1020, ic * kh * kw);
             r_cna(regs, 0x1024, (k_word << 16) | if dw { 1 } else { oc_pad - 1 });
             r_cna(regs, 0x1028, ((surf * stg_irows) << 16) | (ic - 1));
             r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x1030, (wbpk << 16) | (ow - 1));
             r_cna(regs, 0x1034, ow * win_orows - 1);
-            r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE | if wnum > 0 { CNA_DATA_SIZE3_WNUM_FLAG } else { 0 });
+            r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE | if can_reuse_wt { CNA_DATA_SIZE3_WNUM_FLAG } else { 0 });
             r_cna(regs, 0x103c, (surf << 16) | reuse);
             r_cna(
                 regs,
@@ -1123,9 +1130,10 @@ fn emit_conv_normal(
         r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
         let dw_ow = DPU_BS_OW_CFG_CONV_DW_BASE | (((oc.div_ceil(16) - 1) & 3) << 8);
+        let out_surf_ch = if out_fp16 { 8 } else { 16 };
         let dpu4050 = if dw {
             dw_ow
-        } else if (align_up(oc as usize, 16) % 32) == 0 {
+        } else if (align_up(oc as usize, out_surf_ch) / out_surf_ch) % 2 == 0 {
             DPU_BS_OW_CFG_CONV_ALIGN32
         } else {
             DPU_BS_OW_CFG_CONV_ALIGN16

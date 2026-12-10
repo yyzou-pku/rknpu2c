@@ -52,7 +52,7 @@ pub fn compile_graph_to_rknn(
     let mut spm = SchedulePassManager::new();
     spm.add(PackCoefsPass { fp16_io });
     spm.add(BufferAliasPass);
-    spm.add(TaskSplitPass { pytorch_pad: true });
+    spm.add(TaskSplitPass);
     spm.add(ArenaLayoutPass { fp16_io });
     spm.run(&mut sched, target, dump_ir)?;
 

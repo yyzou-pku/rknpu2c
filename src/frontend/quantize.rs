@@ -182,10 +182,25 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
         }
     }
 
-    // 1. Strip Identity nodes and fold Constant nodes into graph initializers
+    // 1. Strip Identity nodes, fold Constant nodes into graph initializers,
+    // and upgrade legacy opset-9 Upsample -> opset-11 Resize (along with opset-9 Slice attrs -> inputs).
+    let has_upsample = g.node.iter().any(|n| n.op_type() == "Upsample");
+    if has_upsample {
+        for op in &mut model.opset_import {
+            let dom = op.domain();
+            if (dom.is_empty() || dom == "ai.onnx") && op.version() < 11 {
+                op.version = Some(11);
+            }
+        }
+    }
+    let g = model
+        .graph
+        .as_mut()
+        .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
     let mut alias: HashMap<String, String> = HashMap::new();
     let old_nodes = std::mem::take(&mut g.node);
     let mut new_nodes = Vec::with_capacity(old_nodes.len());
+    let mut slice_idx = 0usize;
     for mut n in old_nodes {
         for inp in &mut n.input {
             if let Some(a) = alias.get(inp.as_str()) {
@@ -201,6 +216,40 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
                 g.initializer.push(tp);
                 continue;
             }
+        }
+        if n.op_type() == "Upsample" && n.input.len() == 2 {
+            let x_in = n.input[0].clone();
+            let sc_in = n.input[1].clone();
+            let roi_name = format!("upsample_roi_{slice_idx}");
+            slice_idx += 1;
+            g.initializer.push(make_f32_tensor(roi_name.clone(), vec![0], &[]));
+            n.op_type = Some("Resize".to_string());
+            n.input = vec![x_in, roi_name, sc_in];
+        } else if has_upsample && n.op_type() == "Slice" && n.input.len() == 1 {
+            // Upgrade opset-9 Slice(x, starts=[..], ends=[..], axes=[..]) -> opset-11 Slice(x, starts, ends, axes)
+            let starts: Vec<i64> = n.attribute.iter().find(|a| a.name() == "starts").map(|a| a.ints.clone()).unwrap_or_default();
+            let ends: Vec<i64> = n.attribute.iter().find(|a| a.name() == "ends").map(|a| a.ints.clone()).unwrap_or_default();
+            let axes: Vec<i64> = n.attribute.iter().find(|a| a.name() == "axes").map(|a| a.ints.clone()).unwrap_or_default();
+            let mk_i64 = |name: String, vals: Vec<i64>| proto::TensorProto {
+                dims: vec![vals.len() as i64],
+                data_type: Some(7),
+                name: Some(name),
+                int64_data: vals,
+                ..Default::default()
+            };
+            let s_name = format!("slice_starts_{slice_idx}");
+            let e_name = format!("slice_ends_{slice_idx}");
+            g.initializer.push(mk_i64(s_name.clone(), starts));
+            g.initializer.push(mk_i64(e_name.clone(), ends));
+            n.input.push(s_name);
+            n.input.push(e_name);
+            if !axes.is_empty() {
+                let a_name = format!("slice_axes_{slice_idx}");
+                g.initializer.push(mk_i64(a_name.clone(), axes));
+                n.input.push(a_name);
+            }
+            n.attribute.clear();
+            slice_idx += 1;
         }
         new_nodes.push(n);
     }
@@ -932,6 +981,33 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
     }
 
+    // Hardware data-movement / pooling ops (MaxPool, Resize, Reshape, Transpose, Split, etc.)
+    // do not requantize in hardware; enforce output (scale, zp) == input (scale, zp) so the
+    // QDQ model and NPU hardware stay bit-consistent (matches ORT / RKNN quantizers).
+    for node in &g.node {
+        if matches!(
+            node.op_type(),
+            "MaxPool"
+                | "Resize"
+                | "Reshape"
+                | "Transpose"
+                | "Flatten"
+                | "Squeeze"
+                | "Unsqueeze"
+                | "Split"
+        ) {
+            if let Some(in0) = node.input.first() {
+                if let Some(&qp) = act_qparams.get(in0) {
+                    for out in &node.output {
+                        if !out.is_empty() {
+                            act_qparams.insert(out.clone(), qp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Track which activation tensors already have Q->DQ inserted (tensor_name -> dq_name)
     let mut act_dq_name: HashMap<String, String> = HashMap::new();
     let mut qdq_nodes: Vec<proto::NodeProto> = Vec::new();
@@ -1111,11 +1187,24 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
 
                 if ch_axis == 0 {
                     let inner = w_f32.len() / oc.max(1);
+                    let mut max_w_sc = 0.0f32;
                     for c in 0..oc {
                         let slice = &w_f32[c * inner..(c + 1) * inner];
                         let max_abs = slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                         let sc = (max_abs / 127.0).max(1e-7);
                         w_scales[c] = sc;
+                        if sc > max_w_sc {
+                            max_w_sc = sc;
+                        }
+                    }
+                    // Floor near-zero (pruned/dead BN-folded) channel weight scales relative to
+                    // max_w_sc so the hardware 14-bit per-channel requant multiplier (16384 * rel)
+                    // never collapses to 0/1 and INT32 biases never overflow the DPU BS ALU.
+                    let min_w_sc = (max_w_sc / 512.0).max(1e-7);
+                    for c in 0..oc {
+                        let sc = w_scales[c].max(min_w_sc);
+                        w_scales[c] = sc;
+                        let slice = &w_f32[c * inner..(c + 1) * inner];
                         for (k, &v) in slice.iter().enumerate() {
                             w_q[c * inner + k] = (v / sc).round().clamp(-127.0, 127.0) as i8;
                         }
@@ -1124,6 +1213,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                     // ConvTranspose: [IC, OC, KH, KW], quantize along axis 1 (OC)
                     let ic = w_dims[0] as usize;
                     let spatial: usize = w_dims[2..].iter().map(|&d| d as usize).product();
+                    let mut max_w_sc = 0.0f32;
                     for c in 0..oc {
                         let mut max_abs = 0.0f32;
                         for i_c in 0..ic {
@@ -1133,6 +1223,14 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                             }
                         }
                         let sc = (max_abs / 127.0).max(1e-7);
+                        w_scales[c] = sc;
+                        if sc > max_w_sc {
+                            max_w_sc = sc;
+                        }
+                    }
+                    let min_w_sc = (max_w_sc / 512.0).max(1e-7);
+                    for c in 0..oc {
+                        let sc = w_scales[c].max(min_w_sc);
                         w_scales[c] = sc;
                         for i_c in 0..ic {
                             let base = (i_c * oc + c) * spatial;

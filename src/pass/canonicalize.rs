@@ -600,7 +600,7 @@ impl GraphPass for StandaloneActPass {
             };
             let x_tid = graph.node(nid).inputs[0];
             let x_shape = graph.tensors[x_tid.0].shape.clone();
-            if x_shape.len() != 4 {
+            if x_shape.len() != 4 && x_shape.len() != 3 {
                 continue;
             }
             let c = x_shape[1];

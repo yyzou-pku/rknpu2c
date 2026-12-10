@@ -310,8 +310,11 @@ pub fn pack_biases_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
             let g = oc / 8;
             let i = oc % 8;
             let rel = if !p.wt_scales.is_empty() { p.wt_scales[oc] / max_sc } else { 1.0 };
-            let a = ((p.biases_i32[oc] as i64) - (in_zp_hw as i64) * (sw as i64)) as i32;
-            let c = (16384.0f32 * rel + 0.5f32) as i16;
+            let c_exact = 16384.0f64 * (rel as f64);
+            let c = (c_exact + 0.5).clamp(1.0, 16384.0) as i16;
+            // Compensate bias for integer rounding of c so dead/small-scale channels keep exact bias.
+            let bias_adj = ((p.biases_i32[oc] as f64) * (c_exact / (c as f64))).round() as i64;
+            let a = (bias_adj - (in_zp_hw as i64) * (sw as i64)) as i32;
             let a_off = g * 48 + i * 4;
             let c_off = g * 48 + 32 + i * 2;
             b8[a_off..a_off + 4].copy_from_slice(&a.to_le_bytes());
@@ -324,8 +327,10 @@ pub fn pack_biases_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
             let g = oc / 8;
             let i = oc % 8;
             let rel = if !p.wt_scales.is_empty() { p.wt_scales[oc] / max_sc } else { 1.0 };
-            let a = ((p.biases_i32[oc] as i64) - (in_zp_hw as i64) * (sw as i64)) as i32;
-            let c = (16384.0f32 * rel + 0.5f32) as i16;
+            let c_exact = 16384.0f64 * (rel as f64);
+            let c = (c_exact + 0.5).clamp(1.0, 16384.0) as i16;
+            let bias_adj = ((p.biases_i32[oc] as f64) * (c_exact / (c as f64))).round() as i64;
+            let a = (bias_adj - (in_zp_hw as i64) * (sw as i64)) as i32;
             let a_off = g * 64 + i * 4;
             let b_off = g * 64 + 32 + i * 2;
             let c_off = g * 64 + 48 + i * 2;

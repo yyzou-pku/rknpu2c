@@ -12,6 +12,7 @@ use std::collections::HashMap;
 fn nchw_to_nhwc_u32(shape: &[usize]) -> [u32; 4] {
     match shape.len() {
         4 => [shape[0] as u32, shape[2] as u32, shape[3] as u32, shape[1] as u32],
+        3 => [shape[0] as u32, 1, shape[2] as u32, shape[1] as u32],
         2 => [shape[0] as u32, 1, 1, shape[1] as u32],
         1 => [shape[0] as u32, 1, 1, 1],
         _ => [1, 1, 1, 1],
@@ -216,7 +217,7 @@ pub fn lower_graph_to_engine(
                             bias_surface: b_sid,
                             weight_layout,
                             stride: *stride,
-                            padding_same: pads.iter().any(|&p| p != 0),
+                            pads: *pads,
                             is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
@@ -253,7 +254,7 @@ pub fn lower_graph_to_engine(
                             bias_surface: b_sid,
                             weight_layout,
                             stride: *stride,
-                            padding_same: pads.iter().any(|&p| p != 0),
+                            pads: *pads,
                             is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
@@ -307,7 +308,7 @@ pub fn lower_graph_to_engine(
                     ppu: Some(PpuDesc {
                         kernel: *kernel,
                         stride: *stride,
-                        padding_same: pads.iter().any(|&p| p != 0),
+                        pads: *pads,
                         flying_from_dpu: false,
                     }),
                     inputs: vec![x],
@@ -382,7 +383,7 @@ pub fn lower_graph_to_engine(
                         bias_surface: b_sid,
                         weight_layout: WeightLayout::CbufStandard,
                         stride: *stride,
-                        padding_same: pads.iter().any(|&p| p != 0),
+                        pads: *pads,
                         is_deconv: true,
                         depthwise: false,
                         pointwise: false,

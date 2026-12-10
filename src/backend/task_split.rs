@@ -42,35 +42,16 @@ pub fn entries_per_slice(in_w: u32, in_c: u32) -> u32 {
     int_c_entries + frac_c_entries
 }
 
-fn calc_explicit_padding(io: &TensorIoMeta, conv: &ConvDesc, pytorch_pad: bool) -> (u32, u32, u32, u32) {
-    if conv.padding_same && conv.weights_width > 1 {
-        let pad_w = ((io.output_width - 1) * conv.stride_x + conv.weights_width)
-            .saturating_sub(io.input_width);
-        let pad_h = ((io.output_height - 1) * conv.stride_y + conv.weights_height)
-            .saturating_sub(io.input_height);
-        if pytorch_pad {
-            let pl = (pad_w + 1) / 2;
-            let pr = pad_w - pl;
-            let pt = (pad_h + 1) / 2;
-            let pb = pad_h - pt;
-            (pt, pb, pl, pr)
-        } else {
-            let pl = pad_w / 2;
-            let pr = pad_w - pl;
-            let pt = pad_h / 2;
-            let pb = pad_h - pt;
-            (pt, pb, pl, pr)
-        }
-    } else {
-        (0, 0, 0, 0)
-    }
+fn calc_explicit_padding(conv: &ConvDesc) -> (u32, u32, u32, u32) {
+    // ONNX pads order is [pad_top, pad_left, pad_bottom, pad_right];
+    // return (pad_top, pad_bottom, pad_left, pad_right).
+    (conv.pads[0], conv.pads[2], conv.pads[1], conv.pads[3])
 }
 
 pub fn split_tasks_f3(
     io: &TensorIoMeta,
     kind: &ScheduledOpKind,
     target: &TargetSpec,
-    pytorch_pad: bool,
 ) -> Vec<SplitTask> {
     let conv = match kind {
         ScheduledOpKind::Concat(c) => {
@@ -195,7 +176,7 @@ pub fn split_tasks_f3(
         (7, cbuf_banks.saturating_sub(7))
     };
 
-    let (pad_top, pad_bottom, pad_left, pad_right) = calc_explicit_padding(io, conv, pytorch_pad);
+    let (pad_top, pad_bottom, pad_left, pad_right) = calc_explicit_padding(conv);
 
     if is_fc_4x4_rgb(io, conv) {
         let full_oh = io.output_height;
@@ -398,7 +379,7 @@ mod tests {
         let kind = ScheduledOpKind::Conv(ConvDesc {
             is_deconv: false,
             depthwise: false,
-            padding_same: true,
+            pads: [1, 1, 1, 1],
             act: ActKind::None,
             weights_width: 3,
             weights_height: 3,
@@ -416,13 +397,13 @@ mod tests {
         let target = TargetSpec::from_name("rv1126b").unwrap();
 
         let (io_rec, kind_rec) = make_rgb_3x3_s2(48, 320, 24);
-        let tasks_rec = split_tasks_f3(&io_rec, &kind_rec, &target, true);
+        let tasks_rec = split_tasks_f3(&io_rec, &kind_rec, &target);
         assert_eq!(tasks_rec.len(), 1);
         assert_eq!(tasks_rec[0].input_height, 48);
         assert_eq!(tasks_rec[0].output_height, 24);
 
         let (io_det, kind_det) = make_rgb_3x3_s2(640, 640, 24);
-        let tasks_det = split_tasks_f3(&io_det, &kind_det, &target, true);
+        let tasks_det = split_tasks_f3(&io_det, &kind_det, &target);
         assert!(tasks_det.len() > 1);
         assert_eq!(tasks_det[0].output_height, 62);
         assert_eq!(tasks_det[0].input_height, 124);
