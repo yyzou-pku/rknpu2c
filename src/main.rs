@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use crate::backend::emit::emit_rknn_v1004;
 use crate::frontend::onnx::load_onnx_to_graph;
+use crate::frontend::quantize::CalibMethod;
 use crate::ir::schedule::ScheduledProgram;
 use crate::pass::arena_layout::ArenaLayoutPass;
 use crate::pass::buffer_alloc::BufferAliasPass;
@@ -47,6 +48,10 @@ struct Cli {
     #[arg(long)]
     cal: Option<PathBuf>,
 
+    /// Activation calibration method for float ONNX inputs (percentile, kl, minmax)
+    #[arg(long, value_enum, default_value_t = CalibMethod::Percentile)]
+    cal_method: CalibMethod,
+
     /// Save intermediate QDQ ONNX model
     #[arg(long)]
     save_qdq: Option<PathBuf>,
@@ -77,6 +82,7 @@ fn main() -> Result<()> {
     let mut graph = load_onnx_to_graph(
         &cli.input,
         cli.cal.as_deref(),
+        cli.cal_method,
         cli.save_qdq.as_deref(),
         in_shape.as_deref(),
     )?;

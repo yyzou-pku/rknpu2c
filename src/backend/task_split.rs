@@ -372,3 +372,64 @@ pub fn split_tasks_f3(
         pad_right,
     }]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::ActKind;
+
+    fn make_rgb_3x3_s2(h: u32, w: u32, oc: u32) -> (TensorIoMeta, ScheduledOpKind) {
+        let io = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: w,
+            input_height: h,
+            input_channels: 3,
+            output_width: w / 2,
+            output_height: h / 2,
+            output_channels: oc,
+            input_signed: true,
+            output_signed: true,
+            input_scale: 1.0 / 128.0,
+            input_zp: 0,
+            output_scale: 1.0 / 128.0,
+            output_zp: 0,
+        };
+        let kind = ScheduledOpKind::Conv(ConvDesc {
+            is_deconv: false,
+            depthwise: false,
+            padding_same: true,
+            act: ActKind::None,
+            weights_width: 3,
+            weights_height: 3,
+            stride_y: 2,
+            stride_x: 2,
+            weights_scale: 0.01,
+            bn_offset: 0,
+            lut_id: None,
+        });
+        (io, kind)
+    }
+
+    #[test]
+    fn fc_3x3_rgb_splits_640_and_keeps_320_single() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+
+        let (io_rec, kind_rec) = make_rgb_3x3_s2(48, 320, 24);
+        let tasks_rec = split_tasks_f3(&io_rec, &kind_rec, &target, true);
+        assert_eq!(tasks_rec.len(), 1);
+        assert_eq!(tasks_rec[0].input_height, 48);
+        assert_eq!(tasks_rec[0].output_height, 24);
+
+        let (io_det, kind_det) = make_rgb_3x3_s2(640, 640, 24);
+        let tasks_det = split_tasks_f3(&io_det, &kind_det, &target, true);
+        assert!(tasks_det.len() > 1);
+        assert_eq!(tasks_det[0].output_height, 62);
+        assert_eq!(tasks_det[0].input_height, 124);
+        assert_eq!(tasks_det[0].pad_top, 1);
+        assert_eq!(tasks_det[1].input_offset, 123 * 640 * 3);
+        assert_eq!(tasks_det[1].pad_top, 0);
+        let total_orows: u32 = tasks_det.iter().map(|t| t.output_height).sum();
+        assert_eq!(total_orows, 320);
+    }
+}

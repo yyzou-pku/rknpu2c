@@ -6,6 +6,7 @@
 
 use crate::frontend::onnx::proto;
 use anyhow::{anyhow, bail, Context, Result};
+use clap::ValueEnum;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -14,6 +15,17 @@ use tract_onnx::prelude::*;
 
 const HIST_BINS: usize = 2048;
 const PERCENTILE: f64 = 99.99;
+
+/// Activation range calibration algorithm for pure-Rust static PTQ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CalibMethod {
+    /// 2048-bin histogram clipped at 99.99% (matches ORT CalibrationMethod.Percentile).
+    Percentile,
+    /// 2048-bin Entropy / KL-divergence minimization (matches TensorRT / ORT Entropy).
+    Kl,
+    /// Exact observed min/max without tail clipping.
+    Minmax,
+}
 
 // ---------------------------------------------------------------------------
 // Protobuf tensor helpers
@@ -402,10 +414,114 @@ fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) ->
     (rmin.max(min_v), rmax.min(max_v))
 }
 
+/// Compute optimal `[rmin, rmax]` minimizing KL-divergence $D_{KL}(P \| Q)$
+/// between the full 2048-bin distribution and its 255-level INT8 quantized expansion.
+fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
+    if total == 0 || (max_v - min_v).abs() < 1e-12 {
+        return (min_v, max_v);
+    }
+    let n = hist.len();
+    let bin_w = (max_v - min_v) / (n as f32);
+    let zero_bin = (((0.0 - min_v) / bin_w).round() as isize).clamp(0, (n - 1) as isize) as usize;
+    const Q_BINS: usize = 255;
+
+    let kl_for = |lo: usize, hi: usize| -> f64 {
+        let len = hi - lo + 1;
+        if len <= Q_BINS {
+            return 0.0;
+        }
+        // Build reference distribution P with tails folded into boundary bins
+        let mut p = vec![0.0f64; len];
+        let left_tail: u64 = hist[..lo].iter().sum();
+        let right_tail: u64 = hist[hi + 1..].iter().sum();
+        for i in 0..len {
+            p[i] = hist[lo + i] as f64;
+        }
+        p[0] += left_tail as f64;
+        p[len - 1] += right_tail as f64;
+        let sum_p: f64 = p.iter().sum();
+        if sum_p <= 0.0 {
+            return f64::INFINITY;
+        }
+        for v in &mut p {
+            *v /= sum_p;
+        }
+
+        // Quantize P into Q_BINS uniform buckets and expand back over non-zero P bins
+        let mut q = vec![0.0f64; len];
+        let step = (len as f64) / (Q_BINS as f64);
+        for qb in 0..Q_BINS {
+            let s = ((qb as f64) * step).floor() as usize;
+            let e = ((((qb + 1) as f64) * step).floor() as usize).min(len).max(s + 1);
+            let mut mass = 0.0f64;
+            let mut nz = 0usize;
+            for i in s..e {
+                mass += p[i];
+                if p[i] > 0.0 {
+                    nz += 1;
+                }
+            }
+            if nz > 0 {
+                let avg = mass / (nz as f64);
+                for i in s..e {
+                    if p[i] > 0.0 {
+                        q[i] = avg;
+                    }
+                }
+            }
+        }
+        let sum_q: f64 = q.iter().sum();
+        if sum_q <= 0.0 {
+            return f64::INFINITY;
+        }
+        let mut kl = 0.0f64;
+        for i in 0..len {
+            if p[i] > 0.0 && q[i] > 0.0 {
+                kl += p[i] * (p[i] / (q[i] / sum_q)).ln();
+            }
+        }
+        kl
+    };
+
+    let mut best_kl = f64::INFINITY;
+    let mut best = (0usize, n - 1);
+
+    // Search shrinking radius `r_bins` around zero_bin (matching TensorRT/ORT symmetric
+    // magnitude clipping: when the negative side is small, `lo` stays at 0 while the
+    // positive outlier tail is clipped cleanly).
+    let max_r = zero_bin.max((n - 1).saturating_sub(zero_bin));
+    let mut fracs: Vec<f64> = (0..=48).map(|i| 1.0 - (i as f64) * (0.9 / 48.0)).collect();
+    for &f in &[0.08, 0.06, 0.04, 0.03, 0.02, 0.015, 0.01] {
+        fracs.push(f);
+    }
+    for frac in fracs {
+        let r_bins = ((max_r as f64) * frac).round() as usize;
+        let lo = zero_bin.saturating_sub(r_bins);
+        let hi = (zero_bin + r_bins).min(n - 1);
+        if hi <= lo {
+            continue;
+        }
+        let kept: u64 = hist[lo..=hi].iter().sum();
+        if (kept as f64) < 0.99 * (total as f64) {
+            continue;
+        }
+        let kl = kl_for(lo, hi);
+        if kl < best_kl {
+            best_kl = kl;
+            best = (lo, hi);
+        }
+    }
+
+    let rmin = min_v + (best.0 as f32) * bin_w;
+    let rmax = min_v + ((best.1 + 1) as f32) * bin_w;
+    (rmin.max(min_v), rmax.min(max_v))
+}
+
 fn calibrate_with_tract(
     model_proto: &proto::ModelProto,
     in_shape: &[usize],
     samples: &[Vec<f32>],
+    method: CalibMethod,
 ) -> Result<CalibResult> {
     let bytes = model_proto.encode_to_vec();
     let mut inf_model = tract_onnx::onnx()
@@ -492,28 +608,34 @@ fn calibrate_with_tract(
         }
     }
 
-    // Pass 2: exact 2048-bin histogram per tensor for 99.99% percentile range
-    let mut hists = vec![vec![0u64; HIST_BINS]; n_taps];
+    // Pass 2: exact 2048-bin histogram per tensor (skipped for Minmax)
+    let mut hists = if method == CalibMethod::Minmax {
+        Vec::new()
+    } else {
+        vec![vec![0u64; HIST_BINS]; n_taps]
+    };
     let mut counts = vec![0u64; n_taps];
-    for sample in samples {
-        let t = Tensor::from_shape(in_shape, sample)?;
-        let outs = runnable
-            .run(tvec!(t.into()))
-            .context("tract-onnx calibration pass 2 failed")?;
-        for (i, tv) in outs.iter().enumerate() {
-            let (lo, hi) = (mins[i], maxs[i]);
-            let span = hi - lo;
-            if !span.is_finite() || span <= 1e-12 {
-                continue;
-            }
-            let inv = (HIST_BINS as f32) / span;
-            if let Ok(view) = tv.to_plain_array_view::<f32>() {
-                let h = &mut hists[i];
-                for &v in view.iter() {
-                    if v.is_finite() {
-                        let b = (((v - lo) * inv) as usize).min(HIST_BINS - 1);
-                        h[b] += 1;
-                        counts[i] += 1;
+    if method != CalibMethod::Minmax {
+        for sample in samples {
+            let t = Tensor::from_shape(in_shape, sample)?;
+            let outs = runnable
+                .run(tvec!(t.into()))
+                .context("tract-onnx calibration pass 2 failed")?;
+            for (i, tv) in outs.iter().enumerate() {
+                let (lo, hi) = (mins[i], maxs[i]);
+                let span = hi - lo;
+                if !span.is_finite() || span <= 1e-12 {
+                    continue;
+                }
+                let inv = (HIST_BINS as f32) / span;
+                if let Ok(view) = tv.to_plain_array_view::<f32>() {
+                    let h = &mut hists[i];
+                    for &v in view.iter() {
+                        if v.is_finite() {
+                            let b = (((v - lo) * inv) as usize).min(HIST_BINS - 1);
+                            h[b] += 1;
+                            counts[i] += 1;
+                        }
                     }
                 }
             }
@@ -523,7 +645,13 @@ fn calibrate_with_tract(
     let mut ranges = HashMap::with_capacity(n_taps);
     for i in 0..n_taps {
         if mins[i].is_finite() && maxs[i].is_finite() {
-            let (rmin, rmax) = compute_percentile_range(mins[i], maxs[i], &hists[i], counts[i]);
+            let (rmin, rmax) = match method {
+                CalibMethod::Minmax => (mins[i], maxs[i]),
+                CalibMethod::Percentile => {
+                    compute_percentile_range(mins[i], maxs[i], &hists[i], counts[i])
+                }
+                CalibMethod::Kl => compute_kl_range(mins[i], maxs[i], &hists[i], counts[i]),
+            };
             ranges.insert(tap_names[i].clone(), (rmin, rmax));
         }
     }
@@ -817,13 +945,14 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
 pub fn quantize_float_onnx(
     mut model: proto::ModelProto,
     cal_npy: Option<&Path>,
+    cal_method: CalibMethod,
     in_shape: &[usize],
     override_shape: Option<&[usize]>,
     save_qdq: Option<&Path>,
 ) -> Result<proto::ModelProto> {
     prepare_static_onnx(&mut model, override_shape)?;
     let samples = load_calibration_samples(cal_npy, in_shape)?;
-    let calib = calibrate_with_tract(&model, in_shape, &samples)?;
+    let calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
     let qdq_model = build_qdq_model(model, calib)?;
 
     if let Some(p) = save_qdq {
@@ -832,4 +961,113 @@ pub fn quantize_float_onnx(
             .with_context(|| format!("Failed to save QDQ ONNX to {}", p.display()))?;
     }
     Ok(qdq_model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npy_v1_roundtrip_parse() {
+        let vals = [1.25f32, -2.5, 0.0, 42.0];
+        let hdr_str = "{'descr': '<f4', 'fortran_order': False, 'shape': (1, 1, 2, 2), }";
+        let pad_len = (16 - ((10 + hdr_str.len() + 1) % 16)) % 16;
+        let mut hdr = hdr_str.as_bytes().to_vec();
+        hdr.extend(std::iter::repeat(b' ').take(pad_len));
+        hdr.push(b'\n');
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x93NUMPY\x01\x00");
+        buf.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&hdr);
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let p = std::env::temp_dir().join(format!("rknpu2c_test_{}.npy", std::process::id()));
+        std::fs::write(&p, &buf).unwrap();
+        let (shape, data) = load_npy_f32(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        assert_eq!(shape, vec![1, 1, 2, 2]);
+        assert_eq!(data, vals);
+    }
+
+    #[test]
+    fn prepare_folds_conv_bn_and_identity() {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 1, 4, 4], 1));
+        g.output.push(make_value_info("y".into(), &[1, 2, 4, 4], 1));
+        g.initializer.push(make_f32_tensor("w".into(), vec![2, 1, 1, 1], &[2.0, -3.0]));
+        g.initializer.push(make_f32_tensor("b".into(), vec![2], &[1.0, 2.0]));
+        g.initializer.push(make_f32_tensor("gamma".into(), vec![2], &[4.0, 0.5]));
+        g.initializer.push(make_f32_tensor("beta".into(), vec![2], &[0.25, -0.5]));
+        g.initializer.push(make_f32_tensor("mean".into(), vec![2], &[0.5, 1.0]));
+        // var = [4.0, 16.0], eps = 0 -> sqrt(var) = [2.0, 4.0], scale = [2.0, 0.125]
+        g.initializer.push(make_f32_tensor("var".into(), vec![2], &[4.0, 16.0]));
+
+        g.node.push(proto::NodeProto {
+            input: vec!["x".into()],
+            output: vec!["x_id".into()],
+            op_type: Some("Identity".into()),
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            name: Some("conv0".into()),
+            input: vec!["x_id".into(), "w".into(), "b".into()],
+            output: vec!["c_out".into()],
+            op_type: Some("Conv".into()),
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            input: vec!["c_out".into(), "gamma".into(), "beta".into(), "mean".into(), "var".into()],
+            output: vec!["y".into()],
+            op_type: Some("BatchNormalization".into()),
+            attribute: vec![proto::AttributeProto {
+                name: Some("epsilon".into()),
+                f: Some(0.0),
+                r#type: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(g),
+            ..Default::default()
+        };
+        prepare_static_onnx(&mut model, None).unwrap();
+
+        let g = model.graph.as_ref().unwrap();
+        assert_eq!(g.node.len(), 1);
+        assert_eq!(g.node[0].op_type(), "Conv");
+        assert_eq!(g.node[0].input[0], "x");
+        assert_eq!(g.node[0].output[0], "y");
+
+        let w_folded = extract_f32(g.initializer.iter().find(|t| t.name() == "w_bnf").unwrap());
+        let b_folded = extract_f32(g.initializer.iter().find(|t| t.name() == "conv0_bnf_b").unwrap());
+        assert!((w_folded[0] - 4.0).abs() < 1e-5);
+        assert!((w_folded[1] - (-0.375)).abs() < 1e-5);
+        assert!((b_folded[0] - 1.25).abs() < 1e-5);
+        assert!((b_folded[1] - (-0.375)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn kl_and_percentile_clip_outliers() {
+        // Bell-shaped distribution in bins 0..80 (~[-1.0, +3.0]), plus 1 extreme outlier at +100.0
+        let min_v = -1.0f32;
+        let max_v = 100.0f32;
+        let mut hist = vec![0u64; HIST_BINS];
+        for b in 0..80 {
+            let d = (b as f64 - 40.0) / 15.0;
+            hist[b] = (5000.0 * (-0.5 * d * d).exp()).round() as u64;
+        }
+        hist[HIST_BINS - 1] = 1;
+        let total: u64 = hist.iter().sum();
+
+        let (_, p_hi) = compute_percentile_range(min_v, max_v, &hist, total);
+        let (_, kl_hi) = compute_kl_range(min_v, max_v, &hist, total);
+        assert!(p_hi < 5.0, "Percentile failed to clip outlier: p_hi={p_hi}");
+        assert!(kl_hi < 15.0, "KL failed to clip outlier: kl_hi={kl_hi}");
+    }
 }

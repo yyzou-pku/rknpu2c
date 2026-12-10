@@ -1,6 +1,6 @@
 //! Pure Rust QDQ ONNX loader using `prost`-generated protobuf types.
 
-use crate::frontend::quantize::quantize_float_onnx;
+use crate::frontend::quantize::{quantize_float_onnx, CalibMethod};
 use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
 use anyhow::{anyhow, bail, Context, Result};
 use prost::Message;
@@ -137,6 +137,7 @@ fn vi_shape(vi: &proto::ValueInfoProto) -> Option<Vec<usize>> {
 pub fn load_onnx_to_graph(
     in_path: &Path,
     cal_npy: Option<&Path>,
+    cal_method: CalibMethod,
     save_qdq: Option<&Path>,
     override_shape: Option<&[usize]>,
 ) -> Result<Graph> {
@@ -149,7 +150,7 @@ pub fn load_onnx_to_graph(
             .map(|s| s.to_vec())
             .or_else(|| vi_shape(in_vi))
             .unwrap_or_else(|| vec![1, 1, 128, 128]);
-        model = quantize_float_onnx(model, cal_npy, &in_shape, override_shape, save_qdq)?;
+        model = quantize_float_onnx(model, cal_npy, cal_method, &in_shape, override_shape, save_qdq)?;
     }
 
     let og = model.graph.as_ref().ok_or_else(|| anyhow!("ONNX model has no graph"))?;
