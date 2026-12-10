@@ -868,17 +868,51 @@ fn calibrate_with_tract(
         .model_for_read(&mut Cursor::new(&bytes))
         .context("tract-onnx failed to parse preprocessed ONNX model")?;
 
-    let i64_shape: Vec<usize> = in_shape.to_vec();
-    inf_model
-        .set_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), &i64_shape))
-        .context("tract-onnx failed to set input fact")?;
+    let g = model_proto.graph.as_ref().unwrap();
+    let extract_vi_spec = |vi: &proto::ValueInfoProto, fallback_shape: Option<&[usize]>| -> (Vec<usize>, i32) {
+        let mut elem_type = 1i32;
+        let mut dims = Vec::new();
+        if let Some(ty) = &vi.r#type {
+            if let Some(proto::type_proto::Value::TensorType(tt)) = &ty.value {
+                elem_type = tt.elem_type.unwrap_or(1);
+                if let Some(sh) = &tt.shape {
+                    for d in &sh.dim {
+                        match &d.value {
+                            Some(proto::tensor_shape_proto::dimension::Value::DimValue(v)) if *v > 0 => {
+                                dims.push(*v as usize);
+                            }
+                            _ => dims.push(1),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fb) = fallback_shape {
+            dims = fb.to_vec();
+        }
+        (dims, elem_type)
+    };
+    let mut input_specs: Vec<(String, Vec<usize>, i32)> = Vec::with_capacity(g.input.len());
+    for (idx, vi) in g.input.iter().enumerate() {
+        let fb = if idx == 0 { Some(in_shape) } else { None };
+        let (dims, et) = extract_vi_spec(vi, fb);
+        let dt = match et {
+            7 => i64::datum_type(),
+            6 => i32::datum_type(),
+            9 => bool::datum_type(),
+            _ => f32::datum_type(),
+        };
+        inf_model
+            .set_input_fact(idx, InferenceFact::dt_shape(dt, &dims))
+            .with_context(|| format!("tract-onnx failed to set input fact {idx} ({})", vi.name()))?;
+        input_specs.push((vi.name().to_string(), dims, et));
+    }
 
     let mut typed = inf_model
         .into_typed()
         .context("tract-onnx failed static shape/type inference")?;
 
     // Collect every known ONNX tensor name in the graph so we only tap real activations.
-    let g = model_proto.graph.as_ref().unwrap();
     let mut known_tensors: HashSet<String> = HashSet::new();
     for vi in &g.input {
         known_tensors.insert(vi.name().to_string());
@@ -929,12 +963,59 @@ fn calibrate_with_tract(
     let mut mins = vec![f32::INFINITY; n_taps];
     let mut maxs = vec![f32::NEG_INFINITY; n_taps];
 
+    let build_run_inputs = |sample_idx: usize, sample0: &[f32]| -> Result<TVec<TValue>> {
+        let mut tvs: TVec<TValue> = tvec!();
+        for (idx, (name, dims, et)) in input_specs.iter().enumerate() {
+            let numel: usize = dims.iter().product::<usize>().max(1);
+            if idx == 0 && *et == 1 {
+                let t = Tensor::from_shape(dims, sample0)
+                    .context("Failed to build calibration input tensor 0")?;
+                tvs.push(t.into());
+            } else {
+                let mut state: u64 = 0x9e37_79b9_7f4a_7c15u64
+                    .wrapping_add((idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                    .wrapping_add((sample_idx as u64 + 1).wrapping_mul(0x94d0_49bb_1331_11eb));
+                let mut next_u64 = || -> u64 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state
+                };
+                match *et {
+                    7 => {
+                        let data: Vec<i64> = (0..numel).map(|_| (next_u64() % 16) as i64).collect();
+                        tvs.push(Tensor::from_shape(dims, &data)?.into());
+                    }
+                    6 => {
+                        let data: Vec<i32> = (0..numel).map(|_| (next_u64() % 16) as i32).collect();
+                        tvs.push(Tensor::from_shape(dims, &data)?.into());
+                    }
+                    9 => {
+                        let data: Vec<bool> = vec![false; numel];
+                        tvs.push(Tensor::from_shape(dims, &data)?.into());
+                    }
+                    _ => {
+                        let is_mask = name.to_ascii_lowercase().contains("mask");
+                        let data: Vec<f32> = if is_mask {
+                            vec![0.0f32; numel]
+                        } else {
+                            (0..numel)
+                                .map(|_| ((next_u64() & 0xffff) as f32 / 32767.5) - 1.0)
+                                .collect()
+                        };
+                        tvs.push(Tensor::from_shape(dims, &data)?.into());
+                    }
+                }
+            }
+        }
+        Ok(tvs)
+    };
+
     // Pass 1: exact global min/max per activation tensor across all calibration samples
-    for sample in samples {
-        let t = Tensor::from_shape(in_shape, sample)
-            .context("Failed to build calibration input tensor")?;
+    for (si, sample) in samples.iter().enumerate() {
+        let tvs = build_run_inputs(si, sample)?;
         let outs = runnable
-            .run(tvec!(t.into()))
+            .run(tvs)
             .context("tract-onnx calibration pass 1 failed")?;
         for (i, tv) in outs.iter().enumerate() {
             if let Ok(view) = tv.to_plain_array_view::<f32>() {
@@ -956,10 +1037,10 @@ fn calibrate_with_tract(
     };
     let mut counts = vec![0u64; n_taps];
     if method != CalibMethod::Minmax {
-        for sample in samples {
-            let t = Tensor::from_shape(in_shape, sample)?;
+        for (si, sample) in samples.iter().enumerate() {
+            let tvs = build_run_inputs(si, sample)?;
             let outs = runnable
-                .run(tvec!(t.into()))
+                .run(tvs)
                 .context("tract-onnx calibration pass 2 failed")?;
             for (i, tv) in outs.iter().enumerate() {
                 let (lo, hi) = (mins[i], maxs[i]);
@@ -1225,7 +1306,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         // so CNA 1x1 dynamic MatMul has zero input/weight zero-point correction terms.
         let mut sym_roots: Vec<String> = Vec::new();
         for node in &g.node {
-            if node.op_type() == "MatMul"
+            if (node.op_type() == "MatMul" || node.op_type() == "Einsum")
                 && node.input.len() >= 2
                 && !init_map.contains_key(&node.input[0])
                 && !init_map.contains_key(&node.input[1])
@@ -1238,7 +1319,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                             let pn = &g.node[pi];
                             if matches!(
                                 pn.op_type(),
-                                "Transpose" | "Reshape" | "Split" | "Slice" | "Flatten" | "Squeeze" | "Unsqueeze"
+                                "Transpose" | "Reshape" | "Split" | "Slice" | "Flatten" | "Squeeze" | "Unsqueeze" | "Cast"
                             ) {
                                 cur = pn.input.first().map(|s| s.as_str()).unwrap_or("");
                                 continue;

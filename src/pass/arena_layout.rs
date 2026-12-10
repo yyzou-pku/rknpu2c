@@ -80,12 +80,40 @@ impl SchedulePass for ArenaLayoutPass {
         }
         prog.misc_size = align_up(misc_cursor as usize, ALIGN_ARENA) as u32;
 
-        // 3. Weights arena
+        // 3. Weights arena (64-byte aligned per op, deduplicating identical constant blobs
+        // such as shared 64 KB BlockTranspose4x4 permutation tables and broadcast weights).
         let mut wt_cursor: u32 = 0;
-        for op in &mut prog.ops {
-            if let Some(wm) = &op.packed.weights {
-                op.packed.weight_arena_off = prog.regcmd_size + prog.misc_size + wt_cursor;
-                wt_cursor += align_up(wm.len(), ALIGN_ARENA) as u32;
+        let mut wt_dedup: std::collections::HashMap<u64, Vec<(usize, u32)>> =
+            std::collections::HashMap::new();
+        for op_i in 0..prog.ops.len() {
+            let found = if let Some(wm) = prog.ops[op_i].packed.weights.as_ref() {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in wm.iter() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                let mut reused_off = None;
+                if let Some(bucket) = wt_dedup.get(&h) {
+                    for &(prev_i, prev_off) in bucket {
+                        if prog.ops[prev_i].packed.weights.as_deref() == Some(wm.as_slice()) {
+                            reused_off = Some(prev_off);
+                            break;
+                        }
+                    }
+                }
+                Some((h, wm.len(), reused_off))
+            } else {
+                None
+            };
+            if let Some((h, wm_len, reused_off)) = found {
+                if let Some(off) = reused_off {
+                    prog.ops[op_i].packed.weight_arena_off = off;
+                } else {
+                    let off = prog.regcmd_size + prog.misc_size + wt_cursor;
+                    prog.ops[op_i].packed.weight_arena_off = off;
+                    wt_dedup.entry(h).or_default().push((op_i, off));
+                    wt_cursor += align_up(wm_len, ALIGN_ARENA) as u32;
+                }
             }
         }
         prog.weight_size = align_up(wt_cursor as usize, ALIGN_ARENA) as u32;

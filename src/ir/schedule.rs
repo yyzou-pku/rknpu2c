@@ -67,7 +67,8 @@ pub struct EwDesc {
 pub struct PoolDesc {
     pub kw: u32,
     pub kh: u32,
-    pub stride: u32,
+    pub stride_y: u32,
+    pub stride_x: u32,
     pub pad_top: u32,
     pub pad_bottom: u32,
     pub pad_left: u32,
@@ -580,14 +581,16 @@ fn lower_engine_node(
         let io = surface_io_meta(eng, node.inputs[0].0, node.outputs[0].0);
         let pool_kh = ppu.kernel[0];
         let pool_kw = ppu.kernel[1];
-        let pool_stride = ppu.stride[1];
+        let pool_sy = ppu.stride[0];
+        let pool_sx = ppu.stride[1];
         let [pad_t, pad_l, pad_b, pad_r] = ppu.pads;
         return Ok(ScheduledOp::new(
             io,
             ScheduledOpKind::MaxPool(PoolDesc {
                 kw: pool_kw,
                 kh: pool_kh,
-                stride: pool_stride,
+                stride_y: pool_sy,
+                stride_x: pool_sx,
                 pad_top: pad_t,
                 pad_bottom: pad_b,
                 pad_left: pad_l,

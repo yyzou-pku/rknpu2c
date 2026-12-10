@@ -133,19 +133,21 @@ pub fn split_tasks_f3(
             let full_ow = io.output_width;
             let kw = if pool.kw > 0 { pool.kw } else { 5 };
             let kh = if pool.kh > 0 { pool.kh } else { 5 };
-            let st = if pool.stride > 0 { pool.stride } else { 1 };
-            // RV1126B PPU line buffer holds fewer horizontal pixels for tall kernels (kh >= 5 -> max_iw <= 14, matching RK's ow=10 for W=20 k=5).
-            let max_iw = if kh >= 5 { 14 } else { 64 };
-            let max_ow = if max_iw >= kw { (max_iw - kw) / st + 1 } else { 1 };
+            let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
+            // RV1126B (F3) PPU performs horizontal pooling first and buffers (kh - 1) rows of
+            // horizontally-reduced output atoms in a 64-entry on-chip line buffer:
+            //   ow * (kh - 1) <= 64  =>  kh=2: max_ow=64, kh=3: max_ow=32, kh=5: max_ow=16.
+            let buffered_rows = kh.saturating_sub(1).max(1);
+            let max_ow = (64 / buffered_rows).max(1);
             let mut tasks = Vec::new();
             let mut x0 = 0u32;
             while x0 < full_ow {
                 let ow = max_ow.min(full_ow - x0);
                 let pad_l = if x0 == 0 { pool.pad_left } else { 0 };
                 let pad_r = if x0 + ow >= full_ow { pool.pad_right } else { 0 };
-                let raw_x0 = (x0 * st) as i32 - pool.pad_left as i32;
+                let raw_x0 = (x0 * sx) as i32 - pool.pad_left as i32;
                 let in_x0 = raw_x0.max(0) as u32;
-                let raw_x1 = ((x0 + ow - 1) * st + kw) as i32 - pool.pad_left as i32;
+                let raw_x1 = ((x0 + ow - 1) * sx + kw) as i32 - pool.pad_left as i32;
                 let in_x1 = full_iw.min(raw_x1.max(1) as u32);
                 let iw = in_x1 - in_x0;
                 tasks.push(SplitTask {
@@ -198,10 +200,10 @@ pub fn split_tasks_f3(
                     cbuf_reuse_row: 0,
                     input_banks: data_banks,
                     weights_banks: wt_banks,
-                    pad_top: 1,
-                    pad_bottom: 1,
-                    pad_left: 1,
-                    pad_right: 1,
+                    pad_top: (c.weights_height - 1).saturating_sub(c.pads[0]),
+                    pad_bottom: (c.weights_height - 1).saturating_sub(c.pads[2]),
+                    pad_left: (c.weights_width - 1).saturating_sub(c.pads[1]),
+                    pad_right: (c.weights_width - 1).saturating_sub(c.pads[3]),
                 });
                 in_start += win_irows;
             }

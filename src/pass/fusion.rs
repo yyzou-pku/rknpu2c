@@ -66,6 +66,8 @@ impl GraphPass for ActivationFusionPass {
             let fused_act = match graph.node(uid).op {
                 GraphOp::Relu => Some(ActKind::Relu),
                 GraphOp::Gelu if is_conv_none => Some(ActKind::Gelu),
+                GraphOp::Tanh if is_conv_none => Some(ActKind::Tanh),
+                GraphOp::UnaryAct { act } if is_conv_none => Some(act),
                 GraphOp::HardSigmoid { alpha, beta } if is_conv_none => {
                     Some(ActKind::hard_sigmoid(alpha, beta))
                 }

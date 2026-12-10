@@ -13,19 +13,29 @@ use std::collections::HashMap;
 /// `H <= 8192`, `W <= 8192` (and preferring `W <= 256` for CBUF row-tiling efficiency).
 /// In NC1HWC2, `[1, C, H, W]` and `[1, C, 1, H*W]` have identical memory layout `[C1, H*W, 16]`.
 pub fn factor_spatial_len(l: usize) -> (u32, u32) {
-    if l <= 256 {
+    if l <= 32 {
         return (1, l.max(1) as u32);
     }
-    // Prefer largest width <= 256 that divides l with h <= 8192 (e.g. 8400 -> 42 x 200).
-    for w in (1..=256).rev() {
+    // RV1126B CNA tiles strictly along H (rows), never along W. Keep W <= 32 so even
+    // wide Transformer MLP layers (IC = 2048..4096) never overflow a single CBUF row!
+    // Examples: 1000 -> 40x25, 400 -> 20x20, 8400 -> 280x30, 4200 -> 140x30, 256 -> 8x32.
+    for w in (1..=32).rev() {
         if l % w == 0 {
             let h = l / w;
-            if h <= 8192 {
+            if h <= 4096 {
                 return (h as u32, w as u32);
             }
         }
     }
-    // Fallback: largest divisor <= 8192 with h <= 8192.
+    for w in (33..=256).rev() {
+        if l % w == 0 {
+            let h = l / w;
+            if h <= 4096 {
+                return (h as u32, w as u32);
+            }
+        }
+    }
+    // Fallback: balanced divisor with h, w <= 8192.
     let mut best = (1usize, l);
     let mut best_max = l;
     let mut w = 2usize;

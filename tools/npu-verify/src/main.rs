@@ -52,9 +52,9 @@ enum Command {
         #[arg(long, default_value = "zeros")]
         input: String,
 
-        /// Optional golden `.f32` (flat NCHW f32) reference output for accuracy metrics
+        /// Optional golden `.f32` (flat NCHW f32) reference output(s) (comma-separated for multi-output models)
         #[arg(long)]
-        ref_f32: Option<PathBuf>,
+        ref_f32: Option<String>,
 
         /// Optional path to dump unpacked output as flat NCHW `.f32`
         #[arg(long)]
@@ -271,7 +271,7 @@ mod linux_exec {
     pub fn cmd_run(
         model_path: &Path,
         input: &str,
-        ref_f32: Option<&Path>,
+        ref_f32: Option<&str>,
         dump_out: Option<&Path>,
         dump_raw_out: Option<&Path>,
         warmup: usize,
@@ -286,25 +286,39 @@ mod linux_exec {
             .with_context(|| format!("read {}", model_path.display()))?;
         let mut loaded = rt.load(&bytes)?;
 
-        let in_spec = binding_to_spec(&loaded.inputs()[0]);
-        let out_spec = binding_to_spec(&loaded.outputs()[0]);
+        let n_in = loaded.inputs().len();
+        let n_out = loaded.outputs().len();
+        let in_specs: Vec<TensorSpec> = (0..n_in)
+            .map(|i| binding_to_spec(&loaded.inputs()[i]))
+            .collect();
+        let out_specs: Vec<TensorSpec> = (0..n_out)
+            .map(|i| binding_to_spec(&loaded.outputs()[i]))
+            .collect();
 
-        // Populate input buffer
-        {
+        // Populate all input buffers (comma-separated list or single value applied to all inputs)
+        let in_parts: Vec<&str> = input.split(',').collect();
+        for i in 0..n_in {
+            let src = if i < in_parts.len() {
+                in_parts[i]
+            } else if in_parts.len() == 1 {
+                in_parts[0]
+            } else {
+                "zeros"
+            };
             let mut dst = loaded
-                .input_native_mut(0)
-                .ok_or_else(|| anyhow::anyhow!("model has no input 0"))?;
+                .input_native_mut(i)
+                .ok_or_else(|| anyhow::anyhow!("model has no input {i}"))?;
             let slice = dst.as_mut_slice();
-            match input {
+            match src {
                 "zeros" => slice.fill(0),
                 "ones" => {
-                    let vals = vec![1.0f32; in_spec.logical_elems()];
-                    pack_nchw_f32_to_native(&vals, &in_spec, slice)?;
+                    let vals = vec![1.0f32; in_specs[i].logical_elems()];
+                    pack_nchw_f32_to_native(&vals, &in_specs[i], slice)?;
                 }
                 "ramp" => {
-                    let n = in_spec.logical_elems().max(1);
-                    let vals: Vec<f32> = (0..n).map(|i| (i as f32 / n as f32) * 2.0 - 1.0).collect();
-                    pack_nchw_f32_to_native(&vals, &in_spec, slice)?;
+                    let n = in_specs[i].logical_elems().max(1);
+                    let vals: Vec<f32> = (0..n).map(|k| (k as f32 / n as f32) * 2.0 - 1.0).collect();
+                    pack_nchw_f32_to_native(&vals, &in_specs[i], slice)?;
                 }
                 path_str => {
                     let p = Path::new(path_str);
@@ -322,7 +336,7 @@ mod linux_exec {
                         slice.copy_from_slice(&raw);
                     } else {
                         let vals = read_f32_file(p)?;
-                        pack_nchw_f32_to_native(&vals, &in_spec, slice)?;
+                        pack_nchw_f32_to_native(&vals, &in_specs[i], slice)?;
                     }
                 }
             }
@@ -342,35 +356,47 @@ mod linux_exec {
         }
         let stats = summarize_latency(&wall_ms, &hw_us);
 
-        let raw_out: Vec<u8> = {
-            let guard = loaded
-                .output_native(0)
-                .ok_or_else(|| anyhow::anyhow!("model has no output 0"))?;
-            guard.to_vec()
-        };
-        let out_f32 = unpack_native_to_nchw_f32(&raw_out, &out_spec)?;
+        let mut raw_outs: Vec<Vec<u8>> = Vec::with_capacity(n_out);
+        let mut out_f32s: Vec<Vec<f32>> = Vec::with_capacity(n_out);
+        for i in 0..n_out {
+            let raw = loaded
+                .output_native(i)
+                .ok_or_else(|| anyhow::anyhow!("model has no output {i}"))?
+                .to_vec();
+            let f32v = unpack_native_to_nchw_f32(&raw, &out_specs[i])?;
+            raw_outs.push(raw);
+            out_f32s.push(f32v);
+        }
 
         if let Some(p) = dump_raw_out {
-            std::fs::write(p, &raw_out)?;
+            if let Some(raw0) = raw_outs.first() {
+                std::fs::write(p, raw0)?;
+            }
         }
         if let Some(p) = dump_out {
-            write_f32_file(p, &out_f32)?;
+            if let Some(out0) = out_f32s.first() {
+                write_f32_file(p, out0)?;
+            }
         }
 
-        let min_v = out_f32.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_v = out_f32.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mean_v = out_f32.iter().map(|&x| x as f64).sum::<f64>() / out_f32.len().max(1) as f64;
         let overhead_us = (stats.wall_med_ms * 1000.0 - stats.hw_med_us).max(0.0);
 
         println!("Model: {} (driver={drv_ver:#x}, tasks={})", model_path.display(), loaded.task_count());
-        println!(
-            "  IN : dtype={:?} fmt={:?} logical={:?} phys={:?} bytes={}",
-            in_spec.data_type, in_spec.format, in_spec.logical_shape, in_spec.physical_shape, in_spec.byte_size
-        );
-        println!(
-            "  OUT: dtype={:?} fmt={:?} logical={:?} phys={:?} bytes={}  min={min_v:.4} max={max_v:.4} mean={mean_v:.4}",
-            out_spec.data_type, out_spec.format, out_spec.logical_shape, out_spec.physical_shape, out_spec.byte_size
-        );
+        for (i, spec) in in_specs.iter().enumerate() {
+            println!(
+                "  IN[{i}] : dtype={:?} fmt={:?} logical={:?} phys={:?} bytes={}",
+                spec.data_type, spec.format, spec.logical_shape, spec.physical_shape, spec.byte_size
+            );
+        }
+        for (i, (spec, vals)) in out_specs.iter().zip(out_f32s.iter()).enumerate() {
+            let min_v = vals.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mean_v = vals.iter().map(|&x| x as f64).sum::<f64>() / vals.len().max(1) as f64;
+            println!(
+                "  OUT[{i}]: dtype={:?} fmt={:?} logical={:?} phys={:?} bytes={}  min={min_v:.4} max={max_v:.4} mean={mean_v:.4}",
+                spec.data_type, spec.format, spec.logical_shape, spec.physical_shape, spec.byte_size
+            );
+        }
         println!(
             "  PERF ({} iters, {} warmup): hw_us min={:.1} med={:.1} p95={:.1} avg={:.1} | wall_ms min={:.3} med={:.3} p95={:.3} | submit_overhead_med={:.1}us",
             stats.iters, warmup,
@@ -378,18 +404,24 @@ mod linux_exec {
             stats.wall_min_ms, stats.wall_med_ms, stats.wall_p95_ms, overhead_us
         );
 
-        if let Some(ref_path) = ref_f32 {
-            let ref_vals = read_f32_file(ref_path)?;
-            let m = compute_metrics(&out_f32, &ref_vals)?;
-            println!(
-                "  REF  ({}): cos={:.6} r={:.6} mae={:.6} rmse={:.6} max_abs={:.6}",
-                ref_path.display(),
-                m.cos,
-                m.pearson_r,
-                m.mae,
-                m.rmse,
-                m.max_abs
-            );
+        if let Some(ref_arg) = ref_f32 {
+            for (i, ref_str) in ref_arg.split(',').enumerate() {
+                if ref_str.is_empty() || i >= out_f32s.len() {
+                    continue;
+                }
+                let ref_path = Path::new(ref_str);
+                let ref_vals = read_f32_file(ref_path)?;
+                let m = compute_metrics(&out_f32s[i], &ref_vals)?;
+                println!(
+                    "  REF[{i}] ({}): cos={:.6} r={:.6} mae={:.6} rmse={:.6} max_abs={:.6}",
+                    ref_path.display(),
+                    m.cos,
+                    m.pearson_r,
+                    m.mae,
+                    m.rmse,
+                    m.max_abs
+                );
+            }
         }
 
         if profile_ops {

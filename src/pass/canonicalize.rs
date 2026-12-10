@@ -1033,9 +1033,25 @@ impl GraphPass for CanonicalizePass {
                         };
 
                         let groups = k_dim.div_ceil(16).max(1);
-                        let mut acc_tid = y_tid;
+                        let (y_sc, y_zp) = match &y_quant {
+                            QuantParam::PerTensor { scale, zp } => (*scale, *zp),
+                            _ => (1.0, 0),
+                        };
+                        let leaf_div = if groups >= 4 {
+                            (groups as f32).sqrt().min(4.0)
+                        } else {
+                            1.0
+                        };
+                        let leaf_quant = if groups == 1 {
+                            y_quant.clone()
+                        } else {
+                            QuantParam::PerTensor {
+                                scale: (y_sc / leaf_div).max(1e-7),
+                                zp: if leaf_div > 1.0 { 0 } else { y_zp },
+                            }
+                        };
+                        let mut level = Vec::with_capacity(groups);
                         for g in 0..groups {
-                            let is_last = g + 1 == groups;
                             let conv_out = if groups == 1 {
                                 y_tid
                             } else {
@@ -1043,7 +1059,7 @@ impl GraphPass for CanonicalizePass {
                                     format!("{}_mm_g{g}", n.name),
                                     y_sh.clone(),
                                     y_dtype,
-                                    y_quant.clone(),
+                                    leaf_quant.clone(),
                                     TensorRole::Intermediate,
                                     None,
                                 )
@@ -1061,31 +1077,54 @@ impl GraphPass for CanonicalizePass {
                                 outputs: vec![conv_out],
                                 dead: false,
                             });
-                            if g == 0 {
-                                acc_tid = conv_out;
-                            } else {
-                                let sum_out = if is_last {
-                                    y_tid
+                            level.push((conv_out, 1usize));
+                        }
+                        let mut add_idx = 0usize;
+                        while level.len() > 1 {
+                            let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
+                            let mut i = 0;
+                            while i < level.len() {
+                                if i + 1 < level.len() {
+                                    let (a_t, a_w) = level[i];
+                                    let (b_t, b_w) = level[i + 1];
+                                    let comb_w = a_w + b_w;
+                                    let is_root = level.len() == 2;
+                                    let sum_out = if is_root {
+                                        y_tid
+                                    } else {
+                                        let div = ((groups as f32) / (comb_w as f32))
+                                            .sqrt()
+                                            .clamp(1.0, 4.0);
+                                        let q = QuantParam::PerTensor {
+                                            scale: (y_sc / div).max(1e-7),
+                                            zp: if div > 1.0 { 0 } else { y_zp },
+                                        };
+                                        graph.add_tensor(
+                                            format!("{}_mm_acc{add_idx}", n.name),
+                                            y_sh.clone(),
+                                            y_dtype,
+                                            q,
+                                            TensorRole::Intermediate,
+                                            None,
+                                        )
+                                    };
+                                    new_nodes.push(GraphNode {
+                                        id: NodeId(new_nodes.len()),
+                                        name: format!("{}_mm_acc{add_idx}", n.name),
+                                        op: GraphOp::Add,
+                                        inputs: vec![a_t, b_t],
+                                        outputs: vec![sum_out],
+                                        dead: false,
+                                    });
+                                    add_idx += 1;
+                                    next_level.push((sum_out, comb_w));
+                                    i += 2;
                                 } else {
-                                    graph.add_tensor(
-                                        format!("{}_mm_acc{g}", n.name),
-                                        y_sh.clone(),
-                                        y_dtype,
-                                        y_quant.clone(),
-                                        TensorRole::Intermediate,
-                                        None,
-                                    )
-                                };
-                                new_nodes.push(GraphNode {
-                                    id: NodeId(new_nodes.len()),
-                                    name: format!("{}_mm_acc{g}", n.name),
-                                    op: GraphOp::Add,
-                                    inputs: vec![conv_out, acc_tid],
-                                    outputs: vec![sum_out],
-                                    dead: false,
-                                });
-                                acc_tid = sum_out;
+                                    next_level.push(level[i]);
+                                    i += 1;
+                                }
                             }
+                            level = next_level;
                         }
                         changed = true;
                         continue;
@@ -1130,9 +1169,33 @@ impl GraphPass for CanonicalizePass {
                             } else {
                                 x_sh[2] * x_sh[3]
                             };
-                            if s_dim % 4 == 0 && s_dim > 0 {
+                            if s_dim > 0 {
                                 let b_blocks = s_dim.div_ceil(16) as u32;
-                                let in_h_rows = (s_dim / 4) as u32;
+                                // When s_dim % 4 == 0, BlockTranspose4x4 uses native in_h_rows = s_dim/4
+                                // with zero-cost hardware bottom padding. Otherwise stride-copy to
+                                // align_up(s_dim, 4) via 1-input SpatialConcat first.
+                                let (src_tid, in_h_rows) = if s_dim % 4 == 0 {
+                                    (x_tid, (s_dim / 4) as u32)
+                                } else {
+                                    let padded_s = s_dim.div_ceil(4) * 4;
+                                    let padded_tid = graph.add_tensor(
+                                        format!("{}_tr_padded", n.name),
+                                        vec![1, c_dim, padded_s],
+                                        x_dtype,
+                                        x_quant.clone(),
+                                        TensorRole::Intermediate,
+                                        None,
+                                    );
+                                    new_nodes.push(GraphNode {
+                                        id: NodeId(new_nodes.len()),
+                                        name: format!("{}_tr_sppad", n.name),
+                                        op: GraphOp::Concat { axis: 2 },
+                                        inputs: vec![x_tid],
+                                        outputs: vec![padded_tid],
+                                        dead: false,
+                                    });
+                                    (padded_tid, (padded_s / 4) as u32)
+                                };
                                 let ws = 1.0f32 / 127.0f32;
                                 // Build 4x4 permutation weights [256, 16, 4, 4]:
                                 // W[oc = c2*16 + p, ic = c2, ky = p/4, kx = p%4] = 127.
@@ -1191,7 +1254,7 @@ impl GraphPass for CanonicalizePass {
                                             b_blocks,
                                             in_h_rows,
                                         },
-                                        inputs: vec![x_tid, w_tid, b_tid],
+                                        inputs: vec![src_tid, w_tid, b_tid],
                                         outputs: vec![tmp],
                                         dead: false,
                                     });
@@ -1278,6 +1341,88 @@ impl GraphPass for CanonicalizePass {
                 _ => None,
             }
         };
+        // Factor large strided AvgPool (e.g. LPRNet 4x10 s=[4,2] -> 4x2 s=[4,2] + 1x5 s=[1,1])
+        // when kernel > 7 along an axis where kernel is divisible by stride.
+        let has_strided_large_avg = graph.nodes.iter().any(|n| {
+            !n.dead
+                && matches!(
+                    n.op,
+                    GraphOp::AvgPool { kernel, stride, pads }
+                    if pads == [0, 0, 0, 0]
+                        && kernel != stride
+                        && (kernel[0] > 7 || kernel[1] > 7)
+                        && kernel[0] % stride[0].max(1) == 0
+                        && kernel[1] % stride[1].max(1) == 0
+                        && (kernel[0] / stride[0].max(1)) <= 7
+                        && (kernel[1] / stride[1].max(1)) <= 7
+                )
+        });
+        if has_strided_large_avg {
+            let old_nodes = std::mem::take(&mut graph.nodes);
+            let mut new_nodes = Vec::with_capacity(old_nodes.len() + 8);
+            for n in old_nodes {
+                if !n.dead {
+                    if let GraphOp::AvgPool { kernel, stride, pads } = n.op {
+                        if pads == [0, 0, 0, 0]
+                            && kernel != stride
+                            && (kernel[0] > 7 || kernel[1] > 7)
+                            && kernel[0] % stride[0].max(1) == 0
+                            && kernel[1] % stride[1].max(1) == 0
+                            && (kernel[0] / stride[0].max(1)) <= 7
+                            && (kernel[1] / stride[1].max(1)) <= 7
+                        {
+                            let x_id = n.inputs[0];
+                            let y_id = n.outputs[0];
+                            let sh = graph.tensors[x_id.0].shape.clone();
+                            let k2_h = kernel[0] / stride[0];
+                            let k2_w = kernel[1] / stride[1];
+                            let mid_h = (sh[2] - stride[0] as usize) / stride[0] as usize + 1;
+                            let mid_w = (sh[3] - stride[1] as usize) / stride[1] as usize + 1;
+                            let mid_tid = graph.add_tensor(
+                                format!("{}_s1", n.name),
+                                vec![sh[0], sh[1], mid_h, mid_w],
+                                graph.tensors[x_id.0].dtype,
+                                graph.tensors[x_id.0].quant.clone(),
+                                TensorRole::Intermediate,
+                                None,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_s1", n.name),
+                                op: GraphOp::AvgPool {
+                                    kernel: stride,
+                                    stride,
+                                    pads: [0, 0, 0, 0],
+                                },
+                                inputs: vec![x_id],
+                                outputs: vec![mid_tid],
+                                dead: false,
+                            });
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_s2", n.name),
+                                op: GraphOp::AvgPool {
+                                    kernel: [k2_h, k2_w],
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                },
+                                inputs: vec![mid_tid],
+                                outputs: vec![y_id],
+                                dead: false,
+                            });
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                let mut n = n;
+                n.id = NodeId(new_nodes.len());
+                new_nodes.push(n);
+            }
+            graph.nodes = new_nodes;
+            graph.rebuild_use_def();
+        }
+
         let has_large_gap = graph.nodes.iter().any(|n| needs_pool_factor(n, graph).is_some());
         if has_large_gap {
             let old_nodes = std::mem::take(&mut graph.nodes);
@@ -2025,7 +2170,7 @@ impl GraphPass for CanonicalizePass {
                     if let GraphOp::Split { axis: 1, ref splits } = n.op {
                         let x_tid = n.inputs[0];
                         let x_shape = graph.tensors[x_tid.0].shape.clone();
-                        if x_shape.len() == 4 {
+                        if x_shape.len() == 4 || x_shape.len() == 3 {
                             let c_in = x_shape[1];
                             let in_scale = match &graph.tensors[x_tid.0].quant {
                                 QuantParam::PerTensor { scale, .. } => *scale,
@@ -2036,6 +2181,23 @@ impl GraphPass for CanonicalizePass {
                             for (si, (&c_out, &out_tid)) in
                                 splits.iter().zip(n.outputs.iter()).enumerate()
                             {
+                                // 16-aligned channel slice can be zero-weight DPU self-Max copy!
+                                if ch_off % 16 == 0 && c_out % 16 == 0 {
+                                    let id = NodeId(new_nodes.len());
+                                    new_nodes.push(GraphNode {
+                                        id,
+                                        name: format!("{}_split{}", n.name, si),
+                                        op: GraphOp::Max {
+                                            a_ch_offset: ch_off as u32,
+                                            b_ch_offset: ch_off as u32,
+                                        },
+                                        inputs: vec![x_tid, x_tid],
+                                        outputs: vec![out_tid],
+                                        dead: false,
+                                    });
+                                    ch_off += c_out;
+                                    continue;
+                                }
                                 let mut w_data = vec![0u8; c_out * c_in];
                                 for c in 0..c_out {
                                     if ch_off + c < c_in {
@@ -2352,6 +2514,99 @@ impl GraphPass for CanonicalizePass {
             graph.rebuild_use_def();
         }
 
+        // Lower GraphOp::Div(a, b) into inv_b = DWConv1x1(b, act = Inv) -> Mul(a, inv_b).
+        let has_div = graph
+            .nodes
+            .iter()
+            .any(|n| !n.dead && matches!(n.op, GraphOp::Div));
+        if has_div {
+            let old_nodes = std::mem::take(&mut graph.nodes);
+            let mut new_nodes = Vec::with_capacity(old_nodes.len() + 8);
+            for n in old_nodes {
+                if !n.dead && matches!(n.op, GraphOp::Div) && n.inputs.len() == 2 {
+                    let a_tid = n.inputs[0];
+                    let b_tid = n.inputs[1];
+                    let y_tid = n.outputs[0];
+                    let b_sh = graph.tensors[b_tid.0].shape.clone();
+                    let b_dtype = graph.tensors[b_tid.0].dtype;
+                    let b_quant = graph.tensors[b_tid.0].quant.clone();
+                    let (b_sc, b_zp) = match &b_quant {
+                        QuantParam::PerTensor { scale, zp } => (*scale, *zp),
+                        _ => (1.0 / 127.0, 0),
+                    };
+                    let b_max = (((127 - b_zp) as f32) * b_sc)
+                        .abs()
+                        .max(((( -128 - b_zp) as f32) * b_sc).abs())
+                        .max(1e-3);
+                    let y_max = (1.0 / (b_sc.max(1e-3))).min(16.0);
+                    let inv_sc = y_max / 127.0;
+                    let c_b = if b_sh.len() >= 2 { b_sh[1] } else { 1 };
+                    let ws = 1.0f32 / 127.0f32;
+                    let w_tid = graph.add_tensor(
+                        format!("{}_inv_w", n.name),
+                        vec![c_b, 1, 1, 1],
+                        DType::Int8,
+                        QuantParam::PerChannel {
+                            axis: 0,
+                            scales: vec![ws; c_b],
+                            zps: vec![0; c_b],
+                        },
+                        TensorRole::Constant,
+                        Some(vec![127i8 as u8; c_b]),
+                    );
+                    let b_zero = graph.add_tensor(
+                        format!("{}_inv_b", n.name),
+                        vec![c_b],
+                        DType::Int32,
+                        QuantParam::PerChannel {
+                            axis: 0,
+                            scales: vec![b_sc * ws; c_b],
+                            zps: vec![0; c_b],
+                        },
+                        TensorRole::Constant,
+                        Some(vec![0u8; c_b * 4]),
+                    );
+                    let inv_tid = graph.add_tensor(
+                        format!("{}_inv_out", n.name),
+                        b_sh,
+                        b_dtype,
+                        QuantParam::PerTensor { scale: inv_sc, zp: 0 },
+                        TensorRole::Intermediate,
+                        None,
+                    );
+                    new_nodes.push(GraphNode {
+                        id: NodeId(new_nodes.len()),
+                        name: format!("{}_inv", n.name),
+                        op: GraphOp::Conv {
+                            stride: [1, 1],
+                            pads: [0, 0, 0, 0],
+                            group: c_b as u32,
+                            dilation: [1, 1],
+                            act: ActKind::inv(b_max, y_max),
+                        },
+                        inputs: vec![b_tid, w_tid, b_zero],
+                        outputs: vec![inv_tid],
+                        dead: false,
+                    });
+                    new_nodes.push(GraphNode {
+                        id: NodeId(new_nodes.len()),
+                        name: n.name,
+                        op: GraphOp::Mul,
+                        inputs: vec![a_tid, inv_tid],
+                        outputs: vec![y_tid],
+                        dead: false,
+                    });
+                    changed = true;
+                    continue;
+                }
+                let mut n = n;
+                n.id = NodeId(new_nodes.len());
+                new_nodes.push(n);
+            }
+            graph.nodes = new_nodes;
+            graph.rebuild_use_def();
+        }
+
         // Expand channel-broadcast elementwise `[1, C, H, W] op [1, 1, H, W]` (C > 1) via a
         // 1x1 broadcast Conv `[C, 1, 1, 1]` on the single-channel operand, matching RV1126B hardware
         // (which runs standard per-pixel EW rather than ERDMA channel-by-pixel broadcast).
@@ -2368,9 +2623,12 @@ impl GraphPass for CanonicalizePass {
             let sa = &g.tensors[n.inputs[0].0].shape;
             let sb = &g.tensors[n.inputs[1].0].shape;
             let sy = &g.tensors[n.outputs[0].0].shape;
+            let sp_match = sa[2..] == sb[2..]
+                || sa[2..].iter().all(|&d| d == 1)
+                || sb[2..].iter().all(|&d| d == 1);
             if sa.len() != sb.len()
                 || (sa.len() != 4 && sa.len() != 3)
-                || sa[2..] != sb[2..]
+                || !sp_match
                 || sy.get(1).copied().unwrap_or(1) <= 1
             {
                 return None;
@@ -2479,6 +2737,8 @@ impl GraphPass for StandaloneActPass {
             let act = match graph.node(nid).op {
                 GraphOp::Relu => ActKind::Relu,
                 GraphOp::Gelu => ActKind::Gelu,
+                GraphOp::Tanh => ActKind::Tanh,
+                GraphOp::UnaryAct { act } => act,
                 GraphOp::Sigmoid => ActKind::Sigmoid,
                 GraphOp::HardSigmoid { alpha, beta } => ActKind::hard_sigmoid(alpha, beta),
                 GraphOp::Clip { min, max } => {
@@ -2493,7 +2753,7 @@ impl GraphPass for StandaloneActPass {
             };
             let x_tid = graph.node(nid).inputs[0];
             let x_shape = graph.tensors[x_tid.0].shape.clone();
-            if x_shape.len() != 4 && x_shape.len() != 3 {
+            if x_shape.len() != 4 && x_shape.len() != 3 && x_shape.len() != 2 {
                 continue;
             }
             let c = x_shape[1];

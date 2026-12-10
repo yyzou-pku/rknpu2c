@@ -490,7 +490,10 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
         EwBroadcast::PerChannelByPixel => (RDMA_ERDMA_I8_CH_BY_PIX_F3, surf_stride),
     };
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
-    let b_addr = addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride;
+    let b_addr = match ew.broadcast {
+        EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset,
+        _ => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride,
+    };
 
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
     r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
@@ -548,6 +551,8 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
     r_rdma(regs, 0x5048, 0);
     r_rdma(regs, 0x504c, 0);
+    r_rdma(regs, 0x5064, 0);
+    r_rdma(regs, 0x506c, 0);
     r_rdma(regs, 0x5078, 0);
     r_rdma(regs, 0x507c, 0);
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
@@ -640,7 +645,8 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
     let (ih, oh, ic, oc) = (io.input_height, io.output_height, io.input_channels, io.output_channels);
     let kw = if pool.kw > 0 { pool.kw } else { 5 };
     let kh = if pool.kh > 0 { pool.kh } else { 5 };
-    let st = if pool.stride > 0 { pool.stride } else { 1 };
+    let sy = if pool.stride_y > 0 { pool.stride_y } else { 1 };
+    let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
     let pv = (pool.pad_val as u32) & 0x7ffff;
     let out_plane = oh * io.output_width * 16;
     let in_line = io.input_width * 16;
@@ -657,7 +663,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
     r_ppu(
         regs,
         0x6034,
-        (((st - 1) & 0xf) << 20) | (((st - 1) & 0xf) << 16) | (((kh - 1) & 0x7) << 8) | ((kw - 1) & 0x7),
+        (((sy - 1) & 0xf) << 20) | (((sx - 1) & 0xf) << 16) | (((kh - 1) & 0x7) << 8) | ((kw - 1) & 0x7),
     );
     r_ppu(regs, 0x6038, 0);
     r_ppu(regs, 0x603c, 0);

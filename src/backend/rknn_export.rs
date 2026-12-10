@@ -240,7 +240,11 @@ pub fn write_rknn_v1004(
                 out_name.to_string()
             }
         } else if io.is_input != 0 {
-            "images".to_string()
+            if n_in == 1 {
+                "images".to_string()
+            } else {
+                format!("input{k}")
+            }
         } else {
             format!("output{}", k - n_in)
         };

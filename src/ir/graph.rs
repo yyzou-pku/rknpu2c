@@ -80,6 +80,10 @@ pub enum ActKind {
     Rsqrt { x_max_bits: u32, y_max_bits: u32, eps_bits: u32 },
     /// High-range square excess `max(x^2 - thresh, 0)` LUT for split-range LayerNorm variance.
     SquareExcess { x_max_bits: u32, thresh_bits: u32, y_max_bits: u32 },
+    /// Hyperbolic tangent over [-5, 5] -> [-1, 1].
+    Tanh,
+    /// General positive reciprocal: min(1 / max(x, 1/y_max), y_max) over [0, x_max] -> [0, y_max].
+    Inv { x_max_bits: u32, y_max_bits: u32 },
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -145,6 +149,14 @@ impl ActKind {
         }
     }
 
+    #[inline]
+    pub fn inv(x_max: f32, y_max: f32) -> Self {
+        Self::Inv {
+            x_max_bits: x_max.to_bits(),
+            y_max_bits: y_max.to_bits(),
+        }
+    }
+
     pub fn eval(self, x: f64) -> f64 {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
@@ -196,6 +208,11 @@ impl ActKind {
                 let th = f32::from_bits(thresh_bits) as f64;
                 let ym = f32::from_bits(y_max_bits) as f64;
                 (x * x - th).max(0.0).min(ym)
+            }
+            ActKind::Tanh => x.tanh(),
+            ActKind::Inv { y_max_bits, .. } => {
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
+                (1.0 / x.max(1.0 / ym)).min(ym)
             }
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
@@ -251,6 +268,15 @@ impl ActKind {
                 let ym = (f32::from_bits(y_max_bits) as f64).max(1.0);
                 Some((xm, ym, 0.0, 0.0))
             }
+            ActKind::Tanh => Some((5.0, 1.0, 0.0, 0.0)),
+            ActKind::Inv {
+                x_max_bits,
+                y_max_bits,
+            } => {
+                let xm = (f32::from_bits(x_max_bits) as f64).max(1e-6);
+                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
+                Some((xm, ym, 0.0, 0.0))
+            }
             ActKind::None | ActKind::Relu => None,
         }
     }
@@ -285,6 +311,7 @@ pub enum GraphOp {
     Add,
     Sub,
     Mul,
+    Div,
     Max {
         a_ch_offset: u32,
         b_ch_offset: u32,
@@ -292,6 +319,10 @@ pub enum GraphOp {
     Sigmoid,
     Relu,
     Gelu,
+    Tanh,
+    UnaryAct {
+        act: ActKind,
+    },
     HardSigmoid {
         alpha: f32,
         beta: f32,

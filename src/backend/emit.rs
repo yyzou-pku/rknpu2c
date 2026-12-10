@@ -63,6 +63,8 @@ pub fn emit_rknn_v1004(
                     ActKind::Recip { .. } => format!("{base}+Recip"),
                     ActKind::Rsqrt { .. } => format!("{base}+Rsqrt"),
                     ActKind::SquareExcess { .. } => format!("{base}+SqExcess"),
+                    ActKind::Tanh => format!("{base}+Tanh"),
+                    ActKind::Inv { .. } => format!("{base}+Inv"),
                 };
                 if c.ew_add.is_some() {
                     s.push_str("+Add");
@@ -284,9 +286,17 @@ pub fn emit_rknn_v1004(
             byte_size,
         });
     };
-    for idx in 0..prog.graph.tensors.len() {
-        if is_consumed[idx] && !is_produced[idx] {
-            push_io(&mut io_list, idx, true);
+    if !prog.graph.inputs.is_empty() {
+        for &in_tid in &prog.graph.inputs {
+            if is_consumed[in_tid.0] && !is_produced[in_tid.0] {
+                push_io(&mut io_list, in_tid.0, true);
+            }
+        }
+    } else {
+        for idx in 0..prog.graph.tensors.len() {
+            if is_consumed[idx] && !is_produced[idx] {
+                push_io(&mut io_list, idx, true);
+            }
         }
     }
     if !prog.graph.outputs.is_empty() {
