@@ -10,6 +10,7 @@ Pure-Rust offline ONNX-to-RKNN (v1004) compiler targeting Rockchip RKNPU (`rv112
 
 ## Architecture & Docs
 - 3-tier MLIR-style IR & pass pipeline: `Graph IR` (`src/ir/graph.rs`) -> `Engine IR` (`src/ir/engine.rs`) -> `Schedule IR` (`src/ir/schedule.rs`) -> pure backend emit (`src/backend/emit.rs`).
+- Architecture & specs:
 - Keep `src/` free of Mesa/DRM/TFLite compatibility layers and fake device shims.
 - Write all repository documentation, design plans, and code comments in English.
 
