@@ -1153,6 +1153,35 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
     }
 
+    // Probability-map `Sigmoid` outputs that directly feed a graph output (or `ReduceSum` ->
+    // graph output, e.g. YOLOv10/YOLO11/YOLO-World/PP-OCR Det class & mask heads) are bounded
+    // in [0, 1] and extremely sparse (99.995% background ~0, a handful of positive peaks ~0.8).
+    // Never let percentile/MSE tail-clipping truncate those sparse positive detections!
+    {
+        let g_outs_set: HashSet<&str> = g.output.iter().map(|v| v.name()).collect();
+        let mut sig_users: HashMap<&str, Vec<&str>> = HashMap::new();
+        for node in &g.node {
+            for i in &node.input {
+                if !i.is_empty() {
+                    sig_users.entry(i.as_str()).or_default().push(node.op_type());
+                }
+            }
+        }
+        for node in &g.node {
+            if node.op_type() == "Sigmoid" {
+                if let Some(out) = node.output.first() {
+                    let is_prob_out = g_outs_set.contains(out.as_str())
+                        || sig_users
+                            .get(out.as_str())
+                            .map_or(false, |u| u.iter().any(|&op| op == "ReduceSum"));
+                    if is_prob_out {
+                        act_qparams.insert(out.clone(), calc_asym_i8(0.0, 1.0));
+                    }
+                }
+            }
+        }
+    }
+
     // Hardware data-movement / pooling ops (MaxPool, Resize, Reshape, Transpose, Split, etc.)
     // do not requantize in hardware; enforce output (scale, zp) == input (scale, zp) so the
     // QDQ model and NPU hardware stay bit-consistent (matches ORT / RKNN quantizers).
