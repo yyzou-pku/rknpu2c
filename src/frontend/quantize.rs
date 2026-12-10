@@ -1516,6 +1516,34 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                 }
                 continue;
             }
+            if n.op_type() == "Clip" {
+                // Protect 4-node HardSwish subgraphs: Add(x, 3) -> Clip(0, 6) -> Mul(x, _) -> Div(_, 6)
+                if let Some(&add_i) = n.input.first().and_then(|s| prod_of.get(s.as_str())) {
+                    if orig_nodes[add_i].op_type() == "Add" {
+                        if let Some(clip_out) = n.output.first() {
+                            if let Some(m_users) = users_of.get(clip_out.as_str()) {
+                                for &mul_i in m_users {
+                                    if orig_nodes[mul_i].op_type() == "Mul" {
+                                        if let Some(mul_out) = orig_nodes[mul_i].output.first() {
+                                            if let Some(d_users) = users_of.get(mul_out.as_str()) {
+                                                for &div_i in d_users {
+                                                    if orig_nodes[div_i].op_type() == "Div" {
+                                                        gelu_protected_nodes.insert(add_i);
+                                                        gelu_protected_nodes.insert(idx);
+                                                        gelu_protected_nodes.insert(mul_i);
+                                                        gelu_protected_nodes.insert(div_i);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if n.op_type() != "Erf" {
                 continue;
             }

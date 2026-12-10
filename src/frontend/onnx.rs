@@ -297,6 +297,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
     //   Div(x, sqrt2) -> Erf -> Add(_, 1.0) -> Mul(x, _) -> Mul(_, 0.5)
     let mut gelu_skip_nodes: HashSet<usize> = HashSet::new();
     let mut gelu_emit_at: HashMap<usize, String> = HashMap::new();
+    let mut hswish_emit_at: HashMap<usize, String> = HashMap::new();
     {
         let mut prod_idx: HashMap<String, usize> = HashMap::new();
         for (idx, n) in og.node.iter().enumerate() {
@@ -366,6 +367,59 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 gelu_skip_nodes.insert(add_idx);
                 gelu_skip_nodes.insert(mul1_idx);
                 gelu_emit_at.insert(mul2_idx, x_raw);
+            }
+        }
+
+        // Pre-scan 4-node Paddle/ONNX HardSwish subgraphs:
+        //   Add(x, 3.0) -> Clip(_, 0.0, 6.0) -> Mul(x, _) -> Div(_, 6.0)
+        // Fusing avoids 4 separate INT8 ops (including the 6x-inflated Mul(x, Clip(x+3)))
+        // and lowers cleanly into Conv+HardSwish LUT.
+        let scalar_const_val = |raw: &str| -> Option<f32> {
+            let tp = inits.get(raw).copied().or_else(|| {
+                dq_by_out
+                    .get(raw)
+                    .and_then(|dq| inits.get(dq.input[0].as_str()).copied())
+            })?;
+            let vals = extract_floats(tp);
+            (vals.len() == 1).then(|| vals[0])
+        };
+        for (div_idx, div_n) in og.node.iter().enumerate() {
+            if div_n.op_type() != "Div" || div_n.input.len() != 2 {
+                continue;
+            }
+            if !scalar_const_val(&div_n.input[1]).is_some_and(|v| (v - 6.0).abs() < 1e-3) {
+                continue;
+            }
+            let Some(&mul_idx) = prod_idx.get(&canonical_act(&div_n.input[0])) else { continue };
+            let mul_n = &og.node[mul_idx];
+            if mul_n.op_type() != "Mul" || mul_n.input.len() != 2 {
+                continue;
+            }
+            for (xi, ci) in [(0, 1), (1, 0)] {
+                let x_raw = &mul_n.input[xi];
+                let c_raw = &mul_n.input[ci];
+                let Some(&clip_idx) = prod_idx.get(&canonical_act(c_raw)) else { continue };
+                let clip_n = &og.node[clip_idx];
+                if clip_n.op_type() != "Clip" || clip_n.input.is_empty() {
+                    continue;
+                }
+                let Some(&add_idx) = prod_idx.get(&canonical_act(&clip_n.input[0])) else { continue };
+                let add_n = &og.node[add_idx];
+                if add_n.op_type() != "Add" || add_n.input.len() != 2 {
+                    continue;
+                }
+                let add_matches = (canonical_act(&add_n.input[0]) == canonical_act(x_raw)
+                    && scalar_const_val(&add_n.input[1]).is_some_and(|v| (v - 3.0).abs() < 1e-3))
+                    || (canonical_act(&add_n.input[1]) == canonical_act(x_raw)
+                        && scalar_const_val(&add_n.input[0])
+                            .is_some_and(|v| (v - 3.0).abs() < 1e-3));
+                if add_matches {
+                    gelu_skip_nodes.insert(add_idx);
+                    gelu_skip_nodes.insert(clip_idx);
+                    gelu_skip_nodes.insert(mul_idx);
+                    hswish_emit_at.insert(div_idx, x_raw.clone());
+                    break;
+                }
             }
         }
     }
@@ -1211,6 +1265,18 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 n.name().to_string()
             };
             graph.add_node(node_name, GraphOp::Gelu, vec![x], vec![y]);
+            continue;
+        }
+        if let Some(x_raw) = hswish_emit_at.get(&node_idx) {
+            let x_name = resolve_alias(x_raw, &alias_map);
+            let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+            let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+            let node_name = if n.name().is_empty() {
+                format!("HardSwish_{}", graph.nodes.len())
+            } else {
+                n.name().to_string()
+            };
+            graph.add_node(node_name, GraphOp::HardSwish, vec![x], vec![y]);
             continue;
         }
         let ot = n.op_type();

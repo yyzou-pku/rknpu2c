@@ -319,6 +319,7 @@ pub enum GraphOp {
     Sigmoid,
     Relu,
     Gelu,
+    HardSwish,
     Tanh,
     UnaryAct {
         act: ActKind,

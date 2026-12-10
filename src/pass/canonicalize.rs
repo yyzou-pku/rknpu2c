@@ -2742,6 +2742,7 @@ impl GraphPass for StandaloneActPass {
             let act = match graph.node(nid).op {
                 GraphOp::Relu => ActKind::Relu,
                 GraphOp::Gelu => ActKind::Gelu,
+                GraphOp::HardSwish => ActKind::HardSwish,
                 GraphOp::Tanh => ActKind::Tanh,
                 GraphOp::UnaryAct { act } => act,
                 GraphOp::Sigmoid => ActKind::Sigmoid,
