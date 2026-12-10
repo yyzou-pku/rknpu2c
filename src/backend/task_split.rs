@@ -58,13 +58,15 @@ pub fn split_tasks_f3(
             let mut tasks = Vec::with_capacity(c.channels.len());
             let mut ch_off = 0u32;
             for (k, &ch) in c.channels.iter().enumerate() {
-                tasks.push(SplitTask {
-                    num: k as u32,
-                    input_offset: 0,
-                    output_offset: ch_off * io.output_height * io.output_width,
-                    input_banks: ch,
-                    ..Default::default()
-                });
+                if !c.branch_aliased.get(k).copied().unwrap_or(false) {
+                    tasks.push(SplitTask {
+                        num: k as u32,
+                        input_offset: 0,
+                        output_offset: ch_off * io.output_height * io.output_width,
+                        input_banks: ch,
+                        ..Default::default()
+                    });
+                }
                 ch_off += align_up(ch as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
             }
             return tasks;
@@ -92,7 +94,8 @@ pub fn split_tasks_f3(
             let full_ow = io.output_width;
             let kw = if pool.kw > 0 { pool.kw } else { 5 };
             let st = if pool.stride > 0 { pool.stride } else { 1 };
-            let max_ow = if 18 >= kw { (18 - kw) / st + 1 } else { 1 };
+            // Use 64-px PPU horizontal strips (fits RV1126B PPU line buffer with good DDR locality).
+            let max_ow = if 64 >= kw { (64 - kw) / st + 1 } else { 1 };
             let mut tasks = Vec::new();
             let mut x0 = 0u32;
             while x0 < full_ow {
@@ -125,7 +128,7 @@ pub fn split_tasks_f3(
             let cbuf_entries_per_bank = 512u32;
             let eps = entries_per_slice(io.input_width, io.input_channels);
             let usable_entries =
-                (if target.soc == SocKind::Rv1126b { 3 } else { 5 }) * cbuf_entries_per_bank;
+                (if target.soc == SocKind::Rv1126b { 4 } else { 5 }) * cbuf_entries_per_bank;
             let max_iwin = (usable_entries / eps.max(1)).max(1).min(io.input_height);
             let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
             let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
@@ -254,7 +257,7 @@ pub fn split_tasks_f3(
     }
 
     let usable_entries =
-        (if target.soc == SocKind::Rv1126b { 3 } else { 5 }) * cbuf_entries_per_bank;
+        (if target.soc == SocKind::Rv1126b { 4 } else { 5 }) * cbuf_entries_per_bank;
     let over_budget = eps * io.input_height > usable_entries;
     let is_mbnet_fc = io.input_channels <= 4
         && !conv.depthwise
@@ -274,7 +277,7 @@ pub fn split_tasks_f3(
         let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
         let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
         let total_entries =
-            (if target.soc == SocKind::Rv1126b { 6 } else { 10 }) * cbuf_entries_per_bank;
+            (if target.soc == SocKind::Rv1126b { 5 } else { 10 }) * cbuf_entries_per_bank;
 
         let mut tasks = Vec::new();
         let mut out_start = 0u32;

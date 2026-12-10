@@ -178,9 +178,19 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
             for kx in 0..p.kw {
                 for oc in 0..p.out_ch {
                     let base = if is_fc_4x4 {
-                        (ky * p.kw + kx) * (oc_n * 4) + oc * 4
+                        let oc1 = oc / WEIGHT_ATOMIC_SIZE;
+                        let oc2 = oc % WEIGHT_ATOMIC_SIZE;
+                        let ogsz = (oc_n - oc1 * WEIGHT_ATOMIC_SIZE).min(WEIGHT_ATOMIC_SIZE);
+                        oc1 * (p.kw * p.kh * WEIGHT_ATOMIC_SIZE * 4)
+                            + (ky * p.kw + kx) * (ogsz * 4)
+                            + oc2 * 4
                     } else {
-                        ky * (oc_n * 16) + oc * 16 + kx * 4
+                        let oc1 = oc / WEIGHT_ATOMIC_SIZE;
+                        let oc2 = oc % WEIGHT_ATOMIC_SIZE;
+                        oc1 * (p.kh * WEIGHT_ATOMIC_SIZE * 16)
+                            + ky * (WEIGHT_ATOMIC_SIZE * 16)
+                            + oc2 * 16
+                            + kx * 4
                     };
                     for ic in 0..3 {
                         out[base + ic] = if ic < p.in_ch {

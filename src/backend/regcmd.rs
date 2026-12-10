@@ -990,8 +990,8 @@ fn emit_conv_normal(
             let fc_units = (inw * 3) / FEATURE_ATOMIC_SIZE;
             let fc_surf_atoms = fc_units * win_irows;
             let fc_wt_bytes = 3 * oc_pad * 16;
-            let fc_wt_entries = fc_wt_bytes / 32;
-            let fc_wbpk = fc_wt_bytes / 16;
+            let fc_wt_entries = 3 * 16; // 48 entries per 32-ch OC kernel group
+            let fc_wbpk = 3 * 32; // 96 words per 32-ch OC kernel group
             let pv = (if io.input_signed { io.input_zp } else { io.input_zp - 0x80 } as u32) & 0xff;
             let pad_val_rgb = (pv << 16) | (pv << 8) | pv;
             let pad_reg = (task.pad_right << 24)

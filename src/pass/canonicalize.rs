@@ -111,12 +111,129 @@ impl GraphPass for CanonicalizePass {
             graph.rebuild_use_def();
         }
 
-        // Lower channel-axis Concat with any non-16-aligned branch (except possibly the last)
+        // Fast-path for unaligned channel-axis Concat whose consumers are all standard Conv (group=1):
+        // Keep native NC1HWC2 Concat (each non-last branch naturally occupies align_up(c, 16) channels)
+        // and insert zero-weight (wt_zp) input slices in the consumer Conv(s). This eliminates expensive
+        // 1x1 scatter Convs + Add chains with bit-exact semantics.
+        let mut padded_concat_outs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        {
+            let graph_outs: std::collections::HashSet<usize> =
+                graph.outputs.iter().map(|t| t.0).collect();
+            for i in 0..graph.nodes.len() {
+                if graph.nodes[i].dead || !matches!(graph.nodes[i].op, GraphOp::Concat { axis: 1 }) {
+                    continue;
+                }
+                let inputs = graph.nodes[i].inputs.clone();
+                if inputs.len() < 2 {
+                    continue;
+                }
+                let is_unaligned = inputs[..inputs.len() - 1].iter().any(|&tid| {
+                    let sh = &graph.tensors[tid.0].shape;
+                    sh.len() == 4 && sh[1] % 16 != 0
+                });
+                if !is_unaligned {
+                    continue;
+                }
+                let y_tid = graph.nodes[i].outputs[0];
+                if graph_outs.contains(&y_tid.0) {
+                    continue;
+                }
+                let branch_cs: Vec<usize> =
+                    inputs.iter().map(|&tid| graph.tensors[tid.0].shape[1]).collect();
+                let ic_orig: usize = branch_cs.iter().sum();
+                let ic_padded: usize = branch_cs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &c)| if k + 1 < branch_cs.len() { (c + 15) & !15 } else { c })
+                    .sum();
+                if ic_padded == ic_orig {
+                    continue;
+                }
+
+                // Collect all live consumers of y_tid and verify every one is a group=1 Conv.
+                let consumers: Vec<usize> = graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cn)| !cn.dead && cn.inputs.contains(&y_tid))
+                    .map(|(ci, _)| ci)
+                    .collect();
+                if consumers.is_empty() {
+                    continue;
+                }
+                let all_conv_g1 = consumers.iter().all(|&ci| {
+                    let cn = &graph.nodes[ci];
+                    if !matches!(cn.op, GraphOp::Conv { group: 1, .. })
+                        || cn.inputs.len() < 2
+                        || cn.inputs[0] != y_tid
+                        || cn.inputs[1..].contains(&y_tid)
+                    {
+                        return false;
+                    }
+                    let wt = &graph.tensors[cn.inputs[1].0];
+                    wt.const_data.is_some()
+                        && wt.shape.len() == 4
+                        && wt.shape[1] == ic_orig
+                        && wt.dtype == DType::Int8
+                });
+                if !all_conv_g1 {
+                    continue;
+                }
+
+                // Expand each consumer Conv's [OC, IC_orig, KH, KW] weights -> [OC, IC_padded, KH, KW].
+                for &ci in &consumers {
+                    let w_tid = graph.nodes[ci].inputs[1];
+                    let wt = &graph.tensors[w_tid.0];
+                    let (oc, kh, kw) = (wt.shape[0], wt.shape[2], wt.shape[3]);
+                    let spatial = kh * kw;
+                    let w_raw = wt.const_data.as_ref().unwrap();
+                    let w_zp_byte: u8 = match &wt.quant {
+                        QuantParam::PerTensor { zp, .. } => (*zp as i8) as u8,
+                        QuantParam::PerChannel { zps, .. } => {
+                            (*zps.first().unwrap_or(&0) as i8) as u8
+                        }
+                        QuantParam::None => 0u8,
+                    };
+                    let mut w_new = vec![w_zp_byte; oc * ic_padded * spatial];
+                    for o in 0..oc {
+                        let mut src_c = 0usize;
+                        let mut dst_c = 0usize;
+                        for (k, &bc) in branch_cs.iter().enumerate() {
+                            let src_off = (o * ic_orig + src_c) * spatial;
+                            let dst_off = (o * ic_padded + dst_c) * spatial;
+                            let bytes = bc * spatial;
+                            w_new[dst_off..dst_off + bytes]
+                                .copy_from_slice(&w_raw[src_off..src_off + bytes]);
+                            src_c += bc;
+                            dst_c += if k + 1 < branch_cs.len() { (bc + 15) & !15 } else { bc };
+                        }
+                    }
+                    let new_w_tid = graph.add_tensor(
+                        format!("{}_icpad", wt.name),
+                        vec![oc, ic_padded, kh, kw],
+                        wt.dtype,
+                        wt.quant.clone(),
+                        TensorRole::Constant,
+                        Some(w_new),
+                    );
+                    graph.nodes[ci].inputs[1] = new_w_tid;
+                }
+                graph.tensors[y_tid.0].shape[1] = ic_padded;
+                padded_concat_outs.insert(y_tid.0);
+                changed = true;
+            }
+            if !padded_concat_outs.is_empty() {
+                graph.rebuild_use_def();
+            }
+        }
+
+        // Lower remaining channel-axis Concat with any non-16-aligned branch (except possibly the last)
         // into 1x1 identity-scatter Convs + Add chain, since NC1HWC2 Concat requires 16-ch slice alignment.
         let has_unaligned_concat = graph.nodes.iter().any(|n| {
             !n.dead
                 && matches!(n.op, GraphOp::Concat { axis: 1 })
                 && n.inputs.len() >= 2
+                && !padded_concat_outs.contains(&n.outputs[0].0)
                 && n.inputs[..n.inputs.len() - 1].iter().any(|&tid| {
                     let sh = &graph.tensors[tid.0].shape;
                     sh.len() == 4 && sh[1] % 16 != 0
@@ -129,6 +246,7 @@ impl GraphPass for CanonicalizePass {
                 let is_unaligned = !n.dead
                     && matches!(n.op, GraphOp::Concat { axis: 1 })
                     && n.inputs.len() >= 2
+                    && !padded_concat_outs.contains(&n.outputs[0].0)
                     && n.inputs[..n.inputs.len() - 1].iter().any(|&tid| {
                         let sh = &graph.tensors[tid.0].shape;
                         sh.len() == 4 && sh[1] % 16 != 0

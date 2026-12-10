@@ -75,42 +75,56 @@ impl SchedulePass for BufferAliasPass {
             create_tensor(op.io.output_index, calc_raw_output_size(&op.io));
         }
 
-        // Zero-copy Concat buffer aliasing
+        // Per-branch zero-copy Concat buffer aliasing: any branch whose (scale, zp) matches
+        // Concat's output writes directly into its channel slice inside Concat's output buffer.
         for idx in 0..prog.ops.len() {
-            let can_alias = if let ScheduledOpKind::Concat(c) = &prog.ops[idx].kind {
-                let mut ok = true;
-                for k in 0..c.inputs.len() {
-                    let in_idx = c.inputs[k];
-                    let same_q = (c.scales[k] - prog.ops[idx].io.output_scale).abs() <= 1e-6
-                        && c.zps[k] == prog.ops[idx].io.output_zp;
-                    if !same_q
-                        || prog.find_producer(in_idx).is_none()
-                        || prog.tensor_offsets[in_idx] != 0
-                        || c.inputs[..k].contains(&in_idx)
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok
-            } else {
-                false
-            };
-            if !can_alias {
+            let out_idx = prog.ops[idx].io.output_index;
+            if prog.tensor_offsets[out_idx] != 0 {
                 continue;
             }
-            let out_buf = prog.tensor_buf[prog.ops[idx].io.output_index];
-            let oh = prog.ops[idx].io.output_height;
-            let ow = prog.ops[idx].io.output_width;
+            let (out_scale, out_zp, oh, ow) = (
+                prog.ops[idx].io.output_scale,
+                prog.ops[idx].io.output_zp,
+                prog.ops[idx].io.output_height,
+                prog.ops[idx].io.output_width,
+            );
+            let branch_ok: Vec<bool> = if let ScheduledOpKind::Concat(c) = &prog.ops[idx].kind {
+                (0..c.inputs.len())
+                    .map(|k| {
+                        let in_idx = c.inputs[k];
+                        let same_q =
+                            (c.scales[k] - out_scale).abs() <= 1e-6 && c.zps[k] == out_zp;
+                        let is_graph_io = prog.eng.inputs.iter().any(|s| s.0 == in_idx)
+                            || prog.eng.outputs.iter().any(|s| s.0 == in_idx);
+                        let prod_ok = prog.find_producer(in_idx).is_some_and(|pi| {
+                            pi < idx && !matches!(prog.ops[pi].kind, ScheduledOpKind::Concat(_))
+                        });
+                        same_q
+                            && !is_graph_io
+                            && prod_ok
+                            && prog.tensor_offsets[in_idx] == 0
+                            && !c.inputs[..k].contains(&in_idx)
+                    })
+                    .collect()
+            } else {
+                continue;
+            };
+            if !branch_ok.iter().any(|&ok| ok) {
+                continue;
+            }
+            let out_buf = prog.tensor_buf[out_idx];
             if let ScheduledOpKind::Concat(c) = &mut prog.ops[idx].kind {
                 let mut ch_off = 0u32;
                 for k in 0..c.inputs.len() {
-                    let in_idx = c.inputs[k];
-                    prog.tensor_buf[in_idx] = out_buf;
-                    prog.tensor_offsets[in_idx] = ch_off * oh * ow;
+                    if branch_ok[k] {
+                        let in_idx = c.inputs[k];
+                        prog.tensor_buf[in_idx] = out_buf;
+                        prog.tensor_offsets[in_idx] = ch_off * oh * ow;
+                        c.branch_aliased[k] = true;
+                    }
                     ch_off += align_up(c.channels[k] as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
                 }
-                c.aliased = true;
+                c.aliased = c.branch_aliased.iter().all(|&a| a);
             }
         }
         Ok(())

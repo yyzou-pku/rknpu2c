@@ -71,6 +71,7 @@ pub struct ConcatDesc {
     pub channels: Vec<u32>,
     pub scales: Vec<f32>,
     pub zps: Vec<i32>,
+    pub branch_aliased: Vec<bool>,
     pub aliased: bool,
 }
 
@@ -348,6 +349,7 @@ fn lower_engine_node(
                 return Ok(ScheduledOp::new(
                     io,
                     ScheduledOpKind::Concat(ConcatDesc {
+                        branch_aliased: vec![false; inputs.len()],
                         inputs,
                         channels,
                         scales,
