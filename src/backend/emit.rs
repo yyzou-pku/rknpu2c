@@ -4,9 +4,10 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::regcmd::{
-    emit_regcmd_f3, EmitCtx, RegCmdAddrs, GLOBAL_OP_CONV_ALL, GLOBAL_OP_DPU_RDMA,
-    GLOBAL_OP_PPU_RDMA, IRQ_MASK_DPU, IRQ_MASK_PPU, PC_INT_CLEAR_ALL, REG_GLOBAL_OP_EN,
-    REG_PC_BASE_ADDR, REG_PC_REG_AMOUNTS, TARGET_GLOBAL, TARGET_PC, TARGET_PC_SYNC,
+    emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs, GLOBAL_OP_CONV_ALL,
+    GLOBAL_OP_DPU_RDMA, GLOBAL_OP_PPU_RDMA, IRQ_MASK_DPU, IRQ_MASK_PPU, PC_INT_CLEAR_ALL,
+    REG_GLOBAL_OP_EN, REG_PC_BASE_ADDR, REG_PC_REG_AMOUNTS, TARGET_GLOBAL, TARGET_PC,
+    TARGET_PC_SYNC,
 };
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
@@ -32,6 +33,18 @@ pub fn emit_rknn_v1004(
     }
 
     let total_tasks = prog.task_packed.len();
+    for (op_i, op) in prog.ops.iter().enumerate() {
+        validate_op_dtypes_f3(&op.io, &op.kind).map_err(|e| {
+            let out_name = prog
+                .graph
+                .tensors
+                .get(op.io.output_index)
+                .map(|t| t.name.as_str())
+                .unwrap_or("<unknown>");
+            anyhow::anyhow!("Op #{op_i} (out='{out_name}'): {e}")
+        })?;
+    }
+
     let num_ops = prog.ops.len();
     let mut regcmd_buf = vec![0u8; prog.regcmd_size as usize];
     let task_size = align_up(total_tasks * 40, ALIGN_ARENA);

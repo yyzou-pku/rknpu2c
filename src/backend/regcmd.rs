@@ -2098,6 +2098,106 @@ fn emit_conv_normal(
     emit_global_op_en(regs, GLOBAL_OP_CONV_ALL);
 }
 
+pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyhow::Result<()> {
+    use crate::ir::engine::EwOpKind;
+    use crate::ir::graph::DType;
+
+    let is_8bit = |dt: DType| matches!(dt, DType::Int8 | DType::UInt8);
+    let (in_dt, out_dt) = (io.input_dtype, io.output_dtype);
+
+    match kind {
+        ScheduledOpKind::LutInit { .. } => Ok(()),
+        ScheduledOpKind::I8ToFp16 => {
+            if is_8bit(in_dt) && out_dt == DType::Fp16 {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Unsupported dtype for I8ToFp16: {:?} -> {:?} (expected Int8/UInt8 -> Fp16)",
+                    in_dt,
+                    out_dt
+                )
+            }
+        }
+        ScheduledOpKind::Fp16ToI8 { .. } => {
+            if in_dt == DType::Fp16 && is_8bit(out_dt) {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Unsupported dtype for Fp16ToI8: {:?} -> {:?} (expected Fp16 -> Int8/UInt8)",
+                    in_dt,
+                    out_dt
+                )
+            }
+        }
+        ScheduledOpKind::Elementwise(ew) => {
+            if is_8bit(in_dt) && is_8bit(out_dt) {
+                Ok(())
+            } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {
+                if ew.op == EwOpKind::Sub {
+                    anyhow::bail!("FP16 Elementwise Sub is not yet implemented on RV1126B F3")
+                }
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Unsupported dtype for Elementwise({:?}): {:?} -> {:?}",
+                    ew.op,
+                    in_dt,
+                    out_dt
+                )
+            }
+        }
+        ScheduledOpKind::Conv(conv) => {
+            if is_8bit(in_dt) && is_8bit(out_dt) {
+                Ok(())
+            } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {
+                if conv.is_deconv {
+                    anyhow::bail!("FP16 ConvTranspose is not yet implemented on RV1126B F3");
+                }
+                if conv.dynamic_weight.is_some() {
+                    anyhow::bail!("FP16 DynamicConv / DynamicMatMul is not yet implemented on RV1126B F3");
+                }
+                if conv.ew_add.is_some() {
+                    anyhow::bail!("FP16 fused Conv+Add is not yet implemented on RV1126B F3");
+                }
+                if conv.depthwise && io.input_channels % 16 != 0 {
+                    anyhow::bail!(
+                        "FP16 DWConv requires input_channels % 16 == 0 on RV1126B F3, got {}",
+                        io.input_channels
+                    );
+                }
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Unsupported dtype for Conv (dw={}, deconv={}): {:?} -> {:?}",
+                    conv.depthwise,
+                    conv.is_deconv,
+                    in_dt,
+                    out_dt
+                )
+            }
+        }
+        ScheduledOpKind::MaxPool(_)
+        | ScheduledOpKind::Concat(_)
+        | ScheduledOpKind::SpatialConcat(_)
+        | ScheduledOpKind::SpatialSlice(_)
+        | ScheduledOpKind::AtomTranspose(_)
+        | ScheduledOpKind::SpatialCrop2D(_)
+        | ScheduledOpKind::SpatialScatter2D(_)
+        | ScheduledOpKind::Resize => {
+            if is_8bit(in_dt) && is_8bit(out_dt) {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "FP16/mixed dtype ({:?} -> {:?}) is not implemented for {:?} on RV1126B F3",
+                    in_dt,
+                    out_dt,
+                    std::mem::discriminant(kind)
+                )
+            }
+        }
+    }
+}
+
 pub fn emit_regcmd_f3(
     io: &TensorIoMeta,
     kind: &ScheduledOpKind,
@@ -2105,6 +2205,9 @@ pub fn emit_regcmd_f3(
     addrs: &RegCmdAddrs,
     ctx: &EmitCtx<'_>,
 ) -> Vec<u64> {
+    if let Err(e) = validate_op_dtypes_f3(io, kind) {
+        unimplemented!("{e}");
+    }
     let mut regs = Vec::with_capacity(140);
     match kind {
         ScheduledOpKind::LutInit { lut_id, sync_prev } => {
@@ -2160,5 +2263,86 @@ mod tests {
         assert_eq!(encode_cna_stride(true, 2, 2), 0x0909);
         assert_eq!(encode_cna_stride(true, 3, 2), (1 << 11) | (2 << 8) | (1 << 3) | 1);
         assert_eq!(encode_cna_stride(false, 2, 1), (1 << 3) | 2);
+    }
+
+    #[test]
+    fn reject_unsupported_fp16_ops() {
+        use crate::ir::engine::{EwBroadcast, EwOpKind, SurfaceLayout};
+        use crate::ir::graph::{ActKind, DType};
+        use crate::ir::schedule::{ConvDesc, EwDesc, PoolDesc};
+
+        let make_conv = |is_deconv: bool| ConvDesc {
+            is_deconv,
+            depthwise: false,
+            pads: [0; 4],
+            act: ActKind::None,
+            weights_width: 1,
+            weights_height: 1,
+            stride_y: 1,
+            stride_x: 1,
+            weights_scale: 1.0,
+            bn_offset: 0,
+            lut_id: None,
+            ew_add: None,
+            in_ch_offset: 0,
+            in_byte_offset: 0,
+            dynamic_weight: None,
+        };
+        let make_ew = |op: EwOpKind| EwDesc {
+            op,
+            input_b_index: 1,
+            b_scale: 1.0,
+            b_zp: 0,
+            broadcast: EwBroadcast::PerPixel,
+            a_ch_offset: 0,
+            b_ch_offset: 0,
+            input_b_is_const: false,
+        };
+        let pool = PoolDesc {
+            kw: 2,
+            kh: 2,
+            stride_y: 2,
+            stride_x: 2,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            pad_val: -128,
+        };
+        let mut io = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: 8,
+            input_height: 8,
+            input_channels: 16,
+            output_width: 8,
+            output_height: 8,
+            output_channels: 16,
+            input_dtype: DType::Fp16,
+            output_dtype: DType::Fp16,
+            input_layout: SurfaceLayout::Nc1hwc2,
+            output_layout: SurfaceLayout::Nc1hwc2,
+            input_signed: true,
+            output_signed: true,
+            input_scale: 1.0,
+            input_zp: 0,
+            output_scale: 1.0,
+            output_zp: 0,
+        };
+
+        // Unsupported FP16 ops must return Err
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Resize).is_err());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::MaxPool(pool)).is_err());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Sub))).is_err());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(true))).is_err());
+
+        // Supported FP16 ops must pass
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add))).is_ok());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_ok());
+
+        // Mixed I8 -> FP16 on Conv must fail (must go through I8ToFp16)
+        io.input_dtype = DType::Int8;
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_err());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::I8ToFp16).is_ok());
     }
 }

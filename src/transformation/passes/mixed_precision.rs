@@ -66,7 +66,7 @@ impl MixedPrecisionPass {
             return false;
         }
         match op {
-            GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => {
+            GraphOp::Add | GraphOp::Mul | GraphOp::Max { .. } => {
                 // Require canonical 4D per-pixel activation inputs (matching verified F3 FP16 EW mode).
                 inputs.len() >= 2
                     && graph.tensors[inputs[0].0].shape.len() == 4
