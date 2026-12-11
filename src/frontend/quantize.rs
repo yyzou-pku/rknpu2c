@@ -942,9 +942,15 @@ fn optimize_quant_params_with_meta(
                 prod_of.insert(o.as_str(), idx);
             }
         }
+        // Metadata-only consumers (`Shape`/`Size`) do not consume tensor values and are
+        // stripped before NPU execution; ignore them in `use_cnt` so single-use Concat/MatMul
+        // branches feeding a `Shape` op still unify quantization parameters cleanly.
+        let is_meta_op = matches!(n.op_type(), "Shape" | "Size");
         for i in &n.input {
             if !i.is_empty() {
-                *use_cnt.entry(i.as_str()).or_insert(0) += 1;
+                if !is_meta_op {
+                    *use_cnt.entry(i.as_str()).or_insert(0) += 1;
+                }
                 user_ops.entry(i.as_str()).or_default().push(n.op_type());
             }
         }
