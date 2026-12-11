@@ -1,7 +1,8 @@
 //! Mid-end pass: pack Conv/Deconv weights, biases, scalar BRDMA records, and LUT BN tables.
 
 use crate::backend::coefs::{
-    align_up, coef_table_bytes, pack_biases_f3, pack_weights_f3, scale_table_bytes, ConvCoefParams,
+    align_up, coef_table_bytes, pack_biases_f3, pack_biases_f3_fp16, pack_weights_f3,
+    pack_weights_f3_fp16, scale_table_bytes, ConvCoefParams,
 };
 use crate::ir::engine::{EwOpKind, LutSpec};
 use crate::ir::graph::QuantParam;
@@ -131,6 +132,36 @@ impl SchedulePass for PackCoefsPass {
                         .const_data
                         .as_deref()
                         .context("Conv bias missing const_data")?;
+
+                    // Native FP16 Conv / DWConv: weights and biases were converted to F32 by MixedPrecisionPass.
+                    if op.io.input_dtype == crate::ir::graph::DType::Fp16
+                        && op.io.output_dtype == crate::ir::graph::DType::Fp16
+                        && w_t.dtype == crate::ir::graph::DType::Fp32
+                    {
+                        let weights_f32: Vec<f32> = w_raw
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        let biases_f32: Vec<f32> = b_bytes
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        op.packed.weights = Some(pack_weights_f3_fp16(
+                            op.io.input_channels as usize,
+                            op.io.output_channels as usize,
+                            conv.weights_height as usize,
+                            conv.weights_width as usize,
+                            conv.depthwise,
+                            &weights_f32,
+                        ));
+                        op.packed.biases = Some(pack_biases_f3_fp16(
+                            op.io.output_channels as usize,
+                            conv.depthwise,
+                            &biases_f32,
+                        ));
+                        continue;
+                    }
+
                     let biases_i32 = bytes_to_i32_vec(b_bytes);
 
                     let (wt_scale_scalar, wt_zp) = tensor_scale_zp(&w_t.quant);
@@ -233,6 +264,44 @@ impl SchedulePass for PackCoefsPass {
                     }
                 }
                 ScheduledOpKind::Elementwise(ew) => {
+                    if op.io.input_dtype == crate::ir::graph::DType::Fp16 {
+                        op.packed.biases = None;
+                        if ew.input_b_is_const {
+                            // Pack NCHW constant FP16 (or dequantized INT8) tensor into NC1HWC2 (C2=8).
+                            let b_t = &prog.graph.tensors[ew.input_b_index];
+                            let b_raw = b_t
+                                .const_data
+                                .as_deref()
+                                .context("Constant FP16 Elementwise input_b missing const_data")?;
+                            let sb = &prog.eng.surfaces[ew.input_b_index];
+                            let (h, w, c) = (
+                                sb.dims_nhwc[1] as usize,
+                                sb.dims_nhwc[2] as usize,
+                                sb.dims_nhwc[3] as usize,
+                            );
+                            let hw = h * w;
+                            let c1 = c.div_ceil(8);
+                            let mut nc1 = vec![0u8; c1 * hw * 16];
+                            for ch in 0..c {
+                                let g = ch / 8;
+                                let lane = ch % 8;
+                                let dst_base = g * hw * 16;
+                                for p in 0..hw {
+                                    let idx = ch * hw + p;
+                                    let f16_bytes = if b_t.dtype == crate::ir::graph::DType::Fp16 {
+                                        [b_raw[idx * 2], b_raw[idx * 2 + 1]]
+                                    } else {
+                                        let v = ((b_raw[idx] as i8 as i32) - ew.b_zp) as f32 * ew.b_scale;
+                                        half::f16::from_f32(v).to_bits().to_le_bytes()
+                                    };
+                                    let off = dst_base + p * 16 + lane * 2;
+                                    nc1[off..off + 2].copy_from_slice(&f16_bytes);
+                                }
+                            }
+                            op.packed.weights = Some(nc1);
+                        }
+                        continue;
+                    }
                     let mut bm = vec![0u8; 64];
                     let alu_a: i32 = -op.io.input_zp;
                     bm[0x00..0x04].copy_from_slice(&alu_a.to_le_bytes());

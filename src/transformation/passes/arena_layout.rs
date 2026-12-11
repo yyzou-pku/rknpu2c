@@ -55,7 +55,12 @@ impl SchedulePass for ArenaLayoutPass {
         for op in &mut prog.ops {
             if let Some(bm) = &op.packed.biases {
                 let (has_bn, is_dw) = match &op.kind {
-                    ScheduledOpKind::Conv(c) => (c.bn_offset > 0, c.depthwise),
+                    ScheduledOpKind::Conv(c) => (
+                        c.bn_offset > 0
+                            || (op.io.input_dtype == crate::ir::graph::DType::Fp16
+                                && op.io.output_dtype == crate::ir::graph::DType::Fp16),
+                        c.depthwise,
+                    ),
                     ScheduledOpKind::I8ToFp16 | ScheduledOpKind::Fp16ToI8 { .. } => (true, false),
                     _ => (false, false),
                 };

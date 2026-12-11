@@ -273,18 +273,31 @@ pub fn split_tasks_f3(
 
     let cbuf_entries_per_bank = 512u32;
     let cbuf_banks = target.cbuf_banks as u32;
-    let eps = entries_per_slice(io.input_width, io.input_channels);
+    let is_fp16_conv = io.input_dtype == crate::ir::graph::DType::Fp16
+        && io.output_dtype == crate::ir::graph::DType::Fp16;
+    let eps = entries_per_slice(
+        io.input_width,
+        if is_fp16_conv {
+            io.input_channels * 2
+        } else {
+            io.input_channels
+        },
+    );
     let ic_pad = align_up(io.input_channels as usize, 16) as u32;
-    let oc_pad = align_up(io.output_channels as usize, 32) as u32;
+    let oc_pad = align_up(io.output_channels as usize, if is_fp16_conv { 16 } else { 32 }) as u32;
     let kh = conv.weights_height;
     let kw = conv.weights_width;
     let wt_bytes = if conv.depthwise {
-        kw * kh * ic_pad * 2
+        kw * kh * (align_up(io.input_channels as usize, 16) as u32) * 2
+    } else if is_fp16_conv {
+        kw * kh * ic_pad * oc_pad * 2
     } else {
         kw * kh * ic_pad * oc_pad
     };
     let grp_bytes = if conv.depthwise {
         wt_bytes
+    } else if is_fp16_conv {
+        kw * kh * ic_pad * 16 * 2
     } else {
         kw * kh * ic_pad * 32
     };

@@ -24,11 +24,26 @@ impl MixedPrecisionPass {
         }
     }
 
-    fn op_supports_fp16(op: &GraphOp) -> bool {
-        matches!(
-            op,
-            GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. }
-        )
+    fn op_supports_fp16(op: &GraphOp, graph: &Graph, inputs: &[TensorId]) -> bool {
+        match op {
+            GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => true,
+            GraphOp::Conv { act, group, .. } => {
+                // Support FP16 Conv/DWConv with None or Relu activation (and non-RGB-first-conv).
+                let ok_act = matches!(act, crate::ir::graph::ActKind::None | crate::ir::graph::ActKind::Relu);
+                let in_c = inputs
+                    .first()
+                    .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
+                    .unwrap_or(0);
+                let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0);
+                // Avoid promoting 3ch RGB first-conv (which uses tight NHWC RGB hardware path).
+                let is_rgb_in = inputs
+                    .first()
+                    .map(|t| graph.tensors[t.0].role == TensorRole::Input && in_c == 3)
+                    .unwrap_or(false);
+                ok_act && ok_grp && !is_rgb_in && inputs.len() >= 3
+            }
+            _ => false,
+        }
     }
 }
 
@@ -47,7 +62,7 @@ impl GraphPass for MixedPrecisionPass {
         let mut orig_quant: HashMap<TensorId, (DType, QuantParam)> = HashMap::new();
 
         for node in &graph.nodes {
-            if node.dead || !Self::op_supports_fp16(&node.op) {
+            if node.dead || !Self::op_supports_fp16(&node.op, graph, &node.inputs) {
                 continue;
             }
             let out_tid = match node.outputs.first() {
@@ -93,6 +108,85 @@ impl GraphPass for MixedPrecisionPass {
             }
             let node_is_fp16 = fp16_nodes.contains(&node.id);
             let is_cvt = matches!(node.op, GraphOp::DataConvert { .. });
+
+            // If a Conv node is promoted to FP16, convert its INT8 weights & INT32 biases to F32
+            // using the original input and weight QuantParams before input edges are rewritten.
+            if node_is_fp16 && matches!(node.op, GraphOp::Conv { .. }) && node.inputs.len() >= 3 {
+                let x_tid = node.inputs[0];
+                let w_tid = node.inputs[1];
+                let b_tid = node.inputs[2];
+                let in_q = orig_quant
+                    .get(&x_tid)
+                    .map(|(_, q)| q.clone())
+                    .unwrap_or_else(|| graph.tensors[x_tid.0].quant.clone());
+                let in_scale = match in_q {
+                    QuantParam::PerTensor { scale, .. } => scale,
+                    QuantParam::PerChannel { ref scales, .. } if !scales.is_empty() => scales[0],
+                    _ => 1.0,
+                };
+                if graph.tensors[w_tid.0].dtype != DType::Fp32 {
+                    let w_t = &graph.tensors[w_tid.0];
+                    let w_shape = w_t.shape.clone();
+                    let oc = w_shape.first().copied().unwrap_or(1);
+                    let w_raw = w_t.const_data.clone().unwrap_or_default();
+                    let w_signed = w_t.dtype.is_signed();
+                    let (w_scales, w_zps): (Vec<f32>, Vec<i32>) = match &w_t.quant {
+                        QuantParam::PerChannel { scales, zps, .. } => (scales.clone(), zps.clone()),
+                        QuantParam::PerTensor { scale, zp } => (vec![*scale; oc], vec![*zp; oc]),
+                        QuantParam::None => (vec![1.0; oc], vec![0; oc]),
+                    };
+                    let inner = if oc > 0 { w_raw.len() / oc } else { 0 };
+                    let mut w_f32_bytes = Vec::with_capacity(w_raw.len() * 4);
+                    for c in 0..oc {
+                        let sc = w_scales.get(c).copied().unwrap_or(1.0);
+                        let zp = w_zps.get(c).copied().unwrap_or(0);
+                        for k in 0..inner {
+                            let b = w_raw[c * inner + k];
+                            let qv = if w_signed { (b as i8) as i32 } else { b as i32 };
+                            let v = (qv - zp) as f32 * sc;
+                            w_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    let new_w = graph.add_tensor(
+                        format!("{}__fp32", graph.tensors[w_tid.0].name),
+                        w_shape,
+                        DType::Fp32,
+                        QuantParam::None,
+                        TensorRole::Constant,
+                        Some(w_f32_bytes),
+                    );
+                    node.inputs[1] = new_w;
+
+                    let b_t = &graph.tensors[b_tid.0];
+                    let b_shape = b_t.shape.clone();
+                    let b_raw = b_t.const_data.clone().unwrap_or_default();
+                    let mut b_f32_bytes = Vec::with_capacity(oc * 4);
+                    for c in 0..oc {
+                        let bi = if c * 4 + 4 <= b_raw.len() {
+                            i32::from_le_bytes([
+                                b_raw[c * 4],
+                                b_raw[c * 4 + 1],
+                                b_raw[c * 4 + 2],
+                                b_raw[c * 4 + 3],
+                            ])
+                        } else {
+                            0
+                        };
+                        let sc = w_scales.get(c).copied().unwrap_or(1.0);
+                        let v = (bi as f32) * in_scale * sc;
+                        b_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let new_b = graph.add_tensor(
+                        format!("{}__fp32", graph.tensors[b_tid.0].name),
+                        b_shape,
+                        DType::Fp32,
+                        QuantParam::None,
+                        TensorRole::Constant,
+                        Some(b_f32_bytes),
+                    );
+                    node.inputs[2] = new_b;
+                }
+            }
 
             if !is_cvt {
                 for slot in 0..node.inputs.len() {

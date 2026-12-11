@@ -518,7 +518,12 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
     r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
-    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_FP16_1CH);
+    let fp16_c1 = oc.div_ceil(8);
+    r_dpu(
+        regs,
+        0x4050,
+        if fp16_c1 % 2 == 1 { 0x0002_1011 } else { DPU_BS_OW_CFG_FP16_1CH },
+    );
     r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x4060, 0x0000_0920); // BN scalar add (-in_zp) from NRDMA
@@ -556,6 +561,85 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_rdma(regs, 0x5038, 0);
     r_rdma(regs, 0x5040, 0);
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
+    r_rdma(regs, 0x5048, 0);
+    r_rdma(regs, 0x504c, 0);
+    r_rdma(regs, 0x5064, 0);
+    r_rdma(regs, 0x506c, 0);
+    r_rdma(regs, 0x5078, 0);
+    r_rdma(regs, 0x507c, 0);
+    emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
+}
+
+fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+    let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
+    let surf_stride = oh * ow;
+    let ew_cfg = match ew.op {
+        crate::ir::engine::EwOpKind::Mul => 0x010f_4194,
+        crate::ir::engine::EwOpKind::Max => 0x0002_c0e0, // FP16 EW Max (ALU op=max)
+        _ => 0x0002_c0c0,                                // FP16 EW Add
+    };
+    let (erdma_cfg, erdma_stride) = match ew.broadcast {
+        EwBroadcast::PerPixel => (RDMA_ERDMA_FP16_PIX_F3, surf_stride),
+        EwBroadcast::PerChannel => (0x0000_0048, 1),
+        EwBroadcast::PerChannelByPixel => (0x8000_0048, surf_stride),
+    };
+    let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * 2 * surf_stride;
+    let b_addr = match ew.broadcast {
+        EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset * 2,
+        _ => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * 2 * surf_stride,
+    };
+
+    r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
+    r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
+    r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
+    r_dpu(regs, 0x4010, DPU_FMT_FP16_TO_FP16);
+    r_dpu(regs, 0x4014, 0);
+    r_dpu(regs, 0x4018, addrs.output_addr + task.output_offset);
+    r_dpu(regs, 0x401c, surf_stride);
+    r_dpu(regs, 0x4020, ow - 1);
+    r_dpu(regs, 0x4024, oh - 1);
+    r_dpu(regs, 0x4028, 0);
+    r_dpu(regs, 0x402c, oc - 1);
+    r_dpu(regs, 0x4030, ((oc - 1) << 16) | DPU_WDMA_BURST16);
+    r_dpu(regs, 0x4034, ((oh - 1) << 16) | (ow - 1));
+    r_dpu(regs, 0x4038, DPU_BS_CFG_BYPASS);
+    r_dpu(regs, 0x403c, 0);
+    r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
+    r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
+    r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x407c, ew_cfg);
+    r_dpu(regs, 0x4080, 0);
+    r_dpu(regs, 0x4084, 1);
+    r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40ac, 0);
+    r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
+    r_dpu(regs, 0x40b4, 0);
+    r_dpu(regs, 0x40b8, 0);
+    r_dpu(regs, 0x40bc, 0);
+    r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
+    r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+    r_rdma(regs, 0x500c, ow - 1);
+    r_rdma(regs, 0x5010, oh - 1);
+    r_rdma(regs, 0x5014, oc - 1);
+    r_rdma(regs, 0x5018, a_addr);
+    for r in [0x501c, 0x5020, 0x5024, 0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+    r_rdma(regs, 0x5034, erdma_cfg);
+    r_rdma(regs, 0x5038, b_addr);
+    r_rdma(regs, 0x5040, erdma_stride);
+    r_rdma(regs, 0x5044, RDMA_FEAT_FLY_FP16_SINGLE);
     r_rdma(regs, 0x5048, 0);
     r_rdma(regs, 0x504c, 0);
     r_rdma(regs, 0x5064, 0);
@@ -1395,7 +1479,12 @@ fn emit_conv_normal(
         r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
         r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x4050, DPU_BS_OW_CFG_FP16_1CH);
+        let fp16_c1 = oc.div_ceil(8);
+    r_dpu(
+        regs,
+        0x4050,
+        if fp16_c1 % 2 == 1 { 0x0002_1011 } else { DPU_BS_OW_CFG_FP16_1CH },
+    );
         r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
         r_dpu(regs, 0x4060, if do_relu { DPU_BN_CFG_RELU_F3 } else { DPU_BN_CFG_BYPASS_F3 });
@@ -1434,6 +1523,166 @@ fn emit_conv_normal(
         r_rdma(regs, 0x5038, 0);
         r_rdma(regs, 0x5040, 0);
         r_rdma(regs, 0x5044, RDMA_FEAT_CONV_FP16);
+        for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
+    } else if io.input_dtype == crate::ir::graph::DType::Fp16
+        && io.output_dtype == crate::ir::graph::DType::Fp16
+    {
+        // Native FP16 Conv / DWConv (RV1126B F3).
+        let ic_feat_fp16 = align_up(io.input_channels as usize, 8) as u32;
+        let ic_wt_fp16 = align_up(io.input_channels as usize, 16) as u32;
+        let oc_pad = align_up(oc as usize, 2) as u32;
+        let surf_fp16 = cna_entries_per_slice(inw, ic_feat_fp16 * 2);
+        let reuse_fp16 = if wnum > 0 { task.cbuf_reuse_row * surf_fp16 } else { 0 };
+        let wt_bytes = if dw {
+            ic_wt_fp16 * kh * kw * 2
+        } else {
+            ic_wt_fp16 * oc_pad * kh * kw * 2
+        };
+        let wt_atoms = ic_wt_fp16 * kh * kw * 2;
+        let wbpk_fp16 = if dw {
+            kh * kw * ic_wt_fp16 / 8
+        } else {
+            ic_wt_fp16 * kh * kw * 2
+        };
+        let data_banks = task.input_banks.clamp(4, 6);
+        let wt_banks = 8u32.saturating_sub(data_banks).max(1);
+        let can_reuse_wt = wnum > 0 && wt_bytes <= wt_banks.saturating_sub(1) * 64 * 1024;
+        let cbuf_con1 = 0x4000_0000 | (data_banks << 8) | data_banks;
+        let cbuf_addr_base = data_banks << 26;
+        let do_relu = conv.act == ActKind::Relu;
+        let pad_reg = ((task.pad_right & 0x3f) << 24)
+            | ((task.pad_bottom & 0x3f) << 16)
+            | ((task.pad_left & 0x3f) << 8)
+            | (task.pad_top & 0x3f);
+
+        r_cna(regs, 0x100c, if dw { 0x0020_0121 } else { 0x0020_0120 });
+        r_cna(regs, 0x1010, CNA_FEATURE_GRAINS_FC);
+        r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
+        r_cna(
+            regs,
+            0x1018,
+            cbuf_con1
+                | if task.cbuf_input_row_start > 0 {
+                    CNA_BANK_PART_REUSE_FLAG
+                } else {
+                    0
+                },
+        );
+        r_cna(regs, 0x101c, wt_bytes);
+        r_cna(regs, 0x1020, wt_atoms);
+        r_cna(regs, 0x1024, (k_word << 16) | if dw { 0 } else { oc_pad - 1 });
+        r_cna(regs, 0x1028, ((surf_fp16 * stg_irows) << 16) | (ic_feat_fp16 - 1));
+        r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
+        r_cna(regs, 0x1030, (wbpk_fp16 << 16) | (ow - 1));
+        r_cna(regs, 0x1034, ow * win_orows - 1);
+        r_cna(
+            regs,
+            0x1038,
+            CNA_CBUF_CON0_BASE | if can_reuse_wt { CNA_CBUF_CON0_WT_REUSE } else { 0 },
+        );
+        r_cna(regs, 0x103c, (surf_fp16 << 16) | reuse_fp16);
+        r_cna(
+            regs,
+            0x1040,
+            cbuf_addr_base
+                | if wnum > 0 {
+                    task.cbuf_input_row_start * surf_fp16
+                } else {
+                    0
+                },
+        );
+        r_cna(regs, 0x1044, (inw << 16) | surf_fp16);
+        r_cna(regs, 0x1048, 0x0000_000b);
+        r_cna(regs, 0x104c, 0x0001_0001);
+        r_cna(regs, 0x1050, 0x0001_0001);
+        for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+        r_cna(regs, 0x1078, ((inw - 1) << 16) | (stg_irows - 1));
+        r_cna(regs, 0x107c, ic_feat_fp16 - 1);
+        r_cna(regs, 0x1080, pad_reg);
+        r_cna(regs, 0x1084, 0);
+        r_cna(regs, 0x1088, feature_addr);
+        r_cna(regs, 0x108c, CNA_DMA_BURST16);
+        r_cna(regs, 0x1090, inw * 4);
+        r_cna(regs, 0x1094, inw * full_inh);
+        r_cna(regs, 0x1098, (inw * stg_irows + 3) & !3);
+        r_cna(regs, 0x109c, 0);
+        r_cna(regs, 0x1100, 0);
+        r_cna(regs, 0x1104, 0);
+        r_cna(regs, 0x1110, weight_addr);
+        r_cna(regs, 0x1140, 0);
+        r_cna(regs, 0x1144, 0);
+        r_cna(regs, 0x118c, ((inw - 1) << 16) | (full_inh - 1));
+
+        r_core(regs, 0x3018, if dw { 0x1000_020a } else { 0x1000_0200 });
+        r_core(regs, 0x301c, (dpu_lines << 16) | (ow - 1));
+        r_core(regs, 0x3020, oc - 1);
+        r_core(regs, 0x3024, 0);
+
+        r_dpu(regs, 0x400c, if dw { DPU_FEAT_CONV_DW } else { DPU_FEAT_CONV_NORMAL });
+        r_dpu(regs, 0x4010, DPU_FMT_FP16_TO_FP16);
+        r_dpu(regs, 0x4014, 0);
+        r_dpu(regs, 0x4018, output_addr);
+        r_dpu(regs, 0x401c, ow * full_oh);
+        r_dpu(regs, 0x4020, ow - 1);
+        r_dpu(regs, 0x4024, dpu_lines);
+        r_dpu(regs, 0x4028, 0);
+        r_dpu(regs, 0x402c, oc - 1);
+        r_dpu(regs, 0x4030, ((oc - 1) << 16) | if dw { DPU_WDMA_CONV_DW } else { DPU_WDMA_CONV_NORMAL });
+        r_dpu(regs, 0x4034, (dpu_lines << 16) | (ow - 1));
+        r_dpu(regs, 0x4038, DPU_BS_CFG_CONV_DW);
+        r_dpu(regs, 0x403c, 0);
+        r_dpu(regs, 0x4044, if dw { 0 } else { DPU_BS_MUL_CFG_BYPASS });
+        r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
+        let fp16_c1 = oc.div_ceil(8);
+        let bs_ow_fp16 = if dw {
+            0x0002_3033 | (((fp16_c1.saturating_sub(1)) % 4) << 8)
+        } else if fp16_c1 % 2 == 1 {
+            0x0002_1011
+        } else {
+            DPU_BS_OW_CFG_FP16_1CH
+        };
+        r_dpu(regs, 0x4050, bs_ow_fp16);
+        r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
+        r_dpu(regs, 0x4060, if do_relu { DPU_BN_CFG_RELU_F3 } else { DPU_BN_CFG_BYPASS_F3 });
+        r_dpu(regs, 0x406c, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
+        r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
+        r_dpu(regs, 0x4074, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
+        r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
+        r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
+        r_dpu(regs, 0x4080, 0);
+        r_dpu(regs, 0x4084, 1);
+        r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
+        r_dpu(regs, 0x4090, 0);
+        r_dpu(regs, 0x4094, 0);
+        r_dpu(regs, 0x409c, 0);
+        r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
+        r_dpu(regs, 0x40ac, 0);
+        r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
+        r_dpu(regs, 0x40b4, 0);
+        r_dpu(regs, 0x40b8, ow * ((if dw { 4 } else { 2 }) * full_oh - win_orows));
+        r_dpu(regs, 0x40bc, 0);
+        r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_CONV);
+        r_dpu(regs, 0x40c8, 0);
+        r_dpu(regs, 0x40cc, 0);
+        r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+
+        let dw_bs_off = align_up(align_up(oc as usize, 32) * 4, 64) as u32;
+        r_rdma(regs, 0x500c, ow - 1);
+        r_rdma(regs, 0x5010, dpu_lines);
+        r_rdma(regs, 0x5014, oc - 1);
+        r_rdma(regs, 0x5018, 0);
+        r_rdma(regs, 0x501c, if dw { 0x0000_0110 } else { RDMA_BRDMA_FP16_BIAS });
+        r_rdma(regs, 0x5020, bias_addr);
+        r_rdma(regs, 0x5024, if dw { bias_addr + dw_bs_off } else { 0 });
+        for r in [0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+        r_rdma(regs, 0x5034, if dw { 0x0000_0041 } else { RDMA_ERDMA_DISABLE });
+        r_rdma(regs, 0x5038, 0);
+        r_rdma(regs, 0x5040, 0);
+        r_rdma(regs, 0x5044, if dw { 0x4001_0052 } else { RDMA_FEAT_CONV_FP16 });
         for r in [0x5048, 0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
     } else {
         let fc_4x4 = is_fc_4x4_rgb(io, conv);
@@ -1798,6 +2047,12 @@ pub fn emit_regcmd_f3(
             emit_fp16_to_i8(io, *quantize, addrs, &mut regs)
         }
         ScheduledOpKind::I8ToFp16 => emit_i8_to_fp16(io, addrs, &mut regs),
+        ScheduledOpKind::Elementwise(ew)
+            if io.input_dtype == crate::ir::graph::DType::Fp16
+                && io.output_dtype == crate::ir::graph::DType::Fp16 =>
+        {
+            emit_ew_fp16(io, ew, task, addrs, &mut regs)
+        }
         ScheduledOpKind::Elementwise(ew) if ew.op == crate::ir::engine::EwOpKind::Mul => {
             emit_mul(io, ew, task, addrs, &mut regs)
         }

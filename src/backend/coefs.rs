@@ -386,3 +386,93 @@ pub fn pack_biases_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     b8
 }
 
+/// Pack FP32 OIHW weights into RV1126B (F3) FP16 CBUF layout:
+/// - Depthwise: `[oc/16][kh][kw][oc%16]` (`f16`, 32B per spatial tap per 16-ch group)
+/// - Normal / 1x1: `[oc/16][ic/16][kh*kw][oc%16][ic%16]` (`f16`, 32B per IC-16 atom)
+pub fn pack_weights_f3_fp16(
+    in_ch: usize,
+    out_ch: usize,
+    kh: usize,
+    kw: usize,
+    depthwise: bool,
+    weights_f32: &[f32],
+) -> Vec<u8> {
+    if depthwise {
+        // Depthwise FP16: [oc/32][kh][kw][oc%32] (each group padded to 16 channels, max 32).
+        let oc_aligned = align_up(out_ch, 16);
+        let oc_groups = oc_aligned.div_ceil(32);
+        let mut out = Vec::with_capacity(align_up(oc_aligned * kh * kw * 2, 64));
+        for og in 0..oc_groups {
+            let g_sz = (oc_aligned - og * 32).min(32);
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    for o2 in 0..g_sz {
+                        let oc = og * 32 + o2;
+                        let val = if oc < out_ch {
+                            weights_f32[(oc * kh + ky) * kw + kx]
+                        } else {
+                            0.0f32
+                        };
+                        out.extend_from_slice(&f16::from_f32(val).to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+        let padded = align_up(out.len(), 64);
+        out.resize(padded, 0);
+        return out;
+    }
+
+    // Normal / 1x1 FP16: [oc/16][ic/32][kh*kw][oc%16][ic%32], with ic padded to 16.
+    let ic_aligned = align_up(in_ch, 16);
+    let oc_aligned = align_up(out_ch, 2);
+    let ic1_cnt = ic_aligned.div_ceil(32);
+    let oc1_cnt = oc_aligned.div_ceil(16);
+    let mut out = Vec::with_capacity(align_up(oc_aligned * ic_aligned * kh * kw * 2, 64));
+
+    for oc1 in 0..oc1_cnt {
+        let oc2_cnt = (oc_aligned - oc1 * 16).min(16);
+        for ic1 in 0..ic1_cnt {
+            let ic2_cnt = (ic_aligned - ic1 * 32).min(32);
+            for xy in 0..(kh * kw) {
+                let ky = xy / kw;
+                let kx = xy % kw;
+                for oc2 in 0..oc2_cnt {
+                    let oc = oc1 * 16 + oc2;
+                    for ic2 in 0..ic2_cnt {
+                        let ic = ic1 * 32 + ic2;
+                        let val = if oc < out_ch && ic < in_ch {
+                            weights_f32[((oc * in_ch + ic) * kh + ky) * kw + kx]
+                        } else {
+                            0.0f32
+                        };
+                        out.extend_from_slice(&f16::from_f32(val).to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    let padded = align_up(out.len(), 64);
+    out.resize(padded, 0);
+    out
+}
+
+/// Pack FP32 biases for RV1126B (F3) FP16 Conv / DWConv.
+/// Normal Conv: contiguous `f32[align_up(oc, 16)]`.
+/// DWConv: `f32[align_up(oc, 32)]` followed by a 512-byte zeroed BS config table.
+pub fn pack_biases_f3_fp16(out_ch: usize, depthwise: bool, biases_f32: &[f32]) -> Vec<u8> {
+    let bias_len = if depthwise {
+        align_up(out_ch, 32)
+    } else {
+        align_up(out_ch, 16)
+    };
+    let bias_bytes = align_up(bias_len * 4, 64);
+    let total_bytes = if depthwise { bias_bytes + 512 } else { bias_bytes };
+    let mut out = vec![0u8; total_bytes];
+    for oc in 0..out_ch {
+        let v = biases_f32.get(oc).copied().unwrap_or(0.0f32);
+        out[oc * 4..oc * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
