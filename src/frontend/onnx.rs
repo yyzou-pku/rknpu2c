@@ -4829,14 +4829,80 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     }
                 }
 
-                // Static-weight MatMul(X, W_const [K, N]) -> 1x1 Conv.
-                if let Some(w_tp) = inits.get(n.input[1].as_str()) {
+                // Static-weight MatMul(X, W_const [K, N]) -> 1x1 Conv (supports both pre-quantized
+                // per-channel DequantizeLinear(W_i8 [K, N]) and raw float initializers).
+                let static_mm_weight: Option<(usize, usize, Vec<u8>, Vec<f32>)> =
+                    if let Some(dq) = dq_by_out.get(n.input[1].as_str()) {
+                        if let (Some(wq_tp), Some(ws_tp)) = (
+                            inits.get(dq.input[0].as_str()),
+                            inits.get(dq.input[1].as_str()),
+                        ) {
+                            let w_dims: Vec<usize> = wq_tp.dims.iter().map(|&d| d as usize).collect();
+                            if w_dims.len() == 2 && wq_tp.data_type() == 3 {
+                                let (k_dim, n_dim) = (w_dims[0], w_dims[1]);
+                                let raw_kn = extract_raw_bytes(wq_tp);
+                                let mut sc = extract_floats(ws_tp);
+                                if sc.len() == 1 && n_dim > 1 {
+                                    sc = vec![sc[0]; n_dim];
+                                }
+                                if raw_kn.len() == k_dim * n_dim && sc.len() == n_dim {
+                                    let mut w_nk = vec![0u8; n_dim * k_dim];
+                                    for o in 0..n_dim {
+                                        for k in 0..k_dim {
+                                            w_nk[o * k_dim + k] = raw_kn[k * n_dim + o];
+                                        }
+                                    }
+                                    Some((k_dim, n_dim, w_nk, sc))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if let Some(w_tp) = inits.get(n.input[1].as_str()) {
+                        let w_dims: Vec<usize> = w_tp.dims.iter().map(|&d| d as usize).collect();
+                        if w_dims.len() == 2 {
+                            let (k_dim, n_dim) = (w_dims[0], w_dims[1]);
+                            let wf = extract_floats(w_tp);
+                            let mut w_q = vec![0u8; n_dim * k_dim];
+                            let mut w_scales = vec![0.0f32; n_dim];
+                            let mut max_w_sc = 0.0f32;
+                            for o in 0..n_dim {
+                                let mut ma = 0.0f32;
+                                for k in 0..k_dim {
+                                    ma = ma.max(wf[k * n_dim + o].abs());
+                                }
+                                let sc = (ma / 127.0).max(1e-7);
+                                w_scales[o] = sc;
+                                if sc > max_w_sc {
+                                    max_w_sc = sc;
+                                }
+                            }
+                            let min_w_sc = (max_w_sc / 512.0).max(1e-7);
+                            for o in 0..n_dim {
+                                let sc = w_scales[o].max(min_w_sc);
+                                w_scales[o] = sc;
+                                for k in 0..k_dim {
+                                    w_q[o * k_dim + k] =
+                                        (wf[k * n_dim + o] / sc).round().clamp(-127.0, 127.0) as i8 as u8;
+                                }
+                            }
+                            Some((k_dim, n_dim, w_q, w_scales))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some((k_dim, n_dim, w_q, w_scales)) = static_mm_weight {
                     let x_name = resolve_alias(&n.input[0], &alias_map);
                     let mut x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
                     let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
-                    let w_dims: Vec<usize> = w_tp.dims.iter().map(|&d| d as usize).collect();
-                    if w_dims.len() == 2 {
-                        let (k_dim, n_dim) = (w_dims[0], w_dims[1]);
+                    {
                         let x_is_t3d = transposed_3d.contains(&a_cname)
                             || transposed_3d.contains(&canonical_act(&x_name));
                         let xsh = graph.tensors[x.0].shape.clone();
@@ -4881,21 +4947,6 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                             }
                             graph.tensors[y.0].shape = vec![1, n_dim, t_len];
                             transposed_3d.insert(out_cname.clone());
-                        }
-                        let wf = extract_floats(w_tp);
-                        let mut w_q = vec![0u8; n_dim * k_dim];
-                        let mut w_scales = vec![0.0f32; n_dim];
-                        for o in 0..n_dim {
-                            let mut ma = 0.0f32;
-                            for k in 0..k_dim {
-                                ma = ma.max(wf[k * n_dim + o].abs());
-                            }
-                            let sc = (ma / 127.0).max(1e-7);
-                            w_scales[o] = sc;
-                            for k in 0..k_dim {
-                                w_q[o * k_dim + k] =
-                                    (wf[k * n_dim + o] / sc).round().clamp(-127.0, 127.0) as i8 as u8;
-                            }
                         }
                         let in_sc = match graph.tensors[x.0].quant {
                             QuantParam::PerTensor { scale, .. } => scale,

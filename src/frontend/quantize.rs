@@ -1075,7 +1075,44 @@ fn optimize_quant_params(
     optimize_quant_params_with_meta(g, init_map, raw_ranges).0
 }
 
-fn build_qdq_model(mut model: proto::ModelProto, calib: &mut CalibResult) -> Result<proto::ModelProto> {
+/// Compute symmetric INT8 weight scale for one output channel.
+/// When `use_mse` is true (under `--cal-method mse`), searches candidate clip ratios in `[0.76, 1.0]`
+/// to minimize exact L2 weight quantization error.
+fn calc_sym_weight_scale(vals: &[f32], use_mse: bool) -> f32 {
+    let max_abs = vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if max_abs <= 1e-7 {
+        return 1e-7;
+    }
+    let absmax_sc = (max_abs / 127.0).max(1e-7);
+    if !use_mse || vals.len() < 16 {
+        return absmax_sc;
+    }
+    let mut best_sc = absmax_sc;
+    let mut best_err = f64::INFINITY;
+    for step in 0..=24 {
+        let ratio = 1.0 - (step as f32) * 0.01; // 1.00 down to 0.76
+        let sc = (absmax_sc * ratio).max(1e-7);
+        let inv = 1.0 / sc;
+        let mut err = 0.0f64;
+        for &v in vals {
+            let q = (v * inv).round().clamp(-127.0, 127.0);
+            let d = (v - q * sc) as f64;
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sc = sc;
+        }
+    }
+    best_sc
+}
+
+fn build_qdq_model(
+    mut model: proto::ModelProto,
+    calib: &mut CalibResult,
+    cal_method: CalibMethod,
+) -> Result<proto::ModelProto> {
+    let use_mse_weights = cal_method == CalibMethod::Mse;
     let g = model
         .graph
         .as_mut()
@@ -1376,8 +1413,16 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: &mut CalibResult) -> Res
             }
         }
 
-        // Quantize weights (per-channel symmetric INT8) and biases (INT32) for Conv / ConvTranspose / Gemm
-        if matches!(op.as_str(), "Conv" | "ConvTranspose" | "Gemm") && node.input.len() >= 2 {
+        // Quantize weights (per-channel symmetric INT8) and biases (INT32) for
+        // Conv / ConvTranspose / Gemm / static-weight 2D MatMul.
+        let is_static_2d_matmul = op == "MatMul"
+            && node.input.len() == 2
+            && init_map
+                .get(&node.input[1])
+                .map_or(false, |t| t.dims.len() == 2 && t.dims[1] > 1);
+        if (matches!(op.as_str(), "Conv" | "ConvTranspose" | "Gemm") || is_static_2d_matmul)
+            && node.input.len() >= 2
+        {
             let in_orig = {
                 // Recover pre-DQ activation name to look up input scale for bias quantization
                 let raw_in = &node.input[0];
@@ -1422,7 +1467,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: &mut CalibResult) -> Res
                         }
                     }
                 }
-                let ch_axis: usize = if op == "ConvTranspose" && w_dims.len() >= 2 {
+                let ch_axis: usize = if (op == "ConvTranspose" || is_static_2d_matmul) && w_dims.len() >= 2 {
                     1
                 } else {
                     0
@@ -1436,8 +1481,7 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: &mut CalibResult) -> Res
                     let mut max_w_sc = 0.0f32;
                     for c in 0..oc {
                         let slice = &w_f32[c * inner..(c + 1) * inner];
-                        let max_abs = slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                        let sc = (max_abs / 127.0).max(1e-7);
+                        let sc = calc_sym_weight_scale(slice, use_mse_weights);
                         w_scales[c] = sc;
                         if sc > max_w_sc {
                             max_w_sc = sc;
@@ -1456,19 +1500,18 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: &mut CalibResult) -> Res
                         }
                     }
                 } else {
-                    // ConvTranspose: [IC, OC, KH, KW], quantize along axis 1 (OC)
+                    // ConvTranspose `[IC, OC, KH, KW]` or MatMul `[IC, OC]`: quantize along axis 1 (OC)
                     let ic = w_dims[0] as usize;
-                    let spatial: usize = w_dims[2..].iter().map(|&d| d as usize).product();
+                    let spatial: usize = w_dims[2..].iter().map(|&d| d as usize).product::<usize>().max(1);
                     let mut max_w_sc = 0.0f32;
+                    let mut col_buf = Vec::with_capacity(ic * spatial);
                     for c in 0..oc {
-                        let mut max_abs = 0.0f32;
+                        col_buf.clear();
                         for i_c in 0..ic {
                             let base = (i_c * oc + c) * spatial;
-                            for k in 0..spatial {
-                                max_abs = max_abs.max(w_f32[base + k].abs());
-                            }
+                            col_buf.extend_from_slice(&w_f32[base..base + spatial]);
                         }
-                        let sc = (max_abs / 127.0).max(1e-7);
+                        let sc = calc_sym_weight_scale(&col_buf, use_mse_weights);
                         w_scales[c] = sc;
                         if sc > max_w_sc {
                             max_w_sc = sc;
@@ -1928,7 +1971,7 @@ pub fn quantize_float_onnx(
         }
     }
     let fp32_ref = if diag_quant { Some(model.clone()) } else { None };
-    let qdq_model = build_qdq_model(model, &mut calib)?;
+    let qdq_model = build_qdq_model(model, &mut calib, cal_method)?;
 
     if let Some(fp32_m) = fp32_ref {
         if let Some(s0) = samples.first() {
