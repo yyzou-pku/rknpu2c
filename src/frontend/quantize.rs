@@ -709,104 +709,137 @@ fn ensure_act_qdq(
     Some(dq_name)
 }
 
-fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<proto::ModelProto> {
-    let g = model
-        .graph
-        .as_mut()
-        .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
+fn is_qparam_passthrough(op: &str) -> bool {
+    matches!(
+        op,
+        "MaxPool"
+            | "Resize"
+            | "Reshape"
+            | "Transpose"
+            | "Flatten"
+            | "Squeeze"
+            | "Unsqueeze"
+            | "Split"
+            | "Slice"
+            | "ReduceMax"
+            | "DepthToSpace"
+            | "SpaceToDepth"
+            | "Gather"
+            | "Tile"
+            | "Expand"
+    )
+}
 
-    let mut init_map: HashMap<String, proto::TensorProto> = g
-        .initializer
-        .iter()
-        .map(|t| (t.name().to_string(), t.clone()))
-        .collect();
-
-    let mut extra_inits: Vec<proto::TensorProto> = Vec::new();
-    let mut act_qparams: HashMap<String, (f32, i8)> = HashMap::new();
-    for (name, &(rmin, rmax)) in &calib.ranges {
-        act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
-    }
-
-    // Probability-map `Sigmoid` outputs that directly feed a graph output (or `ReduceSum` ->
-    // graph output, e.g. YOLOv10/YOLO11/YOLO-World/PP-OCR Det class & mask heads) are bounded
-    // in [0, 1] and extremely sparse (99.995% background ~0, a handful of positive peaks ~0.8).
-    // Never let percentile/MSE tail-clipping truncate those sparse positive detections!
-    {
-        let g_outs_set: HashSet<&str> = g.output.iter().map(|v| v.name()).collect();
-        let mut sig_users: HashMap<&str, Vec<&str>> = HashMap::new();
+fn propagate_passthrough_qparams(
+    g: &proto::GraphProto,
+    act_qparams: &mut HashMap<String, (f32, i8)>,
+) -> bool {
+    let mut any_changed = false;
+    for _ in 0..8 {
+        let mut changed = false;
         for node in &g.node {
-            for i in &node.input {
-                if !i.is_empty() {
-                    sig_users.entry(i.as_str()).or_default().push(node.op_type());
-                }
+            if !is_qparam_passthrough(node.op_type()) {
+                continue;
             }
-        }
-        for node in &g.node {
-            if node.op_type() == "Sigmoid" {
-                if let Some(out) = node.output.first() {
-                    let is_prob_out = g_outs_set.contains(out.as_str())
-                        || sig_users
-                            .get(out.as_str())
-                            .map_or(false, |u| u.iter().any(|&op| op == "ReduceSum"));
-                    if is_prob_out {
-                        act_qparams.insert(out.clone(), calc_asym_i8(0.0, 1.0));
-                    }
-                }
-            }
-        }
-    }
-
-    // Hardware data-movement / pooling ops (MaxPool, Resize, Reshape, Transpose, Split, etc.)
-    // do not requantize in hardware; enforce output (scale, zp) == input (scale, zp) so the
-    // QDQ model and NPU hardware stay bit-consistent (matches ORT / RKNN quantizers).
-    for node in &g.node {
-        if matches!(
-            node.op_type(),
-            "MaxPool"
-                | "Resize"
-                | "Reshape"
-                | "Transpose"
-                | "Flatten"
-                | "Squeeze"
-                | "Unsqueeze"
-                | "Split"
-                | "Slice"
-                | "ReduceMax"
-        ) {
             if let Some(in0) = node.input.first() {
                 if let Some(&qp) = act_qparams.get(in0) {
                     for out in &node.output {
-                        if !out.is_empty() {
+                        if !out.is_empty() && act_qparams.get(out) != Some(&qp) {
                             act_qparams.insert(out.clone(), qp);
+                            changed = true;
+                            any_changed = true;
                         }
                     }
                 }
             }
         }
+        if !changed {
+            break;
+        }
+    }
+    any_changed
+}
+
+/// Fixed-point quantization parameter optimizer (`QuantOptimizer`):
+/// 1. Tightens calibrated ranges for mathematically bounded activations (`Relu`, `Sigmoid`,
+///    `Softmax`, `Tanh`) before computing asymmetric int8 `(scale, zp)`.
+/// 2. Protects sparse probability-map `Sigmoid` outputs (`[0, 1]`).
+/// 3. Converges passthrough propagation (`MaxPool`/`Resize`/`Reshape`/`Transpose`/`Split`/...)
+///    and single-use `Concat` branch alignment (`0.98 * in_s <= out_s <= 4.0 * in_s`) in a
+///    fixed-point loop so multi-stage FPN/PAN/UNet chains unlock zero-copy `BufferAliasPass`.
+/// 4. Enforces symmetric quantization (`zp = 0`) on both operands of dynamic `MatMul`/`Einsum`
+///    and re-propagates downstream passthrough ops.
+fn optimize_quant_params(
+    g: &proto::GraphProto,
+    init_map: &HashMap<String, proto::TensorProto>,
+    raw_ranges: &HashMap<String, (f32, f32)>,
+) -> HashMap<String, (f32, i8)> {
+    let mut ranges = raw_ranges.clone();
+
+    // 1. Tighten mathematically bounded activation ranges.
+    for node in &g.node {
+        let Some(out) = node.output.first().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(&(rmin, rmax)) = ranges.get(out.as_str()) else {
+            continue;
+        };
+        let tightened = match node.op_type() {
+            "Relu" => (rmin.max(0.0), rmax.max(1e-5)),
+            "Softmax" | "Sigmoid" => (rmin.max(0.0), rmax.min(1.0).max(1e-5)),
+            "Tanh" => (rmin.max(-1.0), rmax.min(1.0)),
+            _ => continue,
+        };
+        ranges.insert(out.clone(), tightened);
     }
 
-    // Unify single-use Concat branch (scale, zp) with Concat output (scale, zp) when the
-    // scale ratio is reasonable (<= 4x). This enables zero-copy Concat buffer aliasing on
-    // NPU without clipping (Concat's range already covers all branches) and eliminates
-    // multi-MB DDR-to-DDR copy tasks.
-    {
-        let mut prod_of: HashMap<&str, usize> = HashMap::new();
-        let mut use_cnt: HashMap<&str, usize> = HashMap::new();
-        for (idx, n) in g.node.iter().enumerate() {
-            for o in &n.output {
-                if !o.is_empty() {
-                    prod_of.insert(o.as_str(), idx);
-                }
+    let mut act_qparams: HashMap<String, (f32, i8)> = HashMap::with_capacity(ranges.len());
+    for (name, &(rmin, rmax)) in &ranges {
+        act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
+    }
+
+    let g_ins: HashSet<&str> = g.input.iter().map(|v| v.name()).collect();
+    let g_outs: HashSet<&str> = g.output.iter().map(|v| v.name()).collect();
+    let mut prod_of: HashMap<&str, usize> = HashMap::new();
+    let mut use_cnt: HashMap<&str, usize> = HashMap::new();
+    let mut user_ops: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (idx, n) in g.node.iter().enumerate() {
+        for o in &n.output {
+            if !o.is_empty() {
+                prod_of.insert(o.as_str(), idx);
             }
-            for i in &n.input {
-                if !i.is_empty() {
-                    *use_cnt.entry(i.as_str()).or_insert(0) += 1;
+        }
+        for i in &n.input {
+            if !i.is_empty() {
+                *use_cnt.entry(i.as_str()).or_insert(0) += 1;
+                user_ops.entry(i.as_str()).or_default().push(n.op_type());
+            }
+        }
+    }
+
+    // 2. Probability-map `Sigmoid` outputs directly feeding a graph output (or `ReduceSum` ->
+    // graph output, e.g. YOLOv10/YOLO11/YOLO-World/PP-OCR Det class & mask heads) are bounded
+    // in [0, 1] and extremely sparse (99.995% background ~0, a handful of positive peaks ~0.8).
+    // Never let percentile/MSE tail-clipping truncate those sparse positive detections.
+    for node in &g.node {
+        if node.op_type() == "Sigmoid" {
+            if let Some(out) = node.output.first() {
+                let is_prob_out = g_outs.contains(out.as_str())
+                    || user_ops
+                        .get(out.as_str())
+                        .map_or(false, |u| u.iter().any(|&op| op == "ReduceSum"));
+                if is_prob_out {
+                    act_qparams.insert(out.clone(), calc_asym_i8(0.0, 1.0));
                 }
             }
         }
-        let g_ins: HashSet<&str> = g.input.iter().map(|v| v.name()).collect();
-        let g_outs: HashSet<&str> = g.output.iter().map(|v| v.name()).collect();
+    }
 
+    // 3. Fixed-point passthrough propagation + single-use Concat branch unification.
+    for _ in 0..4 {
+        propagate_passthrough_qparams(g, &mut act_qparams);
+
+        let mut concat_changed = false;
         for node in &g.node {
             if node.op_type() != "Concat" {
                 continue;
@@ -824,7 +857,11 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                 let Some(&in_qp) = act_qparams.get(inp.as_str()) else {
                     continue;
                 };
-                if in_qp.0 <= 0.0 || out_qp.0 < in_qp.0 * 0.98 || out_qp.0 > in_qp.0 * 4.0 {
+                if in_qp == out_qp
+                    || in_qp.0 <= 0.0
+                    || out_qp.0 < in_qp.0 * 0.98
+                    || out_qp.0 > in_qp.0 * 4.0
+                {
                     continue;
                 }
                 // Walk backwards through single-use non-requantizing ops (Resize/MaxPool/etc.)
@@ -872,100 +909,82 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
                 }
                 if ok {
                     for tname in chain {
-                        act_qparams.insert(tname, out_qp);
-                    }
-                }
-            }
-        }
-        // Re-propagate non-requantizing ops in case an upstream multi-use producer was unified.
-        for node in &g.node {
-            if matches!(
-                node.op_type(),
-                "MaxPool"
-                    | "Resize"
-                    | "Reshape"
-                    | "Transpose"
-                    | "Flatten"
-                    | "Squeeze"
-                    | "Unsqueeze"
-                    | "Split"
-                    | "Slice"
-                    | "ReduceMax"
-            ) {
-                if let Some(in0) = node.input.first() {
-                    if let Some(&qp) = act_qparams.get(in0) {
-                        for out in &node.output {
-                            if !out.is_empty() {
-                                act_qparams.insert(out.clone(), qp);
-                            }
+                        if act_qparams.get(&tname) != Some(&out_qp) {
+                            act_qparams.insert(tname, out_qp);
+                            concat_changed = true;
                         }
                     }
                 }
             }
         }
+        if !concat_changed {
+            break;
+        }
+    }
+    propagate_passthrough_qparams(g, &mut act_qparams);
 
-        // Enforce symmetric quantization (zp = 0) on both operands of dynamic activation x activation
-        // MatMul nodes (and walk back through non-requantizing layout ops like Transpose/Split/Reshape)
-        // so CNA 1x1 dynamic MatMul has zero input/weight zero-point correction terms.
-        let mut sym_roots: Vec<String> = Vec::new();
-        for node in &g.node {
-            if (node.op_type() == "MatMul" || node.op_type() == "Einsum")
-                && node.input.len() >= 2
-                && !init_map.contains_key(&node.input[0])
-                && !init_map.contains_key(&node.input[1])
-            {
-                for inp in &node.input[..2] {
-                    let mut cur = inp.as_str();
-                    while !cur.is_empty() {
-                        sym_roots.push(cur.to_string());
-                        if let Some(&pi) = prod_of.get(cur) {
-                            let pn = &g.node[pi];
-                            if matches!(
-                                pn.op_type(),
-                                "Transpose" | "Reshape" | "Split" | "Slice" | "Flatten" | "Squeeze" | "Unsqueeze" | "Cast"
-                            ) {
-                                cur = pn.input.first().map(|s| s.as_str()).unwrap_or("");
-                                continue;
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if !sym_roots.is_empty() {
-            for tname in sym_roots {
-                if let Some(&(rmin, rmax)) = calib.ranges.get(&tname) {
-                    act_qparams.insert(tname, calc_sym_i8(rmin, rmax));
-                }
-            }
-            for node in &g.node {
-                if matches!(
-                    node.op_type(),
-                    "MaxPool"
-                        | "Resize"
-                        | "Reshape"
-                        | "Transpose"
-                        | "Flatten"
-                        | "Squeeze"
-                        | "Unsqueeze"
-                        | "Split"
-                        | "Slice"
-                        | "ReduceMax"
-                ) {
-                    if let Some(in0) = node.input.first() {
-                        if let Some(&qp) = act_qparams.get(in0) {
-                            for out in &node.output {
-                                if !out.is_empty() {
-                                    act_qparams.insert(out.clone(), qp);
-                                }
-                            }
+    // 4. Enforce symmetric quantization (zp = 0) on both operands of dynamic activation x
+    // activation MatMul/Einsum nodes (walking back through layout ops) so CNA 1x1 dynamic
+    // MatMul has zero input/weight zero-point correction terms.
+    let mut sym_roots: Vec<String> = Vec::new();
+    for node in &g.node {
+        if (node.op_type() == "MatMul" || node.op_type() == "Einsum")
+            && node.input.len() >= 2
+            && !init_map.contains_key(&node.input[0])
+            && !init_map.contains_key(&node.input[1])
+        {
+            for inp in &node.input[..2] {
+                let mut cur = inp.as_str();
+                while !cur.is_empty() {
+                    sym_roots.push(cur.to_string());
+                    if let Some(&pi) = prod_of.get(cur) {
+                        let pn = &g.node[pi];
+                        if matches!(
+                            pn.op_type(),
+                            "Transpose"
+                                | "Reshape"
+                                | "Split"
+                                | "Slice"
+                                | "Flatten"
+                                | "Squeeze"
+                                | "Unsqueeze"
+                                | "Cast"
+                        ) {
+                            cur = pn.input.first().map(|s| s.as_str()).unwrap_or("");
+                            continue;
                         }
                     }
+                    break;
                 }
             }
         }
     }
+    if !sym_roots.is_empty() {
+        for tname in sym_roots {
+            if let Some(&(rmin, rmax)) = ranges.get(&tname) {
+                act_qparams.insert(tname, calc_sym_i8(rmin, rmax));
+            }
+        }
+        propagate_passthrough_qparams(g, &mut act_qparams);
+    }
+
+    act_qparams
+}
+
+fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<proto::ModelProto> {
+    let g = model
+        .graph
+        .as_mut()
+        .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
+
+    let mut init_map: HashMap<String, proto::TensorProto> = g
+        .initializer
+        .iter()
+        .map(|t| (t.name().to_string(), t.clone()))
+        .collect();
+
+    let mut extra_inits: Vec<proto::TensorProto> = Vec::new();
+    let act_qparams = optimize_quant_params(g, &init_map, &calib.ranges);
 
     // Track which activation tensors already have Q->DQ inserted (tensor_name -> dq_name)
     let mut act_dq_name: HashMap<String, String> = HashMap::new();
@@ -1631,5 +1650,76 @@ mod tests {
         let (_, kl_hi) = compute_kl_range(min_v, max_v, &hist, total);
         assert!(p_hi < 5.0, "Percentile failed to clip outlier: p_hi={p_hi}");
         assert!(kl_hi < 15.0, "KL failed to clip outlier: kl_hi={kl_hi}");
+    }
+
+    #[test]
+    fn quant_optimizer_tightens_bounds_and_aligns_concat_and_matmul() {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 4, 4, 4], 1));
+        g.output.push(make_value_info("y".into(), &[1, 8, 4, 4], 1));
+
+        // Relu (with noisy negative calibrated min) -> Resize -> Concat
+        g.node.push(proto::NodeProto {
+            input: vec!["x".into()],
+            output: vec!["r0".into()],
+            op_type: Some("Relu".into()),
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            input: vec!["r0".into()],
+            output: vec!["r0_up".into()],
+            op_type: Some("Resize".into()),
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            input: vec!["x".into()],
+            output: vec!["s0".into()],
+            op_type: Some("Softmax".into()),
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            input: vec!["r0_up".into(), "s0".into()],
+            output: vec!["y".into()],
+            op_type: Some("Concat".into()),
+            ..Default::default()
+        });
+        // Dynamic MatMul branch: q_t = Transpose(q) -> MatMul(q_t, k)
+        g.node.push(proto::NodeProto {
+            input: vec!["q".into()],
+            output: vec!["q_t".into()],
+            op_type: Some("Transpose".into()),
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            input: vec!["q_t".into(), "k".into()],
+            output: vec!["mm_out".into()],
+            op_type: Some("MatMul".into()),
+            ..Default::default()
+        });
+
+        let mut ranges = HashMap::new();
+        ranges.insert("x".into(), (-2.0, 2.0));
+        ranges.insert("r0".into(), (-0.5, 2.0)); // Relu should tighten lo to 0.0 -> scale ~2/255
+        ranges.insert("r0_up".into(), (-0.5, 2.0));
+        ranges.insert("s0".into(), (-0.1, 1.3)); // Softmax should tighten to [0, 1]
+        ranges.insert("y".into(), (0.0, 3.0)); // Concat output scale = 3/255 (within 4x of r0 & s0)
+        ranges.insert("q".into(), (-1.0, 3.0));
+        ranges.insert("q_t".into(), (-1.0, 3.0));
+        ranges.insert("k".into(), (-2.0, 0.5));
+        ranges.insert("mm_out".into(), (-4.0, 4.0));
+
+        let init_map = HashMap::new();
+        let qparams = optimize_quant_params(&g, &init_map, &ranges);
+
+        // Concat branch r0 -> r0_up and s0 unified to y's (scale, zp)
+        assert_eq!(qparams["r0"], qparams["y"]);
+        assert_eq!(qparams["r0_up"], qparams["y"]);
+        assert_eq!(qparams["s0"], qparams["y"]);
+        assert_eq!(qparams["y"].1, -128); // [0.0, 3.0] -> zp == -128
+
+        // Dynamic MatMul operands forced symmetric (zp == 0)
+        assert_eq!(qparams["q"].1, 0);
+        assert_eq!(qparams["q_t"], qparams["q"]);
+        assert_eq!(qparams["k"].1, 0);
     }
 }
