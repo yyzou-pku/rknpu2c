@@ -140,6 +140,7 @@ pub fn load_onnx_to_graph(
     override_shape: Option<&[usize]>,
     diag_quant: bool,
     equalize: bool,
+    ibc: bool,
 ) -> Result<Graph> {
     let mut model = decode_model(in_path)?;
 
@@ -160,6 +161,7 @@ pub fn load_onnx_to_graph(
             save_qdq,
             diag_quant,
             equalize,
+            ibc,
         )?;
         model = qdq_model;
         calib_opt = Some(calib);

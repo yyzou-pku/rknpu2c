@@ -54,6 +54,10 @@ struct Cli {
     /// Apply pre-quantization CLE + SmoothQuant channel equalization
     #[arg(long)]
     equalize: bool,
+
+    /// Apply Iterative Bias Correction (IBC) on Conv/ConvTranspose/Gemm layers
+    #[arg(long)]
+    ibc: bool,
 }
 
 fn main() -> Result<()> {
@@ -78,6 +82,7 @@ fn main() -> Result<()> {
         in_shape.as_deref(),
         cli.diag_quant,
         cli.equalize,
+        cli.ibc,
     )?;
 
     if cli.dump_ir {

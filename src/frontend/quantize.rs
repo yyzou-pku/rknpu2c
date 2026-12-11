@@ -1111,6 +1111,7 @@ fn build_qdq_model(
     mut model: proto::ModelProto,
     calib: &mut CalibResult,
     cal_method: CalibMethod,
+    ibc: bool,
 ) -> Result<proto::ModelProto> {
     let use_mse_weights = cal_method == CalibMethod::Mse;
     let g = model
@@ -1536,7 +1537,7 @@ fn build_qdq_model(
                 let w_zp_name = format!("{w_name}_zero_point");
                 let w_dq_name = format!("{w_name}_DequantizeLinear_Output");
 
-                extra_inits.push(make_i8_tensor(w_q_name.clone(), w_dims, &w_q));
+                extra_inits.push(make_i8_tensor(w_q_name.clone(), w_dims.clone(), &w_q));
                 extra_inits.push(make_f32_tensor(w_sc_name.clone(), vec![oc as i64], &w_scales));
                 extra_inits.push(make_i8_tensor(w_zp_name.clone(), vec![oc as i64], &vec![0i8; oc]));
 
@@ -1556,47 +1557,118 @@ fn build_qdq_model(
                 });
                 node.input[1] = w_dq_name;
 
-                // Quantize bias to INT32 if present
-                if node.input.len() >= 3 {
-                    let b_name = node.input[2].clone();
-                    if let Some(b_tp) = init_map.get(&b_name) {
-                        let mut b_f32 = extract_f32(b_tp);
-                        if b_f32.len() == 1 && oc > 1 {
-                            b_f32 = vec![b_f32[0]; oc];
-                        }
-                        let b_len = b_f32.len();
-                        let mut b_q = vec![0i32; b_len];
-                        let mut b_scales = vec![0.0f32; b_len];
-                        for c in 0..b_len {
-                            let ws = w_scales.get(c).copied().unwrap_or(w_scales[0]);
-                            let bs = (in_scale * ws).max(1e-12);
-                            b_scales[c] = bs;
-                            b_q[c] = ((b_f32[c] as f64) / (bs as f64)).round() as i32;
-                        }
-                        let b_q_name = format!("{b_name}_quantized");
-                        let b_sc_name = format!("{b_name}_scale");
-                        let b_zp_name = format!("{b_name}_zero_point");
-                        let b_dq_name = format!("{b_name}_DequantizeLinear_Output");
-
-                        extra_inits.push(make_i32_tensor(b_q_name.clone(), vec![b_len as i64], &b_q));
-                        extra_inits.push(make_f32_tensor(b_sc_name.clone(), vec![b_len as i64], &b_scales));
-                        extra_inits.push(make_i32_tensor(b_zp_name.clone(), vec![b_len as i64], &vec![0i32; b_len]));
-
-                        let b_axis_attr = proto::AttributeProto {
-                            name: Some("axis".to_string()),
-                            i: Some(0),
-                            r#type: Some(2), // INT
-                            ..Default::default()
+                // Analytical Bias Correction (IBC): compensate per-channel output mean drift
+                // caused by weight quantization: delta_b[oc] = sum_{ic,kh,kw} (W - W_hat) * E[x_ic].
+                // Purely local per layer (zero downstream double-counting) and O(weights) fast.
+                let mut ibc_delta = vec![0.0f32; oc];
+                let mut has_ibc_delta = false;
+                if ibc && matches!(op.as_str(), "Conv" | "Gemm") && ch_axis == 0 {
+                    if let Some(in_mean) = calib.ch_mean.get(&in_orig) {
+                        let group = if op == "Conv" {
+                            node.attribute
+                                .iter()
+                                .find(|a| a.name() == "group")
+                                .map_or(1usize, |a| a.i().max(1) as usize)
+                        } else {
+                            1usize
                         };
-                        qdq_nodes.push(proto::NodeProto {
-                            input: vec![b_q_name, b_sc_name, b_zp_name],
-                            output: vec![b_dq_name.clone()],
-                            name: Some(format!("{b_name}_DequantizeLinear")),
-                            op_type: Some("DequantizeLinear".to_string()),
-                            attribute: vec![b_axis_attr],
-                            ..Default::default()
-                        });
+                        let ic_per_g = w_dims.get(1).copied().unwrap_or(0) as usize;
+                        let spatial: usize = w_dims
+                            .get(2..)
+                            .map(|s| s.iter().map(|&d| d as usize).product::<usize>())
+                            .unwrap_or(1)
+                            .max(1);
+                        let oc_per_g = oc / group.max(1);
+                        if ic_per_g > 0 && oc_per_g > 0 && ic_per_g * group == in_mean.len() {
+                            for c in 0..oc {
+                                let g_idx = c / oc_per_g;
+                                let sc = w_scales[c];
+                                let mut corr = 0.0f64;
+                                for i in 0..ic_per_g {
+                                    let mu = in_mean[g_idx * ic_per_g + i] as f64;
+                                    let base = (c * ic_per_g + i) * spatial;
+                                    for k in 0..spatial {
+                                        let w_orig = w_f32[base + k] as f64;
+                                        let w_dq = (w_q[base + k] as f64) * (sc as f64);
+                                        corr += (w_orig - w_dq) * mu;
+                                    }
+                                }
+                                if corr.is_finite() {
+                                    ibc_delta[c] = corr as f32;
+                                    if corr.abs() > 1e-6 {
+                                        has_ibc_delta = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Quantize bias to INT32 if present (or synthesize one when IBC has non-zero correction)
+                let existing_bias_f32 = if node.input.len() >= 3 {
+                    init_map.get(&node.input[2]).map(|b_tp| {
+                        let mut bf = extract_f32(b_tp);
+                        if bf.len() == 1 && oc > 1 {
+                            bf = vec![bf[0]; oc];
+                        }
+                        bf
+                    })
+                } else {
+                    None
+                };
+                if let Some(mut b_f32) = existing_bias_f32.or_else(|| {
+                    if has_ibc_delta {
+                        Some(vec![0.0f32; oc])
+                    } else {
+                        None
+                    }
+                }) {
+                    let b_name = if node.input.len() >= 3 && !node.input[2].is_empty() {
+                        node.input[2].clone()
+                    } else {
+                        format!("{w_name}_ibc_b")
+                    };
+                    if has_ibc_delta && b_f32.len() == oc {
+                        for c in 0..oc {
+                            b_f32[c] += ibc_delta[c];
+                        }
+                    }
+                    let b_len = b_f32.len();
+                    let mut b_q = vec![0i32; b_len];
+                    let mut b_scales = vec![0.0f32; b_len];
+                    for c in 0..b_len {
+                        let ws = w_scales.get(c).copied().unwrap_or(w_scales[0]);
+                        let bs = (in_scale * ws).max(1e-12);
+                        b_scales[c] = bs;
+                        b_q[c] = ((b_f32[c] as f64) / (bs as f64)).round() as i32;
+                    }
+                    let b_q_name = format!("{b_name}_quantized");
+                    let b_sc_name = format!("{b_name}_scale");
+                    let b_zp_name = format!("{b_name}_zero_point");
+                    let b_dq_name = format!("{b_name}_DequantizeLinear_Output");
+
+                    extra_inits.push(make_i32_tensor(b_q_name.clone(), vec![b_len as i64], &b_q));
+                    extra_inits.push(make_f32_tensor(b_sc_name.clone(), vec![b_len as i64], &b_scales));
+                    extra_inits.push(make_i32_tensor(b_zp_name.clone(), vec![b_len as i64], &vec![0i32; b_len]));
+
+                    let b_axis_attr = proto::AttributeProto {
+                        name: Some("axis".to_string()),
+                        i: Some(0),
+                        r#type: Some(2), // INT
+                        ..Default::default()
+                    };
+                    qdq_nodes.push(proto::NodeProto {
+                        input: vec![b_q_name, b_sc_name, b_zp_name],
+                        output: vec![b_dq_name.clone()],
+                        name: Some(format!("{b_name}_DequantizeLinear")),
+                        op_type: Some("DequantizeLinear".to_string()),
+                        attribute: vec![b_axis_attr],
+                        ..Default::default()
+                    });
+                    if node.input.len() >= 3 {
                         node.input[2] = b_dq_name;
+                    } else {
+                        node.input.push(b_dq_name);
                     }
                 }
             }
@@ -1956,6 +2028,7 @@ pub fn quantize_float_onnx(
     save_qdq: Option<&Path>,
     diag_quant: bool,
     equalize: bool,
+    ibc: bool,
 ) -> Result<(proto::ModelProto, CalibResult)> {
     prepare_static_onnx(&mut model, override_shape)?;
     let samples = load_calibration_samples(cal_npy, in_shape)?;
@@ -1971,11 +2044,11 @@ pub fn quantize_float_onnx(
         }
     }
     let fp32_ref = if diag_quant { Some(model.clone()) } else { None };
-    let qdq_model = build_qdq_model(model, &mut calib, cal_method)?;
+    let qdq_model = build_qdq_model(model, &mut calib, cal_method, ibc)?;
 
-    if let Some(fp32_m) = fp32_ref {
-        if let Some(s0) = samples.first() {
-            match diagnose_quant_sensitivity(&fp32_m, &qdq_model, &calib, in_shape, s0) {
+    if diag_quant {
+        if let (Some(fp32_m), Some(s0)) = (&fp32_ref, samples.first()) {
+            match diagnose_quant_sensitivity(fp32_m, &qdq_model, &calib, in_shape, s0) {
                 Ok(diags) => print_quant_diag_report(&diags),
                 Err(e) => eprintln!("[diag-quant] warning: diagnostic failed: {e:#}"),
             }
@@ -2167,5 +2240,48 @@ mod tests {
         assert_eq!(qparams["q"].1, 0);
         assert_eq!(qparams["q_t"], qparams["q"]);
         assert_eq!(qparams["k"].1, 0);
+    }
+
+    #[test]
+    fn analytical_ibc_eliminates_weight_rounding_drift() {
+        // 1x1 Conv with 1 output channel, 2 input channels, weight = [1.0, 0.004] (0.004 rounds to 0
+        // under INT8 scale 1/127), input channel means = [0.0, 100.0].
+        // Weight rounding error on ch 1 is +0.004 * 100.0 = +0.4 -> IBC should add +0.4 to bias!
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 2, 2, 2], 1));
+        g.output.push(make_value_info("y".into(), &[1, 1, 2, 2], 1));
+        g.initializer
+            .push(make_f32_tensor("w".into(), vec![1, 2, 1, 1], &[1.0, 0.003]));
+        g.initializer.push(make_f32_tensor("b".into(), vec![1], &[0.0]));
+        g.node.push(proto::NodeProto {
+            op_type: Some("Conv".into()),
+            input: vec!["x".into(), "w".into(), "b".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+        let model = proto::ModelProto {
+            graph: Some(g),
+            ..Default::default()
+        };
+        let mut calib = CalibResult {
+            ranges: HashMap::from([("x".into(), (-1.0, 100.0)), ("y".into(), (-1.0, 100.0))]),
+            observed_ranges: HashMap::from([("x".into(), (-1.0, 100.0)), ("y".into(), (-1.0, 100.0))]),
+            ch_abs_max: HashMap::new(),
+            ch_mean: HashMap::from([("x".into(), vec![0.0, 100.0])]),
+            shapes: HashMap::from([("x".into(), vec![1, 2, 2, 2]), ("y".into(), vec![1, 1, 2, 2])]),
+            symmetric_tensors: HashSet::new(),
+            locked_tensors: HashSet::new(),
+        };
+        let qdq = build_qdq_model(model, &mut calib, CalibMethod::Kl, true).unwrap();
+        let qg = qdq.graph.as_ref().unwrap();
+        let bq = qg.initializer.iter().find(|t| t.name() == "b_quantized").unwrap();
+        let bsc = qg.initializer.iter().find(|t| t.name() == "b_scale").unwrap();
+        let b_q_val = i32::from_le_bytes(bq.raw_data()[..4].try_into().unwrap());
+        let b_sc_val = extract_f32(bsc)[0];
+        let b_deq = (b_q_val as f32) * b_sc_val;
+        assert!(
+            (b_deq - 0.3).abs() < 0.02,
+            "Analytical IBC expected ~0.3 bias correction, got {b_deq}"
+        );
     }
 }
