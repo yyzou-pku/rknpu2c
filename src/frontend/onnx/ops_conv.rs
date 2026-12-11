@@ -3,7 +3,7 @@
 use super::ctx::ImportCtx;
 use super::proto;
 use super::proto_util::*;
-use crate::ir::graph::{ActKind, GraphOp, QuantParam};
+use crate::ir::graph::{ActKind, GraphOp};
 use anyhow::{bail, Result};
 
 /// Compute explicit `[top, left, bottom, right]` pads, resolving `SAME_UPPER` / `SAME_LOWER`
@@ -236,20 +236,7 @@ impl<'a> ImportCtx<'a> {
             }
             "Einsum" => {
                 let eq = attr_str(n, "equation").unwrap_or("");
-                if eq == "bchw,bkc->bkhw" && n.input.len() == 2 {
-                    let (feat, mut txt, y) = self.binary_io(n)?;
-                    txt = self.maybe_transpose_3d(&n.input[1], txt);
-                    self.graph.add_node(
-                        node_name,
-                        GraphOp::MatMul {
-                            trans_a: true,
-                            trans_b: false,
-                            scale_mul: 1.0,
-                        },
-                        vec![txt, feat],
-                        vec![y],
-                    );
-                } else if n.input.len() == 2 {
+                if n.input.len() == 2 {
                     let (a, b, y) = self.binary_io(n)?;
                     self.graph.emit_einsum(node_name, a, b, y, eq.to_string());
                 } else {
@@ -257,133 +244,30 @@ impl<'a> ImportCtx<'a> {
                 }
             }
             "MatMul" => {
-                let a_cname = self.canonical_act(&n.input[0]);
-                let b_cname = self.canonical_act(&n.input[1]);
-                let out_cname = self.canonical_act(&n.output[0]);
-
-                // Batched multi-head dynamic MatMul: [1, H, M, K] @ [1, H, K, N] -> [1, H, M, N].
-                if let (Some((a_heads, a_t)), Some((b_heads, b_t))) = (
-                    self.layout.multi_head.get(&a_cname).cloned(),
-                    self.layout.multi_head.get(&b_cname).cloned(),
-                ) {
-                    if a_heads.len() == b_heads.len() {
-                        let out_q = self
-                            .qparams_of(out_cname.as_str())
-                            .ok()
-                            .map(|(scale, zp)| QuantParam::PerTensor { scale, zp })
-                            .unwrap_or(QuantParam::PerTensor {
-                                scale: 1.0 / 127.0,
-                                zp: 0,
-                            });
-                        let h_dtype = self.graph.tensors[a_heads[0].0].dtype;
-                        let out_sh_orig = self
-                            .shapes
-                            .get(out_cname.as_str())
-                            .or_else(|| self.shapes.get(n.output[0].as_str()))
-                            .cloned()
-                            .unwrap_or_default();
-                        let (m_out, n_out) = if out_sh_orig.len() >= 2 {
-                            (
-                                out_sh_orig[out_sh_orig.len() - 2],
-                                out_sh_orig[out_sh_orig.len() - 1],
-                            )
-                        } else {
-                            (1, 1)
-                        };
-                        // Algebraic identity: (A^T @ B) == (B^T @ A)^T.
-                        let swap_trans = a_t && !b_t;
-                        let swap_both = a_t && b_t;
-                        let out_is_t = swap_trans || swap_both;
-                        let mm_scale = self
-                            .layout
-                            .multi_head_scale
-                            .get(&a_cname)
-                            .copied()
-                            .unwrap_or(1.0)
-                            * self
-                                .layout
-                                .multi_head_scale
-                                .get(&b_cname)
-                                .copied()
-                                .unwrap_or(1.0);
-                        let mut out_heads = Vec::with_capacity(a_heads.len());
-                        for (hi, (&ha, &hb)) in a_heads.iter().zip(b_heads.iter()).enumerate() {
-                            let (lhs, rhs, ta, tb, phys_m, phys_n) = if swap_trans {
-                                (hb, ha, true, false, n_out, m_out)
-                            } else if swap_both {
-                                (hb, ha, false, false, n_out, m_out)
-                            } else {
-                                (ha, hb, a_t, b_t, m_out, n_out)
-                            };
-                            let rhs_sh = &self.graph.tensors[rhs.0].shape;
-                            let h_out_sh =
-                                if !tb && rhs_sh.len() == 4 && rhs_sh[2] * rhs_sh[3] == phys_n {
-                                    vec![1, phys_m, rhs_sh[2], rhs_sh[3]]
-                                } else {
-                                    vec![1, phys_m, phys_n]
-                                };
-                            let oh = self.graph.add_intermediate(
-                                format!("{out_cname}_h{hi}"),
-                                h_out_sh,
-                                h_dtype,
-                                out_q.clone(),
-                            );
-                            self.graph.add_node(
-                                format!("{node_name}_h{hi}"),
-                                GraphOp::MatMul {
-                                    trans_a: ta,
-                                    trans_b: tb,
-                                    scale_mul: mm_scale,
-                                },
-                                vec![lhs, rhs],
-                                vec![oh],
-                            );
-                            out_heads.push(oh);
-                        }
-                        self.finish_multi_head(&[&a_cname, &b_cname], out_cname, out_heads, out_is_t);
-                        return Ok(true);
-                    }
-                }
-
-                // Static-weight MatMul(X, W_const [K, N]) -> 1x1 Conv.
+                // Static-weight MatMul(X, W_const [K, N]): attach transposed `[N, K]` INT8 weight
+                // as a Constant GraphTensor; `NdTo4dPass` lowers to 1x1 Conv with NLC layout.
                 if let Some((k_dim, n_dim, w_q, w_scales)) = self.extract_static_matmul_weight(&n.input[1]) {
-                    let (mut x, y) = self.unary_io(n)?;
-                    let x_is_t3d = self.is_transposed_3d(&n.input[0]);
-                    let xsh = self.graph.tensors[x.0].shape.clone();
-                    if x_is_t3d {
-                        let l_dim = if xsh.len() == 4 { xsh[2] * xsh[3] } else { xsh[2] };
-                        self.graph.tensors[y.0].shape =
-                            if xsh.len() == 4 && (l_dim <= 64 || (xsh[2] > 1 && xsh[3] > 1)) {
-                                vec![1, n_dim, xsh[2], xsh[3]]
-                            } else {
-                                vec![1, n_dim, l_dim]
-                            };
-                        self.layout.transposed_3d.insert(out_cname.clone());
-                        if let Some(&wp) = self.layout.win_partition.get(&a_cname) {
-                            self.layout.win_partition.insert(out_cname, wp);
-                        }
-                    } else if xsh.len() == 3 && (xsh[0] == 1 || xsh[1] == 1) && xsh[2] == k_dim {
-                        let t_len = if xsh[0] == 1 { xsh[1] } else { xsh[0] };
-                        x = self.ensure_transposed_3d(x, t_len, k_dim);
-                        self.graph.tensors[y.0].shape = vec![1, n_dim, t_len];
-                        self.layout.transposed_3d.insert(out_cname);
-                    }
-                    let in_sc = self.graph.tensor_scale(x);
+                    let (x, y) = self.unary_io(n)?;
                     let w_tid = self.graph.add_weight_i8(
                         format!("{node_name}_mm_w"),
-                        vec![n_dim, k_dim, 1, 1],
-                        w_scales.clone(),
+                        vec![n_dim, k_dim],
+                        w_scales,
                         w_q,
                     );
-                    let b_tid =
-                        self.graph
-                            .add_zero_bias(format!("{node_name}_mm_b"), in_sc, &w_scales);
-                    self.graph
-                        .add_conv1x1(node_name, x, w_tid, b_tid, y, 1, ActKind::None);
+                    self.graph.add_node(
+                        node_name,
+                        GraphOp::MatMul {
+                            trans_a: false,
+                            trans_b: true,
+                            scale_mul: 1.0,
+                        },
+                        vec![x, w_tid],
+                        vec![y],
+                    );
                     return Ok(true);
                 }
 
-                // Dynamic 3D/4D single-head MatMul(A, B).
+                // Dynamic N-D MatMul(A, B).
                 let (a, b, y) = self.binary_io(n)?;
                 self.graph.add_node(
                     node_name,

@@ -2,7 +2,7 @@
 
 use super::proto;
 use super::proto_util::*;
-use crate::ir::graph::{DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
+use crate::ir::graph::{DType, Graph, QuantParam, TensorId, TensorRole};
 use anyhow::{anyhow, bail, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -24,29 +24,7 @@ pub(super) struct PrescanTables {
     pub gelu_emit_at: HashMap<usize, String>,
     pub hswish_emit_at: HashMap<usize, String>,
     pub ln_emit_at: HashMap<usize, (String, String, String, f32, Option<f32>)>,
-    pub mha_split_emit: HashMap<usize, (String, usize, usize, usize, bool)>,
-    pub mha_merge_emit: HashMap<usize, (String, usize, usize)>,
-    pub yw_dfl_emit: HashMap<usize, (String, usize, usize, Vec<f32>, usize, usize)>,
     pub stft_emit: HashMap<usize, StftMelDesc>,
-}
-
-/// Legacy import-time layout/view tracking state (3D lazy-transpose, multi-head splits,
-/// 5D QKV / 6D Swin window views, batched unrolling). Isolated here so each field can be
-/// progressively migrated to explicit `frontend/passes/` or `transformation/passes/` until
-/// `LayoutState` is eliminated completely.
-#[derive(Default)]
-pub(super) struct LayoutState {
-    pub packed_4d: HashMap<String, (usize, usize, usize)>,
-    pub head_spatial: HashMap<String, (usize, usize)>,
-    pub multi_head: HashMap<String, (Vec<TensorId>, bool)>,
-    pub multi_head_scale: HashMap<String, f32>,
-    pub transposed_3d: HashSet<String>,
-    pub transposed_3d_cache: HashMap<TensorId, TensorId>,
-    pub qkv_5d: HashMap<String, (TensorId, usize, usize, usize, usize)>,
-    pub win_6d: HashMap<String, (usize, usize, usize, usize, bool)>,
-    pub win_partition: HashMap<String, (usize, usize, usize, usize)>,
-    pub win_qkv_4d: HashMap<String, (usize, usize, usize, usize, usize, usize)>,
-    pub win_multi_head: HashMap<String, (usize, usize, usize, usize, usize)>,
 }
 
 pub(super) struct ImportCtx<'a> {
@@ -61,7 +39,6 @@ pub(super) struct ImportCtx<'a> {
     pub graph: Graph,
     pub act_map: HashMap<String, TensorId>,
     pub alias_map: HashMap<String, String>,
-    pub layout: LayoutState,
 }
 
 impl<'a> ImportCtx<'a> {
@@ -106,7 +83,6 @@ impl<'a> ImportCtx<'a> {
             graph: Graph::default(),
             act_map: HashMap::new(),
             alias_map: HashMap::new(),
-            layout: LayoutState::default(),
         }
     }
 
@@ -261,32 +237,6 @@ impl<'a> ImportCtx<'a> {
         Ok(tid)
     }
 
-    /// Lazily transpose a 3D `[1, L, C]` (or `[L, 1, C]`) tensor into NPU-native `[1, C, L]`
-    /// and cache the transposed `TensorId` so repeated consumers share a single Transpose node.
-    pub fn ensure_transposed_3d(&mut self, x: TensorId, t_len: usize, c_dim: usize) -> TensorId {
-        if let Some(&cached) = self.layout.transposed_3d_cache.get(&x) {
-            return cached;
-        }
-        let xt = self.graph.add_intermediate_like(
-            format!("{}_t3d", self.graph.tensors[x.0].name),
-            x,
-            vec![1, c_dim, t_len],
-        );
-        if self.graph.tensors[x.0].shape.first() != Some(&1) {
-            self.graph.tensors[x.0].shape = vec![1, t_len, c_dim];
-        }
-        self.graph.add_node(
-            format!("Transpose_t3d_{}", self.graph.nodes.len()),
-            GraphOp::Transpose {
-                perm: vec![0, 2, 1],
-            },
-            vec![x],
-            vec![xt],
-        );
-        self.layout.transposed_3d_cache.insert(x, xt);
-        xt
-    }
-
     /// Resolve alias and fetch an input activation tensor.
     pub fn act_in(&mut self, raw: &str) -> Result<TensorId> {
         let name = self.resolve_alias(raw);
@@ -298,10 +248,62 @@ impl<'a> ImportCtx<'a> {
         self.get_act(raw, TensorRole::Intermediate)
     }
 
+    /// Fetch an output activation tensor, falling back to `fallback`'s quant params if the ONNX
+    /// shape/view node output was not individually wrapped in Q/DQ.
+    pub fn act_out_or(&mut self, raw: &str, fallback: TensorId) -> Result<TensorId> {
+        let cname = self.canonical_act(raw);
+        if let Some(&tid) = self.act_map.get(&cname) {
+            return Ok(tid);
+        }
+        let q_lookup = if self.q_by_in.contains_key(cname.as_str()) {
+            cname.as_str()
+        } else {
+            raw
+        };
+        let quant = self
+            .qparams_of(q_lookup)
+            .ok()
+            .map(|(scale, zp)| QuantParam::PerTensor { scale, zp })
+            .unwrap_or_else(|| self.graph.tensors[fallback.0].quant.clone());
+        let sh = self
+            .shapes
+            .get(cname.as_str())
+            .or_else(|| self.shapes.get(raw))
+            .cloned()
+            .unwrap_or_else(|| self.graph.tensors[fallback.0].shape.clone());
+        let dtype = self.graph.tensors[fallback.0].dtype;
+        let tid = self.graph.add_tensor(
+            cname.clone(),
+            sh,
+            dtype,
+            quant,
+            TensorRole::Intermediate,
+            None,
+        );
+        self.act_map.insert(cname, tid);
+        Ok(tid)
+    }
+
+    /// Attach a float32 constant tensor with explicit N-D shape to the Graph IR.
+    pub fn add_const_f32_shaped(&mut self, name: String, dims: Vec<usize>, vals: &[f32]) -> TensorId {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.graph.add_tensor(
+            name,
+            dims,
+            DType::Fp32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(bytes),
+        )
+    }
+
     /// Resolve a standard unary node's `(input[0], output[0])` activation pair.
     pub fn unary_io(&mut self, n: &proto::NodeProto) -> Result<(TensorId, TensorId)> {
         let x = self.act_in(&n.input[0])?;
-        let y = self.act_out(&n.output[0])?;
+        let y = self.act_out_or(&n.output[0], x)?;
         Ok((x, y))
     }
 
@@ -309,72 +311,8 @@ impl<'a> ImportCtx<'a> {
     pub fn binary_io(&mut self, n: &proto::NodeProto) -> Result<(TensorId, TensorId, TensorId)> {
         let a = self.act_in(&n.input[0])?;
         let b = self.act_in(&n.input[1])?;
-        let y = self.act_out(&n.output[0])?;
+        let y = self.act_out_or(&n.output[0], a)?;
         Ok((a, b, y))
-    }
-
-    /// Look up Q/DQ params for `out_cname`, falling back to `fallback`'s quantization.
-    pub fn out_qparam_or(&self, out_cname: &str, fallback: TensorId) -> QuantParam {
-        self.qparams_of(out_cname)
-            .ok()
-            .map(|(scale, zp)| QuantParam::PerTensor { scale, zp })
-            .unwrap_or_else(|| self.graph.tensors[fallback.0].quant.clone())
-    }
-
-    /// Check whether `raw` (or its alias target) is tracked in `transposed_3d`.
-    pub fn is_transposed_3d(&self, raw: &str) -> bool {
-        let cname = self.canonical_act(raw);
-        if self.layout.transposed_3d.contains(&cname) {
-            return true;
-        }
-        let resolved = self.resolve_alias(raw);
-        self.layout.transposed_3d.contains(&self.canonical_act(&resolved))
-    }
-
-    /// If `in_raw` is `transposed_3d`, propagate shape, `transposed_3d`, and `win_partition` to `out_raw`.
-    pub fn propagate_t3d(&mut self, in_raw: &str, out_raw: &str, x: TensorId, y: TensorId) -> bool {
-        if !self.is_transposed_3d(in_raw) {
-            return false;
-        }
-        let in_cname = self.canonical_act(in_raw);
-        let out_cname = self.canonical_act(out_raw);
-        self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-        self.layout.transposed_3d.insert(out_cname.clone());
-        if let Some(&wp) = self.layout.win_partition.get(&in_cname) {
-            self.layout.win_partition.insert(out_cname, wp);
-        }
-        true
-    }
-
-    /// If `raw` is not yet `transposed_3d` and `tid` is 3D `[1, L, C]` or `[L, 1, C]`, lazily transpose it.
-    pub fn maybe_transpose_3d(&mut self, raw: &str, tid: TensorId) -> TensorId {
-        if self.is_transposed_3d(raw) {
-            return tid;
-        }
-        let sh = self.graph.tensors[tid.0].shape.clone();
-        if sh.len() == 3 && (sh[0] == 1 || sh[1] == 1) {
-            let t_len = if sh[0] == 1 { sh[1] } else { sh[0] };
-            self.ensure_transposed_3d(tid, t_len, sh[2])
-        } else {
-            tid
-        }
-    }
-
-    /// Register multi-head outputs and propagate `win_multi_head` from any source canonical name.
-    pub fn finish_multi_head(
-        &mut self,
-        src_cnames: &[&str],
-        out_cname: String,
-        out_heads: Vec<TensorId>,
-        is_t: bool,
-    ) {
-        if let Some(&wm) = src_cnames
-            .iter()
-            .find_map(|&s| self.layout.win_multi_head.get(s))
-        {
-            self.layout.win_multi_head.insert(out_cname.clone(), wm);
-        }
-        self.layout.multi_head.insert(out_cname, (out_heads, is_t));
     }
 
     /// Fetch Conv/ConvTranspose bias tensor from `n.input[2]`, or synthesize an all-zero INT32 bias.

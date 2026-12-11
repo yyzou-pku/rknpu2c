@@ -8,6 +8,8 @@
 //! 3. `LogicalLayout::Nlc` (`[1, L, C]`) tensors are tagged consistently across layout-preserving
 //!    ops so downstream passes know logical vs physical axis semantics.
 
+mod lower_nd;
+
 use crate::ir::graph::{Graph, GraphOp, LogicalLayout, NodeId, TensorId, TensorRole};
 use crate::target::TargetSpec;
 use crate::transformation::passes::GraphPass;
@@ -487,6 +489,7 @@ impl GraphPass for NdTo4dPass {
 
     fn run(&self, graph: &mut Graph, _target: &TargetSpec) -> Result<bool> {
         let mut any_changed = lower_nd_graph_patterns(graph);
+        any_changed |= lower_nd::lower_nd_views(graph)?;
         any_changed |= lower_batch_unroll(graph);
 
         for _round in 0..8 {
@@ -679,5 +682,69 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert!(matches!(g.node(live[0]).op, GraphOp::Relu));
         assert_eq!(g.node(live[0]).inputs[0], x);
+    }
+
+    #[test]
+    fn nd_to_4d_fuses_l2norm_and_channel_subsample() {
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor { scale: 0.01, zp: 0 };
+        let x = g.add_tensor("x".into(), vec![1, 64, 8, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+        let t1 = g.add_tensor("t1".into(), vec![1, 8, 8, 64], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let mp = g.add_tensor("mp".into(), vec![1, 8, 8, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let t2 = g.add_tensor("t2".into(), vec![1, 32, 8, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let nrm = g.add_tensor("nrm".into(), vec![1, 1, 8, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let y = g.add_tensor("y".into(), vec![1, 32, 8, 8], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+
+        g.add_node("tr1".into(), GraphOp::Transpose { perm: vec![0, 3, 2, 1] }, vec![x], vec![t1]);
+        g.add_node("mp".into(), GraphOp::MaxPool { kernel: [1, 1], stride: [1, 2], pads: [0; 4] }, vec![t1], vec![mp]);
+        g.add_node("tr2".into(), GraphOp::Transpose { perm: vec![0, 3, 2, 1] }, vec![mp], vec![t2]);
+        g.add_node("rl2".into(), GraphOp::ReduceL2 { axis: 1 }, vec![t2], vec![nrm]);
+        g.add_node("div".into(), GraphOp::Div, vec![t2, nrm], vec![y]);
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        assert!(NdTo4dPass.run(&mut g, &target).unwrap());
+        let live = g.live_node_ids();
+        assert_eq!(live.len(), 2);
+        assert!(matches!(g.node(live[0]).op, GraphOp::ChannelSubsample { stride_c: 2 }));
+        assert!(matches!(g.node(live[1]).op, GraphOp::L2Norm));
+    }
+
+    #[test]
+    fn nd_to_4d_lowers_5d_broadcast_mul_and_6d_window_roundtrip() {
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor { scale: 0.01, zp: 0 };
+        // 6D window partition -> Relu -> 6D window reverse on [1, 32, 14, 14] (2x2 windows of 7x7)
+        let x = g.add_tensor("x".into(), vec![1, 32, 14, 14], DType::Int8, q.clone(), TensorRole::Input, None);
+        let nhwc = g.add_tensor("nhwc".into(), vec![1, 14, 14, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let w6 = g.add_tensor("w6".into(), vec![1, 2, 7, 2, 7, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let w6t = g.add_tensor("w6t".into(), vec![1, 2, 2, 7, 7, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let wp = g.add_tensor("wp".into(), vec![4, 49, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let wr = g.add_tensor("wr".into(), vec![4, 49, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let u6 = g.add_tensor("u6".into(), vec![1, 2, 2, 7, 7, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let u6t = g.add_tensor("u6t".into(), vec![1, 2, 7, 2, 7, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let unhwc = g.add_tensor("unhwc".into(), vec![1, 14, 14, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let y = g.add_tensor("y".into(), vec![1, 32, 14, 14], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+
+        g.add_node("to_nhwc".into(), GraphOp::Transpose { perm: vec![0, 2, 3, 1] }, vec![x], vec![nhwc]);
+        g.add_node("r_w6".into(), GraphOp::Reshape { target_shape: vec![1, 2, 7, 2, 7, 32] }, vec![nhwc], vec![w6]);
+        g.add_node("t_w6".into(), GraphOp::Transpose { perm: vec![0, 1, 3, 2, 4, 5] }, vec![w6], vec![w6t]);
+        g.add_node("r_wp".into(), GraphOp::Reshape { target_shape: vec![4, 49, 32] }, vec![w6t], vec![wp]);
+        g.add_node("relu".into(), GraphOp::Relu, vec![wp], vec![wr]);
+        g.add_node("r_u6".into(), GraphOp::Reshape { target_shape: vec![1, 2, 2, 7, 7, 32] }, vec![wr], vec![u6]);
+        g.add_node("t_u6".into(), GraphOp::Transpose { perm: vec![0, 1, 3, 2, 4, 5] }, vec![u6], vec![u6t]);
+        g.add_node("r_unhwc".into(), GraphOp::Reshape { target_shape: vec![1, 14, 14, 32] }, vec![u6t], vec![unhwc]);
+        g.add_node("to_nchw".into(), GraphOp::Transpose { perm: vec![0, 3, 1, 2] }, vec![unhwc], vec![y]);
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        assert!(NdTo4dPass.run(&mut g, &target).unwrap());
+        let live = g.live_node_ids();
+        assert_eq!(live.len(), 1);
+        assert!(matches!(g.node(live[0]).op, GraphOp::Relu));
+        assert_eq!(g.node(live[0]).inputs[0], x);
+        assert_eq!(g.tensors[g.outputs[0].0].shape, vec![1, 32, 14, 14]);
     }
 }

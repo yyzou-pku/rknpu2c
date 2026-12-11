@@ -126,21 +126,3 @@ pub(super) fn vi_shape(vi: &proto::ValueInfoProto) -> Option<Vec<usize>> {
     }
     Some(dims)
 }
-
-pub(super) fn quantize_f32_asym_i8(vals: &[f32]) -> (Vec<u8>, f32, i32) {
-    let mut lo = 0.0f32;
-    let mut hi = 0.0f32;
-    for &v in vals {
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    let scale = ((hi - lo) / 255.0).max(1e-7);
-    let zp = ((-128.0 - lo / scale).round() as i32).clamp(-128, 127);
-    let data: Vec<u8> = vals
-        .iter()
-        .map(|&v| ((v / scale).round() as i32 + zp).clamp(-128, 127) as i8 as u8)
-        .collect();
-    (data, scale, zp)
-}

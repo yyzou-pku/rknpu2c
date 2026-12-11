@@ -14,7 +14,7 @@ mod prescan;
 mod proto_util;
 
 use crate::frontend::quantize::{quantize_float_onnx, CalibMethod, CalibResult};
-use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole, ValueRange};
+use crate::ir::graph::{Graph, GraphOp, TensorId, TensorRole, ValueRange};
 use anyhow::{anyhow, bail, Result};
 use ctx::ImportCtx;
 use proto_util::*;
@@ -156,172 +156,21 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
 
 impl<'a> ImportCtx<'a> {
     fn finalize_outputs(&mut self, out_name: &str, in_tids: Vec<(TensorId, String)>) -> Result<()> {
-    for ovi in &self.og.output {
-        let oname = ovi.name();
-        let out_cname = self.canonical_act(oname);
-        if let Some((heads, is_t)) = self.layout.multi_head.get(&out_cname).cloned() {
-            let orig_sh = self.shapes.get(oname).cloned().unwrap_or_default();
-            if is_t && orig_sh.len() == 4 && orig_sh[0] == 1 && orig_sh[1] == heads.len() {
-                let (h_cnt, t_len, d_dim) = (orig_sh[1], orig_sh[2], orig_sh[3]);
-                let mut rem = d_dim;
-                let mut factors = Vec::new();
-                for f in [4usize, 3, 2] {
-                    while rem % f == 0 {
-                        factors.push(f);
-                        rem /= f;
-                    }
-                }
-                if rem == 1 && !factors.is_empty() {
-                    let h0_dtype = self.graph.tensors[heads[0].0].dtype;
-                    let h0_quant = self.graph.tensors[heads[0].0].quant.clone();
-                    let out_quant = self.qparams_of(oname)
-                        .ok()
-                        .map(|(scale, zp)| QuantParam::PerTensor { scale, zp })
-                        .unwrap_or_else(|| h0_quant.clone());
-                    let ws = 1.0f32 / 127.0f32;
-                    let mut exp_heads = Vec::with_capacity(h_cnt);
-                    for (hi, htid) in heads.into_iter().enumerate() {
-                        // Ensure 4D `[1, D, T, 1]` shape for ConvTranspose width unfolding.
-                        let mut cur = htid;
-                        if self.graph.tensors[cur.0].shape.len() == 3 {
-                            self.graph.tensors[cur.0].shape = vec![1, d_dim, t_len, 1];
-                        }
-                        let mut cur_c = d_dim;
-                        let mut cur_w = 1usize;
-                        for (si, &f) in factors.iter().rev().enumerate() {
-                            let next_c = cur_c / f;
-                            let next_w = cur_w * f;
-                            let cur_sc = match &self.graph.tensors[cur.0].quant {
-                                QuantParam::PerTensor { scale, .. } => *scale,
-                                _ => 1.0,
-                            };
-                            // ONNX ConvTranspose weight shape `[IC, OC, kh, kw]`:
-                            // `ic = kx * next_c + oc` maps channel `ic` to `(oc, kx)`.
-                            let mut w_data = vec![0u8; cur_c * next_c * f];
-                            for kx in 0..f {
-                                for oc in 0..next_c {
-                                    let ic = kx * next_c + oc;
-                                    w_data[(ic * next_c + oc) * f + kx] = 127i8 as u8;
-                                }
-                            }
-                            let w_tid = self.graph.add_tensor(
-                                format!("{oname}_kv_h{hi}_u{si}_w"),
-                                vec![cur_c, next_c, 1, f],
-                                DType::Int8,
-                                QuantParam::PerChannel {
-                                    axis: 0,
-                                    scales: vec![ws; next_c],
-                                    zps: vec![0; next_c],
-                                },
-                                TensorRole::Constant,
-                                Some(w_data),
-                            );
-                            let b_tid = self.graph.add_tensor(
-                                format!("{oname}_kv_h{hi}_u{si}_b"),
-                                vec![next_c],
-                                DType::Int32,
-                                QuantParam::PerChannel {
-                                    axis: 0,
-                                    scales: vec![cur_sc * ws; next_c],
-                                    zps: vec![0; next_c],
-                                },
-                                TensorRole::Constant,
-                                Some(vec![0u8; next_c * 4]),
-                            );
-                            let nxt = self.graph.add_tensor(
-                                format!("{oname}_kv_h{hi}_u{si}"),
-                                vec![1, next_c, t_len, next_w],
-                                h0_dtype,
-                                out_quant.clone(),
-                                TensorRole::Intermediate,
-                                None,
-                            );
-                            self.graph.add_node(
-                                format!("{oname}_kv_h{hi}_u{si}"),
-                                GraphOp::ConvTranspose {
-                                    stride: [1, f as u32],
-                                    pads: [0, 0, 0, 0],
-                                    group: 1,
-                                    dilation: [1, 1],
-                                    act: ActKind::None,
-                                },
-                                vec![cur, w_tid, b_tid],
-                                vec![nxt],
-                            );
-                            cur = nxt;
-                            cur_c = next_c;
-                            cur_w = next_w;
-                        }
-                        exp_heads.push(cur);
-                    }
-                    let final_out = self.graph.add_tensor(
-                        oname.to_string(),
-                        vec![1, h_cnt, t_len, d_dim],
-                        h0_dtype,
-                        out_quant,
-                        TensorRole::Output,
-                        None,
-                    );
-                    self.graph.add_node(
-                        format!("{oname}_kv_cat"),
-                        GraphOp::Concat { axis: 1 },
-                        exp_heads,
-                        vec![final_out],
-                    );
-                    if !self.graph.outputs.contains(&final_out) {
-                        self.graph.outputs.push(final_out);
-                    }
-                    continue;
-                }
+        for ovi in &self.og.output {
+            let oname = ovi.name();
+            let resolved = self.resolve_alias(oname);
+            let out_tid = self.get_act(&resolved, TensorRole::Output)?;
+            self.graph.tensors[out_tid.0].role = TensorRole::Output;
+            if !self.graph.outputs.contains(&out_tid) {
+                self.graph.outputs.push(out_tid);
+            }
+            if oname == out_name {
+                self.graph.tensors[out_tid.0].name = out_name.to_string();
             }
         }
-        let resolved = self.resolve_alias(oname);
-        let mut out_tid = self.get_act(&resolved, TensorRole::Output)?;
-        if self.layout.transposed_3d.contains(&out_cname)
-            || self.layout.transposed_3d.contains(&self.canonical_act(&resolved))
-        {
-            let orig_sh = self.shapes.get(oname).cloned().unwrap_or_default();
-            let cur_sh = self.graph.tensors[out_tid.0].shape.clone();
-            let (k_dim, n_dim) = if cur_sh.len() == 3 {
-                (cur_sh[1], cur_sh[2])
-            } else if cur_sh.len() == 4 && (cur_sh[2] == 1 || cur_sh[3] == 1) {
-                (cur_sh[1], cur_sh[2] * cur_sh[3])
-            } else {
-                (0, 0)
-            };
-            if k_dim > 0
-                && n_dim > 1
-                && (cur_sh.len() == 3 || orig_sh == [1, n_dim, k_dim] || orig_sh == [n_dim, k_dim])
-            {
-                let final_out = self.graph.add_tensor(
-                    format!("{oname}_tr_out"),
-                    vec![1, n_dim, k_dim],
-                    self.graph.tensors[out_tid.0].dtype,
-                    self.graph.tensors[out_tid.0].quant.clone(),
-                    TensorRole::Output,
-                    None,
-                );
-                self.graph.tensors[out_tid.0].role = TensorRole::Intermediate;
-                self.graph.add_node(
-                    format!("{oname}_out_transpose"),
-                    GraphOp::Transpose { perm: vec![0, 2, 1] },
-                    vec![out_tid],
-                    vec![final_out],
-                );
-                out_tid = final_out;
-            }
+        for (tid, iname) in in_tids {
+            self.graph.tensors[tid.0].name = iname;
         }
-        self.graph.tensors[out_tid.0].role = TensorRole::Output;
-        if !self.graph.outputs.contains(&out_tid) {
-            self.graph.outputs.push(out_tid);
-        }
-        if oname == out_name {
-            self.graph.tensors[out_tid.0].name = out_name.to_string();
-        }
-    }
-    for (tid, iname) in in_tids {
-        self.graph.tensors[tid.0].name = iname;
-    }
         Ok(())
     }
 }

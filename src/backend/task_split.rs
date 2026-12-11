@@ -297,17 +297,24 @@ pub fn split_tasks_f3(
         for d in 4u32..=6u32 {
             let wb = cbuf_banks.saturating_sub(d);
             // RV1126B F3 CNA weight ring-buffer requires 1 spare bank of wrap-around headroom:
-            // `grp_bytes <= (wb - 1) * 64 KB` (silicon verified: 73.7 KB with wb=2 or 200.7 KB
-            // with wb=4 hangs with raw_status=0x20000000).
+            // - With `wb == 2` (1 usable bank = 64 KB), normal Conv double-buffering requires
+            //   `2 * grp_bytes <= 64 KB` (`grp_bytes <= 32 KB`; silicon verified: 36 KB in yolov5s/
+            //   yolo_world and 40 KB in MobileSAM hang with raw_status=0x20000000 when wb=2).
+            // - With `wb >= 3`, `grp_bytes <= (wb - 1) * 64 KB` (max 192 KB at wb=4).
             let usable_wb_bytes = wb.saturating_sub(1) * 64 * 1024;
-            if grp_bytes > usable_wb_bytes {
+            let req_wb_bytes = if !conv.depthwise && wb == 2 {
+                grp_bytes * 2
+            } else {
+                grp_bytes
+            };
+            if req_wb_bytes > usable_wb_bytes {
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;
             let usable_e = if eps * io.input_height <= total_e {
                 total_e
             } else {
-                d.saturating_sub(1).max(1) * cbuf_entries_per_bank
+                d.saturating_sub(1).max(4) * cbuf_entries_per_bank
             };
             let rows_per_tile = (usable_e / eps.max(1)).max(1);
             let n_tiles = if eps * io.input_height <= total_e {
@@ -428,7 +435,7 @@ pub fn split_tasks_f3(
         if eps * io.input_height <= total_e {
             total_e
         } else {
-            total_data_banks.saturating_sub(1).max(1) * cbuf_entries_per_bank
+            total_data_banks.saturating_sub(1).max(4) * cbuf_entries_per_bank
         }
     } else {
         5 * cbuf_entries_per_bank
@@ -451,7 +458,6 @@ pub fn split_tasks_f3(
         let kh = conv.weights_height;
         let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
         let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
-        let total_entries = total_data_banks * cbuf_entries_per_bank;
 
         let mut tasks = Vec::new();
         let mut out_start = 0u32;
@@ -478,7 +484,7 @@ pub fn split_tasks_f3(
 
             let mut new_lo = in_lo.max(staged_end);
             let mut staged = if in_hi >= new_lo { in_hi - new_lo + 1 } else { 0 };
-            if (cbuf_rows + staged) * eps > total_entries {
+            if kh <= 1 || (cbuf_rows + staged) * eps > usable_entries {
                 cbuf_base = in_lo;
                 cbuf_rows = 0;
                 new_lo = in_lo;

@@ -493,6 +493,12 @@ define_graph_ops! {
         => emit_leaky_relu(x) -> y [layout_preserving: true, elemwise: true],
     Split { axis: i32, splits: Vec<usize> }
         => emit_split(x) -> [outs] [layout_preserving: true, elemwise: false],
+    /// General N-D slice (lowered to channel/spatial ops in `NdTo4dPass`).
+    Slice { starts: Vec<i64>, ends: Vec<i64>, axes: Vec<i64>, steps: Vec<i64> }
+        => emit_slice(x) -> y [layout_preserving: false, elemwise: false],
+    /// General N-D gather with static indices (lowered in `NdTo4dPass`).
+    Gather { axis: i32, indices: Vec<i64>, idx_shape: Vec<usize> }
+        => emit_gather(x) -> y [layout_preserving: false, elemwise: false],
     ReduceSum { axis: i32 }
         => emit_reduce_sum(x) -> y [layout_preserving: false, elemwise: false],
     ReduceMean { axis: i32 }
