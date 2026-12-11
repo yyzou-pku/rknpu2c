@@ -360,6 +360,53 @@ impl OnnxPass for MacroOpFusePass {
             changed = true;
         }
 
+        // 4. Fuse ReduceL2(x, axes=[-1|1]) -> Div(x, norm) into standard ONNX LpNormalization(p=2).
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "ReduceL2" || g.op(oid).inputs.is_empty() {
+                continue;
+            }
+            let axes = if g.op(oid).inputs.len() >= 2 && !g.op(oid).inputs[1].is_none() {
+                g.const_i64(g.op(oid).inputs[1]).map(|(_, v)| v)
+            } else {
+                g.attr_ints(oid, "axes")
+            };
+            let Some(axes) = axes else { continue };
+            if axes != [-1] && axes != [1] {
+                continue;
+            }
+            let x_vid = g.op(oid).inputs[0];
+            let norm_vid = g.op(oid).outputs[0];
+            let Some(div_id) = g.single_user(norm_vid) else {
+                continue;
+            };
+            if g.op(div_id).op_type != "Div"
+                || g.op(div_id).inputs.len() != 2
+                || g.op(div_id).inputs[0] != x_vid
+                || g.op(div_id).inputs[1] != norm_vid
+            {
+                continue;
+            }
+            let div_op = g.op_mut(div_id);
+            div_op.op_type = "LpNormalization".to_string();
+            div_op.inputs = vec![x_vid];
+            div_op.attrs = vec![
+                proto::AttributeProto {
+                    name: Some("axis".to_string()),
+                    i: Some(axes[0]),
+                    r#type: Some(2), // INT
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("p".to_string()),
+                    i: Some(2),
+                    r#type: Some(2), // INT
+                    ..Default::default()
+                },
+            ];
+            g.erase_op(oid);
+            changed = true;
+        }
+
         changed
     }
 }

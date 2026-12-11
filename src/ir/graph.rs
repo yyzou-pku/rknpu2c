@@ -398,6 +398,29 @@ pub enum GraphOp {
         eps: f32,
         var_max: Option<f32>,
     },
+    /// Channel-axis L2 normalization: `y = x / sqrt(sum_c(x^2) + eps)`.
+    L2Norm,
+    /// Strided channel subsampling (`out[c] = in[c * stride_c]`, e.g. PyTorch MaxPool3d channel stride).
+    ChannelSubsample {
+        stride_c: usize,
+    },
+    /// Multi-head Max-Sigmoid cross-attention block (e.g. YOLO-World):
+    /// inputs = [feat, guide], output = [y].
+    MaxSigmoidAttn {
+        m_heads: usize,
+        c_head: usize,
+        n_text: usize,
+        h: usize,
+        w: usize,
+    },
+    /// Distribution Focal Loss (DFL) head (`Split -> Softmax -> 1x1 Proj -> Concat`).
+    DflHead {
+        n_groups: usize,
+        n_bins: usize,
+        w_vals: Vec<f32>,
+        h: usize,
+        w: usize,
+    },
     ConvTranspose {
         stride: [u32; 2],
         pads: [u32; 4],

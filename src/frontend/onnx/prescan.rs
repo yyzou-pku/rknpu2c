@@ -1111,81 +1111,18 @@ impl<'a> ImportCtx<'a> {
             let x = self.get_act(&x_name, TensorRole::Intermediate)?;
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
             let out_cname = self.canonical_act(&n.output[0]);
-            if self.layout.transposed_3d.contains(&x_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
+            if self.layout.transposed_3d.contains(&x_cname)
+                || self.layout.transposed_3d.contains(&self.canonical_act(&x_name))
+            {
                 self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
                 self.layout.transposed_3d.insert(out_cname);
             }
-            let x_sh = self.graph.tensors[x.0].shape.clone();
-            let c_in = x_sh[1];
-            let x_dtype = self.graph.tensors[x.0].dtype;
-            let x_sc = match &self.graph.tensors[x.0].quant {
-                QuantParam::PerTensor { scale, .. } => *scale,
-                _ => 1.0 / 127.0,
-            };
-            let x_max = (127.0 * x_sc).max(1e-3);
-            let sq_max = (x_max * x_max).max(1e-4);
-            let sq_sc = sq_max / 255.0;
-            let sq_q = QuantParam::PerTensor { scale: sq_sc, zp: -128 };
             let node_name = if n.name().is_empty() {
                 format!("L2Norm_{}", self.graph.nodes.len())
             } else {
                 format!("L2Norm_{}", n.name())
             };
-            let sq_tid = self.graph.add_tensor(
-                format!("{node_name}_sq"),
-                x_sh.clone(),
-                x_dtype,
-                sq_q,
-                TensorRole::Intermediate,
-                None,
-            );
-            self.graph.add_node(format!("{node_name}_sq"), GraphOp::Mul, vec![x, x], vec![sq_tid]);
-            let sum_max = (sq_max * (c_in as f32) * 0.25).max(1.0);
-            let inv_max = 4.0f32;
-            let ws = 1.0f32 / 127.0f32;
-            let w_tid = self.graph.add_tensor(
-                format!("{node_name}_sum_w"),
-                vec![1, c_in, 1, 1],
-                DType::Int8,
-                QuantParam::PerChannel { axis: 0, scales: vec![ws], zps: vec![0] },
-                TensorRole::Constant,
-                Some(vec![127i8 as u8; c_in]),
-            );
-            let b_tid = self.graph.add_tensor(
-                format!("{node_name}_sum_b"),
-                vec![1],
-                DType::Int32,
-                QuantParam::PerChannel { axis: 0, scales: vec![sq_sc * ws], zps: vec![0] },
-                TensorRole::Constant,
-                Some(vec![0u8; 4]),
-            );
-            let mut inv_sh = x_sh.clone();
-            inv_sh[1] = 1;
-            let inv_tid = self.graph.add_tensor(
-                format!("{node_name}_inv"),
-                inv_sh,
-                x_dtype,
-                QuantParam::PerTensor { scale: inv_max / 255.0, zp: -128 },
-                TensorRole::Intermediate,
-                None,
-            );
-            self.graph.tensors[inv_tid.0].qmeta.pre_act_range =
-                Some(ValueRange::new(0.0, sum_max));
-            self.graph.tensors[inv_tid.0].qmeta.calib_range =
-                Some(ValueRange::new(0.0, inv_max));
-            self.graph.add_node(
-                format!("{node_name}_rsqrt"),
-                GraphOp::Conv {
-                    stride: [1, 1],
-                    pads: [0, 0, 0, 0],
-                    group: 1,
-                    dilation: [1, 1],
-                    act: ActKind::rsqrt(1e-12),
-                },
-                vec![sq_tid, w_tid, b_tid],
-                vec![inv_tid],
-            );
-            self.graph.add_node(node_name, GraphOp::Mul, vec![x, inv_tid], vec![y]);
+            self.graph.add_node(node_name, GraphOp::L2Norm, vec![x], vec![y]);
             return Ok(true);
         }
         if let Some((x_raw, stride_c)) = ps.ch_subsample_emit.get(&node_idx) {
@@ -1196,22 +1133,17 @@ impl<'a> ImportCtx<'a> {
             } else {
                 let x = self.get_act(&x_name, TensorRole::Intermediate)?;
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                let ic = self.graph.tensors[x.0].shape[1];
-                let oc = self.graph.tensors[y.0].shape[1];
-                let in_scale = match &self.graph.tensors[x.0].quant {
-                    QuantParam::PerTensor { scale, .. } => *scale,
-                    _ => 1.0,
+                let node_name = if n.name().is_empty() {
+                    format!("ChSubsample_{}", self.graph.nodes.len())
+                } else {
+                    n.name().to_string()
                 };
-                let ws = 1.0f32 / 127.0f32;
-                let mut w_data = vec![0u8; oc * ic];
-                for o in 0..oc {
-                    let src_c = o * *stride_c;
-                    if src_c < ic { w_data[o * ic + src_c] = 127i8 as u8; }
-                }
-                let node_name = if n.name().is_empty() { format!("ChSubsample_{}", self.graph.nodes.len()) } else { n.name().to_string() };
-                let w = self.graph.add_tensor(format!("{node_name}_w"), vec![oc, ic, 1, 1], DType::Int8, QuantParam::PerChannel { axis: 0, scales: vec![ws; oc], zps: vec![0; oc] }, TensorRole::Constant, Some(w_data));
-                let b = self.graph.add_tensor(format!("{node_name}_b"), vec![oc], DType::Int32, QuantParam::PerChannel { axis: 0, scales: vec![in_scale * ws; oc], zps: vec![0; oc] }, TensorRole::Constant, Some(vec![0u8; oc * 4]));
-                self.graph.add_node(node_name, GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], group: 1, dilation: [1, 1], act: ActKind::None }, vec![x, w, b], vec![y]);
+                self.graph.add_node(
+                    node_name,
+                    GraphOp::ChannelSubsample { stride_c: *stride_c },
+                    vec![x],
+                    vec![y],
+                );
             }
             return Ok(true);
         }
@@ -1271,34 +1203,25 @@ impl<'a> ImportCtx<'a> {
                 return Ok(true);
             }
         }
-        if let Some((feat_raw, guide_raw, m_heads, c_head, n_text, h, w)) = ps.yw_attn_emit.get(&node_idx).cloned() {
+        if let Some((feat_raw, guide_raw, m_heads, c_head, n_text, h, w)) =
+            ps.yw_attn_emit.get(&node_idx).cloned()
+        {
             let feat_name = self.resolve_alias(&feat_raw);
             let guide_name = self.resolve_alias(&guide_raw);
             let feat = self.get_act(&feat_name, TensorRole::Intermediate)?;
             let guide = self.get_act(&guide_name, TensorRole::Intermediate)?;
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            let node_name = if n.name().is_empty() { format!("YwAttn_{}", self.graph.nodes.len()) } else { n.name().to_string() };
-            let f_dtype = self.graph.tensors[feat.0].dtype;
-            let f_quant = self.graph.tensors[feat.0].quant.clone();
-            let g_quant = self.graph.tensors[guide.0].quant.clone();
-            let y_quant = self.graph.tensors[y.0].quant.clone();
-            let mut f_heads = Vec::with_capacity(m_heads);
-            let mut g_heads = Vec::with_capacity(m_heads);
-            for mi in 0..m_heads {
-                f_heads.push(self.graph.add_tensor(format!("{node_name}_fh{mi}"), vec![1, c_head, h, w], f_dtype, f_quant.clone(), TensorRole::Intermediate, None));
-                g_heads.push(self.graph.add_tensor(format!("{node_name}_gh{mi}"), vec![1, c_head, n_text], f_dtype, g_quant.clone(), TensorRole::Intermediate, None));
-            }
-            self.graph.add_node(format!("{node_name}_fsplit"), GraphOp::Split { axis: 1, splits: vec![c_head; m_heads] }, vec![feat], f_heads.clone());
-            self.graph.add_node(format!("{node_name}_gsplit"), GraphOp::Split { axis: 1, splits: vec![c_head; m_heads] }, vec![guide], g_heads.clone());
-            let mut max_outs = Vec::with_capacity(m_heads);
-            for mi in 0..m_heads {
-                let mm_out = self.graph.add_tensor(format!("{node_name}_mm{mi}"), vec![1, n_text, h, w], f_dtype, y_quant.clone(), TensorRole::Intermediate, None);
-                self.graph.add_node(format!("{node_name}_mm{mi}"), GraphOp::MatMul { trans_a: true, trans_b: false, scale_mul: 1.0 }, vec![g_heads[mi], f_heads[mi]], vec![mm_out]);
-                let mx_out = self.graph.add_tensor(format!("{node_name}_mx{mi}"), vec![1, 1, h, w], f_dtype, y_quant.clone(), TensorRole::Intermediate, None);
-                self.graph.add_node(format!("{node_name}_mx{mi}"), GraphOp::ReduceMax { axis: 1 }, vec![mm_out], vec![mx_out]);
-                max_outs.push(mx_out);
-            }
-            self.graph.add_node(node_name, GraphOp::Concat { axis: 1 }, max_outs, vec![y]);
+            let node_name = if n.name().is_empty() {
+                format!("YwAttn_{}", self.graph.nodes.len())
+            } else {
+                n.name().to_string()
+            };
+            self.graph.add_node(
+                node_name,
+                GraphOp::MaxSigmoidAttn { m_heads, c_head, n_text, h, w },
+                vec![feat, guide],
+                vec![y],
+            );
             return Ok(true);
         }
         if let Some((x_raw, gate_raw, m_heads, c_head)) = ps.yw_gate_emit.get(&node_idx).cloned() {
@@ -1322,34 +1245,23 @@ impl<'a> ImportCtx<'a> {
             self.graph.add_node(node_name, GraphOp::Mul, vec![x, g_exp], vec![y]);
             return Ok(true);
         }
-        if let Some((x_raw, n_groups, n_bins, w_vals, h, w)) = ps.yw_dfl_emit.get(&node_idx).cloned() {
+        if let Some((x_raw, n_groups, n_bins, w_vals, h, w)) =
+            ps.yw_dfl_emit.get(&node_idx).cloned()
+        {
             let x_name = self.resolve_alias(&x_raw);
             let x = self.get_act(&x_name, TensorRole::Intermediate)?;
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            let node_name = if n.name().is_empty() { format!("Dfl_{}", self.graph.nodes.len()) } else { n.name().to_string() };
-            let dtype = self.graph.tensors[x.0].dtype;
-            let x_quant = self.graph.tensors[x.0].quant.clone();
-            let y_quant = self.graph.tensors[y.0].quant.clone();
-            let sm_quant = QuantParam::PerTensor { scale: 1.0 / 255.0, zp: -128 };
-            let mut g_ins = Vec::with_capacity(n_groups);
-            for gi in 0..n_groups {
-                g_ins.push(self.graph.add_tensor(format!("{node_name}_g{gi}"), vec![1, n_bins, h, w], dtype, x_quant.clone(), TensorRole::Intermediate, None));
-            }
-            self.graph.add_node(format!("{node_name}_split"), GraphOp::Split { axis: 1, splits: vec![n_bins; n_groups] }, vec![x], g_ins.clone());
-            let w_max = w_vals.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
-            let ws = w_max / 127.0;
-            let w_q: Vec<u8> = w_vals.iter().map(|&v| (v / ws).round().clamp(-127.0, 127.0) as i8 as u8).collect();
-            let mut g_outs = Vec::with_capacity(n_groups);
-            for gi in 0..n_groups {
-                let sm_out = self.graph.add_tensor(format!("{node_name}_sm{gi}"), vec![1, n_bins, h, w], dtype, sm_quant.clone(), TensorRole::Intermediate, None);
-                self.graph.add_node(format!("{node_name}_sm{gi}"), GraphOp::Softmax { axis: 1 }, vec![g_ins[gi]], vec![sm_out]);
-                let w_tid = self.graph.add_tensor(format!("{node_name}_w{gi}"), vec![1, n_bins, 1, 1], DType::Int8, QuantParam::PerChannel { axis: 0, scales: vec![ws], zps: vec![0] }, TensorRole::Constant, Some(w_q.clone()));
-                let b_tid = self.graph.add_tensor(format!("{node_name}_b{gi}"), vec![1], DType::Int32, QuantParam::PerChannel { axis: 0, scales: vec![(1.0 / 255.0) * ws], zps: vec![0] }, TensorRole::Constant, Some(vec![0u8; 4]));
-                let go = self.graph.add_tensor(format!("{node_name}_o{gi}"), vec![1, 1, h, w], dtype, y_quant.clone(), TensorRole::Intermediate, None);
-                self.graph.add_node(format!("{node_name}_proj{gi}"), GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], group: 1, dilation: [1, 1], act: ActKind::None }, vec![sm_out, w_tid, b_tid], vec![go]);
-                g_outs.push(go);
-            }
-            self.graph.add_node(node_name, GraphOp::Concat { axis: 1 }, g_outs, vec![y]);
+            let node_name = if n.name().is_empty() {
+                format!("Dfl_{}", self.graph.nodes.len())
+            } else {
+                n.name().to_string()
+            };
+            self.graph.add_node(
+                node_name,
+                GraphOp::DflHead { n_groups, n_bins, w_vals, h, w },
+                vec![x],
+                vec![y],
+            );
             return Ok(true);
         }
         if let Some((x_raw, gamma_name, beta_name, eps, cal_var_max)) = ps.ln_emit_at.get(&node_idx) {

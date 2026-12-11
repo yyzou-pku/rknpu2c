@@ -863,6 +863,20 @@ impl<'a> ImportCtx<'a> {
                 }
                 self.graph.add_node(node_name, GraphOp::Gelu, vec![x], vec![y]);
             }
+            "LpNormalization" => {
+                let in0_cname = self.canonical_act(&n.input[0]);
+                let out_cname = self.canonical_act(&n.output[0]);
+                let x_name = self.resolve_alias(&n.input[0]);
+                let x = self.get_act(&x_name, TensorRole::Intermediate)?;
+                let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
+                if self.layout.transposed_3d.contains(&in0_cname)
+                    || self.layout.transposed_3d.contains(&self.canonical_act(&x_name))
+                {
+                    self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
+                    self.layout.transposed_3d.insert(out_cname);
+                }
+                self.graph.add_node(node_name, GraphOp::L2Norm, vec![x], vec![y]);
+            }
             "Clip" => {
                 let x_name = self.resolve_alias(&n.input[0]);
                 let x = self.get_act(&x_name, TensorRole::Intermediate)?;
