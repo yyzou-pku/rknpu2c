@@ -7,31 +7,280 @@
 //!    [MatMul/Conv]+` (e.g. Transformer LayerNorm -> Q/K/V or FFN) and linear `Conv -> Conv` pairs.
 
 use crate::frontend::onnx::proto;
-use crate::ir::onnx::{OnnxGraph, OpId};
+use crate::ir::onnx::{OnnxGraph, OpId, ValueId};
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinearOpKind {
+    Conv { is_dw: bool },
+    ConvTranspose { is_dw: bool },
+    Gemm { trans_b: bool },
+    MatMul,
+}
+
+impl LinearOpKind {
+    fn classify(g: &OnnxGraph, oid: OpId) -> Option<(Self, usize, usize)> {
+        let op = g.op(oid);
+        if op.inputs.len() < 2 {
+            return None;
+        }
+        let (wd, _) = g.const_f32(op.inputs[1])?;
+        match op.op_type.as_str() {
+            "Conv" if wd.len() == 4 => {
+                let oc = wd[0] as usize;
+                let ic_per_g = wd[1] as usize;
+                let grp = g.attr_i(oid, "group").unwrap_or(1).max(1) as usize;
+                if oc == 0 || ic_per_g == 0 {
+                    return None;
+                }
+                if grp == 1 {
+                    Some((Self::Conv { is_dw: false }, ic_per_g, oc))
+                } else if grp == oc && ic_per_g == 1 {
+                    Some((Self::Conv { is_dw: true }, oc, oc))
+                } else {
+                    None
+                }
+            }
+            "ConvTranspose" if wd.len() == 4 => {
+                // ONNX ConvTranspose weight layout: [IC, OC/group, KH, KW]
+                let ic = wd[0] as usize;
+                let oc_per_g = wd[1] as usize;
+                let grp = g.attr_i(oid, "group").unwrap_or(1).max(1) as usize;
+                if ic == 0 || oc_per_g == 0 {
+                    return None;
+                }
+                if grp == 1 {
+                    Some((Self::ConvTranspose { is_dw: false }, ic, oc_per_g))
+                } else if grp == ic && oc_per_g == 1 {
+                    Some((Self::ConvTranspose { is_dw: true }, ic, ic))
+                } else {
+                    None
+                }
+            }
+            "Gemm" if wd.len() == 2 => {
+                let trans_a = g.attr_i(oid, "transA").unwrap_or(0) != 0;
+                if trans_a {
+                    return None;
+                }
+                let trans_b = g.attr_i(oid, "transB").unwrap_or(0) != 0;
+                let (ic, oc) = if trans_b {
+                    (wd[1] as usize, wd[0] as usize)
+                } else {
+                    (wd[0] as usize, wd[1] as usize)
+                };
+                if ic == 0 || oc == 0 {
+                    return None;
+                }
+                Some((Self::Gemm { trans_b }, ic, oc))
+            }
+            "MatMul" if wd.len() == 2 => {
+                let (ic, oc) = (wd[0] as usize, wd[1] as usize);
+                if ic == 0 || oc == 0 {
+                    return None;
+                }
+                Some((Self::MatMul, ic, oc))
+            }
+            _ => None,
+        }
+    }
+
+    fn out_ch_absmax(self, w: &[f32], wd: &[i64], oc: usize) -> Vec<f32> {
+        let mut r = vec![0.0f32; oc];
+        match self {
+            Self::Conv { .. } | Self::Gemm { trans_b: true } => {
+                let stride = w.len() / oc;
+                for c in 0..oc {
+                    let mut mx = 0.0f32;
+                    for &v in &w[c * stride..(c + 1) * stride] {
+                        mx = mx.max(v.abs());
+                    }
+                    r[c] = mx;
+                }
+            }
+            Self::ConvTranspose { is_dw: true } => {
+                let stride = w.len() / oc;
+                for c in 0..oc {
+                    let mut mx = 0.0f32;
+                    for &v in &w[c * stride..(c + 1) * stride] {
+                        mx = mx.max(v.abs());
+                    }
+                    r[c] = mx;
+                }
+            }
+            Self::ConvTranspose { is_dw: false } => {
+                let ic = wd[0] as usize;
+                let k = (wd[2] * wd[3]) as usize;
+                for i in 0..ic {
+                    for o in 0..oc {
+                        let base = (i * oc + o) * k;
+                        let mut mx = r[o];
+                        for &v in &w[base..base + k] {
+                            mx = mx.max(v.abs());
+                        }
+                        r[o] = mx;
+                    }
+                }
+            }
+            Self::Gemm { trans_b: false } | Self::MatMul => {
+                let ic = wd[0] as usize;
+                for i in 0..ic {
+                    let row = &w[i * oc..(i + 1) * oc];
+                    for o in 0..oc {
+                        r[o] = r[o].max(row[o].abs());
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    fn accum_in_ch_absmax(self, w: &[f32], wd: &[i64], acc: &mut [f32]) {
+        let ic = acc.len();
+        match self {
+            Self::Conv { is_dw: true } | Self::ConvTranspose { .. } => {
+                let stride = w.len() / ic;
+                for c in 0..ic {
+                    let mut mx = acc[c];
+                    for &v in &w[c * stride..(c + 1) * stride] {
+                        mx = mx.max(v.abs());
+                    }
+                    acc[c] = mx;
+                }
+            }
+            Self::Conv { is_dw: false } => {
+                let oc = wd[0] as usize;
+                let k = (wd[2] * wd[3]) as usize;
+                for o in 0..oc {
+                    for c in 0..ic {
+                        let base = (o * ic + c) * k;
+                        let mut mx = acc[c];
+                        for &v in &w[base..base + k] {
+                            mx = mx.max(v.abs());
+                        }
+                        acc[c] = mx;
+                    }
+                }
+            }
+            Self::Gemm { trans_b: true } => {
+                let oc = wd[0] as usize;
+                for o in 0..oc {
+                    let row = &w[o * ic..(o + 1) * ic];
+                    for c in 0..ic {
+                        acc[c] = acc[c].max(row[c].abs());
+                    }
+                }
+            }
+            Self::Gemm { trans_b: false } | Self::MatMul => {
+                let oc = wd[1] as usize;
+                for c in 0..ic {
+                    let mut mx = acc[c];
+                    for &v in &w[c * oc..(c + 1) * oc] {
+                        mx = mx.max(v.abs());
+                    }
+                    acc[c] = mx;
+                }
+            }
+        }
+    }
+
+    fn scale_out_ch(self, w: &mut [f32], wd: &[i64], scales: &[f32]) {
+        let oc = scales.len();
+        match self {
+            Self::Conv { .. } | Self::Gemm { trans_b: true } | Self::ConvTranspose { is_dw: true } => {
+                let stride = w.len() / oc;
+                for c in 0..oc {
+                    let inv_s = 1.0 / scales[c];
+                    for v in &mut w[c * stride..(c + 1) * stride] {
+                        *v *= inv_s;
+                    }
+                }
+            }
+            Self::ConvTranspose { is_dw: false } => {
+                let ic = wd[0] as usize;
+                let k = (wd[2] * wd[3]) as usize;
+                for i in 0..ic {
+                    for o in 0..oc {
+                        let inv_s = 1.0 / scales[o];
+                        let base = (i * oc + o) * k;
+                        for v in &mut w[base..base + k] {
+                            *v *= inv_s;
+                        }
+                    }
+                }
+            }
+            Self::Gemm { trans_b: false } | Self::MatMul => {
+                let ic = wd[0] as usize;
+                for i in 0..ic {
+                    let row = &mut w[i * oc..(i + 1) * oc];
+                    for o in 0..oc {
+                        row[o] /= scales[o];
+                    }
+                }
+            }
+        }
+    }
+
+    fn scale_in_ch(self, w: &mut [f32], wd: &[i64], scales: &[f32]) {
+        let ic = scales.len();
+        match self {
+            Self::Conv { is_dw: true } | Self::ConvTranspose { .. } => {
+                let stride = w.len() / ic;
+                for c in 0..ic {
+                    let s = scales[c];
+                    for v in &mut w[c * stride..(c + 1) * stride] {
+                        *v *= s;
+                    }
+                }
+            }
+            Self::Conv { is_dw: false } => {
+                let oc = wd[0] as usize;
+                let k = (wd[2] * wd[3]) as usize;
+                for o in 0..oc {
+                    for c in 0..ic {
+                        let s = scales[c];
+                        let base = (o * ic + c) * k;
+                        for v in &mut w[base..base + k] {
+                            *v *= s;
+                        }
+                    }
+                }
+            }
+            Self::Gemm { trans_b: true } => {
+                let oc = wd[0] as usize;
+                for o in 0..oc {
+                    let row = &mut w[o * ic..(o + 1) * ic];
+                    for c in 0..ic {
+                        row[c] *= scales[c];
+                    }
+                }
+            }
+            Self::Gemm { trans_b: false } | Self::MatMul => {
+                let oc = wd[1] as usize;
+                for c in 0..ic {
+                    let s = scales[c];
+                    for v in &mut w[c * oc..(c + 1) * oc] {
+                        *v *= s;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Data-free Cross-Layer Weight Equalization (CLE) on FP32 `OnnxGraph`.
-/// Returns the number of equalized `(conv1, conv2)` pairs.
+/// Covers `Conv`, `ConvTranspose`, `Gemm`, and static `MatMul` pairs separated by
+/// positive-scale-equivariant ops (`Relu`, `LeakyRelu`, `MaxPool`, `Resize`, `AveragePool`).
+/// Returns the number of equalized pairs.
 pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
-    let mut pairs: Vec<(OpId, OpId, bool)> = Vec::new(); // (conv1, conv2, conv2_is_dw)
+    let mut pairs: Vec<(OpId, LinearOpKind, OpId, LinearOpKind, usize)> = Vec::new();
 
     for oid in g.live_op_ids() {
-        if g.op(oid).op_type != "Conv" || g.op(oid).inputs.len() < 2 {
+        let Some((k1, _ic1, oc1)) = LinearOpKind::classify(g, oid) else {
             continue;
-        }
+        };
         let Some(&c1_out) = g.op(oid).outputs.first() else {
             continue;
         };
-        let Some((w1_dims, _)) = g.const_f32(g.op(oid).inputs[1]) else {
-            continue;
-        };
-        if w1_dims.len() != 4 {
-            continue;
-        }
-        let oc1 = w1_dims[0] as usize;
-        if oc1 == 0 {
-            continue;
-        }
 
         // Walk forward through strictly positive-scale-equivariant single-use ops:
         // f(s * x) == s * f(x) for s > 0.
@@ -43,7 +292,9 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
                 break;
             };
             let ut = g.op(u).op_type.as_str();
-            if ut == "Conv" && g.op(u).inputs.first() == Some(&cur_v) {
+            if matches!(ut, "Conv" | "ConvTranspose" | "Gemm" | "MatMul")
+                && g.op(u).inputs.first() == Some(&cur_v)
+            {
                 target_c2 = Some(u);
                 break;
             }
@@ -60,20 +311,11 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
         let Some(c2) = target_c2 else {
             continue;
         };
-        if g.op(c2).inputs.len() < 2 {
-            continue;
-        }
-        let Some((w2_dims, _)) = g.const_f32(g.op(c2).inputs[1]) else {
+        let Some((k2, ic2, _oc2)) = LinearOpKind::classify(g, c2) else {
             continue;
         };
-        if w2_dims.len() != 4 {
-            continue;
-        }
-        let g2 = g.attr_i(c2, "group").unwrap_or(1) as usize;
-        let is_dw2 = g2 == oc1 && w2_dims[0] as usize == oc1 && w2_dims[1] == 1;
-        let is_std2 = g2 == 1 && w2_dims[1] as usize == oc1;
-        if is_dw2 || is_std2 {
-            pairs.push((oid, c2, is_dw2));
+        if ic2 == oc1 {
+            pairs.push((oid, k1, c2, k2, oc1));
         }
     }
 
@@ -84,7 +326,7 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
     let mut total_adjusted = 0usize;
     for _iter in 0..max_iters {
         let mut max_delta = 0.0f32;
-        for &(c1, c2, is_dw2) in &pairs {
+        for &(c1, k1, c2, k2, oc1) in &pairs {
             let w1_vid = g.op(c1).inputs[1];
             let w2_vid = g.op(c2).inputs[1];
             let (Some((w1_dims, mut w1)), Some((w2_dims, mut w2))) =
@@ -92,41 +334,10 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
             else {
                 continue;
             };
-            let oc1 = w1_dims[0] as usize;
-            let stride1 = w1.len() / oc1;
-            let oc2 = w2_dims[0] as usize;
-            let ic2 = w2_dims[1] as usize;
-            let k2 = w2.len() / (oc2 * ic2);
 
-            let mut r1 = vec![0.0f32; oc1];
-            for c in 0..oc1 {
-                let mut mx = 0.0f32;
-                for &v in &w1[c * stride1..(c + 1) * stride1] {
-                    mx = mx.max(v.abs());
-                }
-                r1[c] = mx;
-            }
+            let r1 = k1.out_ch_absmax(&w1, &w1_dims, oc1);
             let mut r2 = vec![0.0f32; oc1];
-            if is_dw2 {
-                for c in 0..oc1 {
-                    let mut mx = 0.0f32;
-                    for &v in &w2[c * k2..(c + 1) * k2] {
-                        mx = mx.max(v.abs());
-                    }
-                    r2[c] = mx;
-                }
-            } else {
-                for oc in 0..oc2 {
-                    for c in 0..oc1 {
-                        let base = (oc * ic2 + c) * k2;
-                        let mut mx = r2[c];
-                        for &v in &w2[base..base + k2] {
-                            mx = mx.max(v.abs());
-                        }
-                        r2[c] = mx;
-                    }
-                }
-            }
+            k2.accum_in_ch_absmax(&w2, &w2_dims, &mut r2);
 
             let mut scales = vec![1.0f32; oc1];
             let mut pair_changed = false;
@@ -148,12 +359,7 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
             }
 
             // Apply: W1[c] /= s[c], b1[c] /= s[c], W2[:, c] *= s[c]
-            for c in 0..oc1 {
-                let inv_s = 1.0 / scales[c];
-                for v in &mut w1[c * stride1..(c + 1) * stride1] {
-                    *v *= inv_s;
-                }
-            }
+            k1.scale_out_ch(&mut w1, &w1_dims, &scales);
             let new_w1 = g.add_const_f32(&format!("{}_cle", g.val(w1_vid).name), w1_dims, &w1);
             g.op_mut(c1).inputs[1] = new_w1;
 
@@ -171,24 +377,7 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
                 }
             }
 
-            if is_dw2 {
-                for c in 0..oc1 {
-                    let s = scales[c];
-                    for v in &mut w2[c * k2..(c + 1) * k2] {
-                        *v *= s;
-                    }
-                }
-            } else {
-                for oc in 0..oc2 {
-                    for c in 0..oc1 {
-                        let s = scales[c];
-                        let base = (oc * ic2 + c) * k2;
-                        for v in &mut w2[base..base + k2] {
-                            *v *= s;
-                        }
-                    }
-                }
-            }
+            k2.scale_in_ch(&mut w2, &w2_dims, &scales);
             let new_w2 = g.add_const_f32(&format!("{}_cle", g.val(w2_vid).name), w2_dims, &w2);
             g.op_mut(c2).inputs[1] = new_w2;
             total_adjusted += 1;
@@ -203,11 +392,12 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
 
 /// Activation-aware SmoothQuant (`Act_Equalization`) on FP32 `OnnxGraph`.
 ///
-/// For any `Mul(x, gamma) -> Add(_, beta)` (typical LayerNorm affine output) whose output `y`
-/// feeds exclusively into static-weight `MatMul(y, W)` or `Conv(y, W)` nodes (e.g. Transformer
-/// Q/K/V or FFN projections) and exhibits strong per-channel outliers (`max / median > 3.0`),
-/// migrates activation outliers into downstream weights with factor
-/// `s_c = (act_max[c]^alpha) / (w_max[c]^(1 - alpha))` (`alpha = 0.5`).
+/// Matches both:
+/// - Fused `LayerNormalization(x, gamma[, beta])` (produced by `MacroOpFusePass`), and
+/// - Decomposed `Mul(x, gamma) -> Add(_, beta)`
+/// whose output `y` feeds exclusively into static-weight `MatMul`/`Gemm`/`Conv`/`ConvTranspose`
+/// nodes and exhibits strong per-channel outliers (`max / median > 3.0`), migrating activation
+/// outliers into downstream weights via `s_c = (act_max[c]^alpha) / (w_max[c]^(1 - alpha))`.
 ///
 /// Mathematically 100% exact in FP32. Returns the number of equalized sites.
 pub fn smooth_quant_equalize(
@@ -218,10 +408,10 @@ pub fn smooth_quant_equalize(
     let mut sites = 0usize;
 
     for oid in g.live_op_ids() {
-        if g.op(oid).dead || g.op(oid).op_type != "Add" || g.op(oid).inputs.len() != 2 {
+        if g.op(oid).dead {
             continue;
         }
-        let add_ins = g.op(oid).inputs.clone();
+        let op_type = g.op(oid).op_type.clone();
         let Some(&y_vid) = g.op(oid).outputs.first() else {
             continue;
         };
@@ -249,35 +439,53 @@ pub fn smooth_quant_equalize(
             continue;
         }
 
-        // Identify (mul_out, beta_vid) where mul_out is produced by single-use Mul(x, gamma).
-        let (mul_out_vid, beta_vid) = if g.is_const(add_ins[1]) {
-            (add_ins[0], add_ins[1])
-        } else if g.is_const(add_ins[0]) {
-            (add_ins[1], add_ins[0])
-        } else {
-            continue;
-        };
-        let Some((_, mut beta)) = g.const_f32(beta_vid) else {
-            continue;
-        };
-        if beta.len() != c_dim {
-            continue;
-        }
-        if g.single_user(mul_out_vid) != Some(oid) {
-            continue;
-        }
-        let Some(mul_id) = g.val(mul_out_vid).producer else {
-            continue;
-        };
-        if g.op(mul_id).dead || g.op(mul_id).op_type != "Mul" || g.op(mul_id).inputs.len() != 2 {
-            continue;
-        }
-        let mul_ins = g.op(mul_id).inputs.clone();
-        let (gamma_slot, gamma_vid) = if g.is_const(mul_ins[1]) {
-            (1usize, mul_ins[1])
-        } else if g.is_const(mul_ins[0]) {
-            (0usize, mul_ins[0])
-        } else {
+        // Resolve (gamma_op, gamma_slot, gamma_vid, opt (beta_op, beta_slot, beta_vid))
+        let affine: Option<(OpId, usize, ValueId, Option<(OpId, usize, ValueId)>)> =
+            if op_type == "LayerNormalization" && g.op(oid).inputs.len() >= 2 {
+                let g_vid = g.op(oid).inputs[1];
+                let b_info = g
+                    .op(oid)
+                    .inputs
+                    .get(2)
+                    .copied()
+                    .filter(|v| !v.is_none() && g.is_const(*v))
+                    .map(|bv| (oid, 2usize, bv));
+                if g.is_const(g_vid) {
+                    Some((oid, 1usize, g_vid, b_info))
+                } else {
+                    None
+                }
+            } else if op_type == "Add" && g.op(oid).inputs.len() == 2 {
+                let add_ins = g.op(oid).inputs.clone();
+                let (mul_out_vid, beta_slot, beta_vid) = if g.is_const(add_ins[1]) {
+                    (add_ins[0], 1usize, add_ins[1])
+                } else if g.is_const(add_ins[0]) {
+                    (add_ins[1], 0usize, add_ins[0])
+                } else {
+                    continue;
+                };
+                if g.single_user(mul_out_vid) != Some(oid) {
+                    continue;
+                }
+                let Some(mul_id) = g.val(mul_out_vid).producer else {
+                    continue;
+                };
+                if g.op(mul_id).dead || g.op(mul_id).op_type != "Mul" || g.op(mul_id).inputs.len() != 2
+                {
+                    continue;
+                }
+                let mul_ins = g.op(mul_id).inputs.clone();
+                if g.is_const(mul_ins[1]) {
+                    Some((mul_id, 1usize, mul_ins[1], Some((oid, beta_slot, beta_vid))))
+                } else if g.is_const(mul_ins[0]) {
+                    Some((mul_id, 0usize, mul_ins[0], Some((oid, beta_slot, beta_vid))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let Some((gamma_op, gamma_slot, gamma_vid, beta_info)) = affine else {
             continue;
         };
         let Some((gamma_dims, mut gamma)) = g.const_f32(gamma_vid) else {
@@ -286,8 +494,19 @@ pub fn smooth_quant_equalize(
         if gamma.len() != c_dim {
             continue;
         }
+        let mut beta_data = if let Some((b_op, b_slot, b_vid)) = beta_info {
+            let Some((b_dims, b_vals)) = g.const_f32(b_vid) else {
+                continue;
+            };
+            if b_vals.len() != c_dim {
+                continue;
+            }
+            Some((b_op, b_slot, b_vid, b_dims, b_vals))
+        } else {
+            None
+        };
 
-        // All live users of `y_vid` must be static-weight MatMul(y, W[C, N]) or 1x1 Conv(y, W[OC, C, 1, 1]).
+        // All live users of `y_vid` must be static-weight linear ops consuming `y_vid` on input 0.
         let users: Vec<OpId> = g
             .val(y_vid)
             .users
@@ -299,48 +518,27 @@ pub fn smooth_quant_equalize(
             continue;
         }
         let mut w_max = vec![0.0f32; c_dim];
+        let mut user_kinds: Vec<(OpId, LinearOpKind)> = Vec::with_capacity(users.len());
         let mut all_ok = true;
         for &u in &users {
-            let op = g.op(u);
-            if op.op_type == "MatMul" && op.inputs.len() == 2 && op.inputs[0] == y_vid {
-                if let Some((wd, w)) = g.const_f32(op.inputs[1]) {
-                    if wd.len() == 2 && wd[0] as usize == c_dim {
-                        let n_out = wd[1] as usize;
-                        for c in 0..c_dim {
-                            let mut mx = w_max[c];
-                            for &v in &w[c * n_out..(c + 1) * n_out] {
-                                mx = mx.max(v.abs());
-                            }
-                            w_max[c] = mx;
-                        }
-                        continue;
-                    }
-                }
-            } else if op.op_type == "Conv"
-                && op.inputs.len() >= 2
-                && op.inputs[0] == y_vid
-                && g.attr_i(u, "group").unwrap_or(1) == 1
-            {
-                if let Some((wd, w)) = g.const_f32(op.inputs[1]) {
-                    if wd.len() == 4 && wd[1] as usize == c_dim {
-                        let oc = wd[0] as usize;
-                        let k = (wd[2] * wd[3]) as usize;
-                        for o in 0..oc {
-                            for c in 0..c_dim {
-                                let base = (o * c_dim + c) * k;
-                                let mut mx = w_max[c];
-                                for &v in &w[base..base + k] {
-                                    mx = mx.max(v.abs());
-                                }
-                                w_max[c] = mx;
-                            }
-                        }
-                        continue;
-                    }
-                }
+            if g.op(u).inputs.first() != Some(&y_vid) {
+                all_ok = false;
+                break;
             }
-            all_ok = false;
-            break;
+            let Some((kind, ic, _)) = LinearOpKind::classify(g, u) else {
+                all_ok = false;
+                break;
+            };
+            if ic != c_dim {
+                all_ok = false;
+                break;
+            }
+            let Some((wd, w)) = g.const_f32(g.op(u).inputs[1]) else {
+                all_ok = false;
+                break;
+            };
+            kind.accum_in_ch_absmax(&w, &wd, &mut w_max);
+            user_kinds.push((u, kind));
         }
         if !all_ok {
             continue;
@@ -353,44 +551,25 @@ pub fn smooth_quant_equalize(
             scales[c] = (a.powf(alpha) / w.powf(1.0 - alpha)).clamp(0.1, 10.0);
         }
 
-        // Update gamma & beta: divide by scales[c]
-        let beta_dims = g.const_f32(beta_vid).unwrap().0;
+        // Update gamma (& optional beta): divide by scales[c]
         for c in 0..c_dim {
             gamma[c] /= scales[c];
-            beta[c] /= scales[c];
         }
         let new_gamma = g.add_const_f32(&format!("{}_sq", g.val(gamma_vid).name), gamma_dims, &gamma);
-        let new_beta = g.add_const_f32(&format!("{}_sq", g.val(beta_vid).name), beta_dims, &beta);
-        g.op_mut(mul_id).inputs[gamma_slot] = new_gamma;
-        let beta_slot = if add_ins[1] == beta_vid { 1 } else { 0 };
-        g.op_mut(oid).inputs[beta_slot] = new_beta;
+        g.op_mut(gamma_op).inputs[gamma_slot] = new_gamma;
+        if let Some((b_op, b_slot, b_vid, b_dims, ref mut b_vals)) = beta_data {
+            for c in 0..c_dim {
+                b_vals[c] /= scales[c];
+            }
+            let new_beta = g.add_const_f32(&format!("{}_sq", g.val(b_vid).name), b_dims, b_vals);
+            g.op_mut(b_op).inputs[b_slot] = new_beta;
+        }
 
-        // Update every consumer MatMul / Conv weight: multiply input channel c by scales[c]
-        for &u in &users {
-            let op_type = g.op(u).op_type.clone();
+        // Update every consumer weight: multiply input channel c by scales[c]
+        for (u, kind) in user_kinds {
             let w_vid = g.op(u).inputs[1];
             let Some((wd, mut w)) = g.const_f32(w_vid) else { continue };
-            if op_type == "MatMul" {
-                let n_out = wd[1] as usize;
-                for c in 0..c_dim {
-                    let s = scales[c];
-                    for v in &mut w[c * n_out..(c + 1) * n_out] {
-                        *v *= s;
-                    }
-                }
-            } else {
-                let oc = wd[0] as usize;
-                let k = (wd[2] * wd[3]) as usize;
-                for o in 0..oc {
-                    for c in 0..c_dim {
-                        let s = scales[c];
-                        let base = (o * c_dim + c) * k;
-                        for v in &mut w[base..base + k] {
-                            *v *= s;
-                        }
-                    }
-                }
-            }
+            kind.scale_in_ch(&mut w, &wd, &scales);
             let new_w = g.add_const_f32(&format!("{}_sq", g.val(w_vid).name), wd, &w);
             g.op_mut(u).inputs[1] = new_w;
         }

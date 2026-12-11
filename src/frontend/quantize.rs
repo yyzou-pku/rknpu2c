@@ -843,7 +843,10 @@ fn ensure_act_qdq(
 fn is_qparam_passthrough(op: &str) -> bool {
     matches!(
         op,
-        "MaxPool"
+        "Identity"
+            | "Dropout"
+            | "Pad"
+            | "MaxPool"
             | "Resize"
             | "Reshape"
             | "Transpose"
@@ -909,7 +912,8 @@ fn optimize_quant_params_with_meta(
     let mut symmetric_tensors: HashSet<String> = HashSet::new();
     let mut locked_tensors: HashSet<String> = HashSet::new();
 
-    // 1. Tighten mathematically bounded activation ranges.
+    // 1. Tighten mathematically bounded activation ranges (`Relu`, `HardSwish`, `HardSigmoid`,
+    //    `Sigmoid`, `Softmax`, `Tanh`) before computing asymmetric int8 `(scale, zp)`.
     for node in &g.node {
         let Some(out) = node.output.first().filter(|s| !s.is_empty()) else {
             continue;
@@ -919,16 +923,12 @@ fn optimize_quant_params_with_meta(
         };
         let tightened = match node.op_type() {
             "Relu" => (rmin.max(0.0), rmax.max(1e-5)),
-            "Softmax" | "Sigmoid" => (rmin.max(0.0), rmax.min(1.0).max(1e-5)),
+            "HardSwish" => (rmin.max(-0.375), rmax.max(1e-5)),
+            "HardSigmoid" | "Softmax" | "Sigmoid" => (rmin.max(0.0), rmax.min(1.0).max(1e-5)),
             "Tanh" => (rmin.max(-1.0), rmax.min(1.0)),
             _ => continue,
         };
         ranges.insert(out.clone(), tightened);
-    }
-
-    let mut act_qparams: HashMap<String, (f32, i8)> = HashMap::with_capacity(ranges.len());
-    for (name, &(rmin, rmax)) in &ranges {
-        act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
     }
 
     let g_ins: HashSet<&str> = g.input.iter().map(|v| v.name()).collect();
@@ -956,6 +956,37 @@ fn optimize_quant_params_with_meta(
         }
     }
 
+    // 1b. ``: clamp single-use `Sigmoid`/`Tanh` inputs to their active
+    //     LUT domain (`[-12, 12]` / `[-5, 5]`) so saturated long-tail logits don't waste INT8
+    //     resolution outside the LUT's non-flat region.
+    for node in &g.node {
+        let bound = match node.op_type() {
+            "Sigmoid" => 12.0f32,
+            "Tanh" => 5.0f32,
+            _ => continue,
+        };
+        let Some(inp) = node.input.first().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if g_ins.contains(inp.as_str())
+            || g_outs.contains(inp.as_str())
+            || use_cnt.get(inp.as_str()).copied().unwrap_or(0) != 1
+        {
+            continue;
+        }
+        if let Some(&(rmin, rmax)) = ranges.get(inp.as_str()) {
+            let clamped = (rmin.max(-bound), rmax.min(bound));
+            if clamped.1 > clamped.0 {
+                ranges.insert(inp.clone(), clamped);
+            }
+        }
+    }
+
+    let mut act_qparams: HashMap<String, (f32, i8)> = HashMap::with_capacity(ranges.len());
+    for (name, &(rmin, rmax)) in &ranges {
+        act_qparams.insert(name.clone(), calc_asym_i8(rmin, rmax));
+    }
+
     for v in g.input.iter().chain(g.output.iter()) {
         if !v.name().is_empty() {
             locked_tensors.insert(v.name().to_string());
@@ -981,22 +1012,56 @@ fn optimize_quant_params_with_meta(
         }
     }
 
-    // 3. Fixed-point passthrough propagation + single-use Concat branch unification.
+    // 3. Fixed-point passthrough propagation + single-use Concat/Where branch unification
+    //    + AveragePool I/O alignment.
     for _ in 0..4 {
         propagate_passthrough_qparams(g, &mut act_qparams);
 
-        let mut concat_changed = false;
+        let mut opt_changed = false;
+        // 3a. ``: align AveragePool / GlobalAveragePool output to input qparam
+        //     when input range covers output without excessive resolution loss (<= 1.5x).
         for node in &g.node {
-            if node.op_type() != "Concat" {
+            if !matches!(node.op_type(), "AveragePool" | "GlobalAveragePool") {
                 continue;
             }
+            let (Some(in0), Some(out0)) = (
+                node.input.first().filter(|s| !s.is_empty()),
+                node.output.first().filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            if g_outs.contains(out0.as_str()) || locked_tensors.contains(out0.as_str()) {
+                continue;
+            }
+            if let (Some(&in_qp), Some(&out_qp)) =
+                (act_qparams.get(in0.as_str()), act_qparams.get(out0.as_str()))
+            {
+                if in_qp != out_qp
+                    && out_qp.0 > 0.0
+                    && in_qp.0 >= out_qp.0 * 0.98
+                    && in_qp.0 <= out_qp.0 * 1.5
+                {
+                    act_qparams.insert(out0.clone(), in_qp);
+                    opt_changed = true;
+                }
+            }
+        }
+
+        // 3b. `` + ``: align single-use input
+        //     branches of `Concat` (all inputs) and `Where` (inputs[1..3]) to output qparam.
+        for node in &g.node {
+            let branch_inputs: &[String] = match node.op_type() {
+                "Concat" => &node.input[..],
+                "Where" if node.input.len() >= 3 => &node.input[1..3],
+                _ => continue,
+            };
             let Some(out_name) = node.output.first().filter(|s| !s.is_empty()) else {
                 continue;
             };
             let Some(&out_qp) = act_qparams.get(out_name.as_str()) else {
                 continue;
             };
-            for inp in &node.input {
+            for inp in branch_inputs {
                 if inp.is_empty() || g_ins.contains(inp.as_str()) || g_outs.contains(inp.as_str()) {
                     continue;
                 }
@@ -1025,17 +1090,7 @@ fn optimize_quant_params_with_meta(
                         break;
                     };
                     let pnode = &g.node[pi];
-                    let is_passthrough = matches!(
-                        pnode.op_type(),
-                        "MaxPool"
-                            | "Resize"
-                            | "Reshape"
-                            | "Transpose"
-                            | "Flatten"
-                            | "Squeeze"
-                            | "Unsqueeze"
-                            | "ReduceMax"
-                    );
+                    let is_passthrough = is_qparam_passthrough(pnode.op_type());
                     let uses = use_cnt.get(cur).copied().unwrap_or(0);
                     if is_passthrough {
                         if uses != 1 {
@@ -1057,13 +1112,13 @@ fn optimize_quant_params_with_meta(
                     for tname in chain {
                         if act_qparams.get(&tname) != Some(&out_qp) {
                             act_qparams.insert(tname, out_qp);
-                            concat_changed = true;
+                            opt_changed = true;
                         }
                     }
                 }
             }
         }
-        if !concat_changed {
+        if !opt_changed {
             break;
         }
     }
@@ -1732,6 +1787,86 @@ fn build_qdq_model(
                             }
                         }
                     }
+                } else if ibc && op == "ConvTranspose" && ch_axis == 1 && w_dims.len() == 4 {
+                    let in_stat_elems = calib
+                        .shapes
+                        .get(&in_orig)
+                        .map(|sh| if sh.len() == 4 { sh[0] * sh[2] * sh[3] } else { 0 })
+                        .unwrap_or(0);
+                    if in_stat_elems >= 16 {
+                        if let Some(in_mean) = calib.ch_mean.get(&in_orig) {
+                            let group = node
+                                .attribute
+                                .iter()
+                                .find(|a| a.name() == "group")
+                                .map_or(1usize, |a| a.i().max(1) as usize);
+                            let ic_tot = w_dims[0] as usize;
+                            let oc_per_g = w_dims[1] as usize;
+                            let kh = w_dims[2].max(1) as usize;
+                            let kw = w_dims[3].max(1) as usize;
+                            let spatial = kh * kw;
+                            let strides = node
+                                .attribute
+                                .iter()
+                                .find(|a| a.name() == "strides")
+                                .map(|a| a.ints.clone())
+                                .unwrap_or_else(|| vec![1, 1]);
+                            let sh = strides.first().copied().unwrap_or(1).max(1) as f64;
+                            let sw = strides.get(1).copied().unwrap_or(1).max(1) as f64;
+                            let inv_stride_area = 1.0 / (sh * sw);
+                            if group == 1 && oc_per_g == oc && ic_tot == in_mean.len() {
+                                for c in 0..oc {
+                                    let sc = w_scales[c];
+                                    let mut corr = 0.0f64;
+                                    for i in 0..ic_tot {
+                                        let mu = in_mean[i] as f64;
+                                        let base = (i * oc + c) * spatial;
+                                        for k in 0..spatial {
+                                            let w_orig = w_f32[base + k] as f64;
+                                            let w_dq = (w_q[base + k] as f64) * (sc as f64);
+                                            corr += (w_orig - w_dq) * mu * inv_stride_area;
+                                        }
+                                    }
+                                    if corr.is_finite() {
+                                        ibc_delta[c] = corr as f32;
+                                        if corr.abs() > 1e-6 {
+                                            has_ibc_delta = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if ibc && op == "Gemm" && ch_axis == 1 && w_dims.len() == 2 {
+                    let in_stat_elems = calib
+                        .shapes
+                        .get(&in_orig)
+                        .map(|sh| if sh.len() == 2 { sh[0] } else { 0 })
+                        .unwrap_or(0);
+                    if in_stat_elems >= 16 {
+                        if let Some(in_mean) = calib.ch_mean.get(&in_orig) {
+                            let ic_tot = w_dims[0] as usize;
+                            if ic_tot == in_mean.len() && w_dims[1] as usize == oc {
+                                for c in 0..oc {
+                                    let sc = w_scales[c];
+                                    let mut corr = 0.0f64;
+                                    for i in 0..ic_tot {
+                                        let mu = in_mean[i] as f64;
+                                        let idx = i * oc + c;
+                                        let w_orig = w_f32[idx] as f64;
+                                        let w_dq = (w_q[idx] as f64) * (sc as f64);
+                                        corr += (w_orig - w_dq) * mu;
+                                    }
+                                    if corr.is_finite() {
+                                        ibc_delta[c] = corr as f32;
+                                        if corr.abs() > 1e-6 {
+                                            has_ibc_delta = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Quantize bias to INT32 if present (or synthesize one when IBC has non-zero correction)
@@ -1898,6 +2033,7 @@ pub struct LayerQuantDiag {
     pub tensor_name: String,
     pub op_type: String,
     pub cos: f64,
+    pub euc_dist: f64,
     pub sqnr_db: f64,
     pub mae: f64,
     pub obs_range: (f32, f32),
@@ -2072,6 +2208,11 @@ pub fn diagnose_quant_sensitivity(
             } else {
                 0.0
             };
+            let euc_dist = if nf > 1e-18 {
+                (sq_err / nf).sqrt()
+            } else {
+                sq_err.sqrt()
+            };
             let sqnr_db = if sq_err > 1e-18 && nf > 1e-18 {
                 10.0 * (nf / sq_err).log10()
             } else {
@@ -2095,6 +2236,7 @@ pub fn diagnose_quant_sensitivity(
                 tensor_name: o.clone(),
                 op_type: prod_op.get(o.as_str()).copied().unwrap_or("?").to_string(),
                 cos,
+                euc_dist,
                 sqnr_db,
                 mae,
                 obs_range: calib.observed_ranges.get(o.as_str()).copied().unwrap_or((0.0, 0.0)),
@@ -2112,8 +2254,8 @@ pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
     let mut worst: Vec<&LayerQuantDiag> = diags.iter().collect();
     worst.sort_by(|a, b| a.cos.total_cmp(&b.cos));
     eprintln!(
-        "{:<14} {:>8} {:>8} {:>9} {:>21} {:>7}  {}",
-        "Op", "Cos", "SQNR(dB)", "MAE", "ObsRange", "ChOutl", "Tensor"
+        "{:<14} {:>8} {:>8} {:>8} {:>9} {:>21} {:>7}  {}",
+        "Op", "Cos", "EucDist", "SQNR(dB)", "MAE", "ObsRange", "ChOutl", "Tensor"
     );
     for d in worst.iter().take(15) {
         let ovf = if d.obs_range.0.abs().max(d.obs_range.1.abs()) > 65_504.0 {
@@ -2123,9 +2265,10 @@ pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
         };
         let out_tag = if d.is_graph_output { " [OUT]" } else { "" };
         eprintln!(
-            "{:<14} {:>8.5} {:>8.2} {:>9.5} [{:>8.2}, {:>8.2}] {:>6.1}x  {}{}{}",
+            "{:<14} {:>8.5} {:>8.4} {:>8.2} {:>9.5} [{:>8.2}, {:>8.2}] {:>6.1}x  {}{}{}",
             d.op_type,
             d.cos,
+            d.euc_dist,
             d.sqnr_db,
             d.mae,
             d.obs_range.0,
@@ -2139,8 +2282,8 @@ pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
     eprintln!("--- Graph Outputs ---");
     for d in diags.iter().filter(|d| d.is_graph_output) {
         eprintln!(
-            "  OUT {:<12} cos={:.6}  sqnr={:.2}dB  mae={:.6}  obs=[{:.3}, {:.3}]  {}",
-            d.op_type, d.cos, d.sqnr_db, d.mae, d.obs_range.0, d.obs_range.1, d.tensor_name
+            "  OUT {:<12} cos={:.6}  euc={:.4}  sqnr={:.2}dB  mae={:.6}  obs=[{:.3}, {:.3}]  {}",
+            d.op_type, d.cos, d.euc_dist, d.sqnr_db, d.mae, d.obs_range.0, d.obs_range.1, d.tensor_name
         );
     }
     eprintln!("=============================================================\n");
