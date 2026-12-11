@@ -86,6 +86,7 @@ const DPU_FEAT_FLY_WDMA: u32 = (1 << 2) | (1 << 0); // 0x0000_0005: MRDMA flying
 const DPU_FEAT_CONV_NORMAL: u32 = 0x4000_0004; // [F3-EXT] CORE -> WDMA, conv_mode=0
 const DPU_FEAT_CONV_NORMAL_WRB: u32 = 0x4000_0002; // [F3-EXT] CORE -> NBUF_WRB (0x2800), conv_mode=0
 const DPU_FEAT_CONV_DW: u32 = 0x4000_000c; // [F3-EXT] CORE -> WDMA, conv_mode=1 (DW in F3)
+const DPU_FEAT_CONV_DW_WRB: u32 = 0x4000_000a; // [F3-EXT] CORE -> NBUF_WRB (0x2800), conv_mode=1 (DW in F3)
 
 /// `0x4010` `DPU_DATA_FORMAT`.
 const DPU_FMT_I8_TO_I8: u32 = 0x0000_0000;
@@ -1965,8 +1966,10 @@ fn emit_conv_normal(
             let out_eps = cna_entries_per_slice(ow, oc);
             let start_entry = wo.start_bank * 1024;
             let end_bank = wo.start_bank + wo.bank_num - 1;
-            // 0x2810[1] (single_surf_flag) must be set when output channels <= 16 (single atomic surface).
-            let wrb_misc = 0x0001_0000 | if oc <= 16 { 0x2 } else { 0 };
+            // 0x2810[0] = conv_mode (1 for DWConv), 0x2810[1] = single_surf_flag (oc <= 16).
+            let wrb_misc = 0x0001_0000
+                | if dw { 0x1 } else { 0 }
+                | if oc <= 16 { 0x2 } else { 0 };
             r_wrb(regs, 0x2804, S_POINTER_PP_GRP0);
             r_wrb(regs, 0x2810, wrb_misc);
             r_wrb(regs, 0x2814, ((full_oh - 1) << 16) | (ow - 1));
@@ -1976,12 +1979,11 @@ fn emit_conv_normal(
         }
 
         let out_fp16 = ctx.fp16_io && ctx.is_last_op;
-        let dpu_feat = if dw {
-            DPU_FEAT_CONV_DW
-        } else if conv.wrb_out.is_some() {
-            DPU_FEAT_CONV_NORMAL_WRB
-        } else {
-            DPU_FEAT_CONV_NORMAL
+        let dpu_feat = match (dw, conv.wrb_out.is_some()) {
+            (true, true) => DPU_FEAT_CONV_DW_WRB,
+            (true, false) => DPU_FEAT_CONV_DW,
+            (false, true) => DPU_FEAT_CONV_NORMAL_WRB,
+            (false, false) => DPU_FEAT_CONV_NORMAL,
         };
         r_dpu(regs, 0x400c, dpu_feat);
         r_dpu(regs, 0x4010, if out_fp16 { DPU_FMT_I8_TO_FP16 } else { DPU_FMT_I8_TO_I8 });

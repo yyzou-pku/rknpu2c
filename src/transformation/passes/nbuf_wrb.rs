@@ -39,8 +39,7 @@ fn is_eligible_wrb_conv(op: &ScheduledOp) -> Option<&ConvDesc> {
     let ScheduledOpKind::Conv(c) = &op.kind else {
         return None;
     };
-    if c.depthwise
-        || c.is_deconv
+    if c.is_deconv
         || c.dynamic_weight.is_some()
         || c.ew_add.is_some()
         || c.in_ch_offset != 0
@@ -62,10 +61,15 @@ fn is_eligible_wrb_conv(op: &ScheduledOp) -> Option<&ConvDesc> {
 fn conv_wt_banks(op: &ScheduledOp, c: &ConvDesc) -> Option<u32> {
     let ic = align_up(op.io.input_channels as usize, 16) as u32;
     let oc = align_up(op.io.output_channels as usize, 2) as u32;
-    let wt_bytes = ic
-        .checked_mul(oc)?
-        .checked_mul(c.weights_height)?
-        .checked_mul(c.weights_width)?;
+    let wt_bytes = if c.depthwise {
+        ic.checked_mul(c.weights_height)?
+            .checked_mul(c.weights_width)?
+            .checked_mul(2)?
+    } else {
+        ic.checked_mul(oc)?
+            .checked_mul(c.weights_height)?
+            .checked_mul(c.weights_width)?
+    };
     // RV1126B CNA weight ring buffer requires 1 extra wrap-around headroom bank
     // (wt_bytes <= (wt_banks - 1) * 64 KiB) and at least MIN_WT_BANKS (2).
     let banks = (wt_bytes.div_ceil(BYTES_PER_BANK) + 1).max(MIN_WT_BANKS);
@@ -168,6 +172,7 @@ impl SchedulePass for NbufWrbPass {
         }
 
         let mut linked = 0usize;
+        let mut saved_scratch_bytes = 0usize;
         let num_ops = prog.ops.len();
         for i in 0..(num_ops - 1) {
             let out_idx = prog.ops[i].io.output_index;
@@ -177,7 +182,14 @@ impl SchedulePass for NbufWrbPass {
             if read_count.get(&out_idx).copied().unwrap_or(0) != 1 {
                 continue;
             }
-            if prog.ops[i + 1].io.input_index != out_idx {
+            // Allow bridging across pure-DPU LutInit ops (they do not touch CNA/CBUF).
+            let mut next_i = i + 1;
+            while next_i < num_ops
+                && matches!(prog.ops[next_i].kind, ScheduledOpKind::LutInit { .. })
+            {
+                next_i += 1;
+            }
+            if next_i >= num_ops || prog.ops[next_i].io.input_index != out_idx {
                 continue;
             }
             if let Some(bid) = prog.tensor_buf.get(out_idx).and_then(|&b| b) {
@@ -189,13 +201,16 @@ impl SchedulePass for NbufWrbPass {
             let Some(prod_c) = is_eligible_wrb_conv(&prog.ops[i]) else {
                 continue;
             };
-            let Some(cons_c) = is_eligible_wrb_conv(&prog.ops[i + 1]) else {
+            if prod_c.depthwise {
+                continue;
+            }
+            let Some(cons_c) = is_eligible_wrb_conv(&prog.ops[next_i]) else {
                 continue;
             };
             let Some(prod_wt_banks) = conv_wt_banks(&prog.ops[i], prod_c) else {
                 continue;
             };
-            let Some(cons_wt_banks) = conv_wt_banks(&prog.ops[i + 1], cons_c) else {
+            let Some(cons_wt_banks) = conv_wt_banks(&prog.ops[next_i], cons_c) else {
                 continue;
             };
 
@@ -237,18 +252,27 @@ impl SchedulePass for NbufWrbPass {
                     wi.wt_start_bank = prod_wt_start;
                 }
             }
-            if let ScheduledOpKind::Conv(c) = &mut prog.ops[i + 1].kind {
+            if let ScheduledOpKind::Conv(c) = &mut prog.ops[next_i].kind {
                 c.wrb_in = Some(WrbInSpec {
                     start_bank: out_start,
                     bank_num: out_banks,
                     wt_start_bank: cons_wt_start,
                 });
             }
+            // The intermediate tensor never touches DDR (written to NBUF, read from NBUF):
+            // zero its scratch buffer size so ArenaLayoutPass allocates 0 bytes for it.
+            if let Some(bid) = prog.tensor_buf.get(out_idx).and_then(|&b| b) {
+                saved_scratch_bytes += prog.scratch_bufs[bid].size;
+                prog.scratch_bufs[bid].size = 0;
+            }
             linked += 1;
         }
 
         if linked > 0 {
-            eprintln!("[nbuf_wrb] Linked {linked} Conv->Conv edge(s) via RV1126B NBUF_WRB");
+            eprintln!(
+                "[nbuf_wrb] Linked {linked} Conv->Conv edge(s) via RV1126B NBUF_WRB (saved {} KiB scratch)",
+                saved_scratch_bytes / 1024
+            );
         }
         Ok(())
     }
