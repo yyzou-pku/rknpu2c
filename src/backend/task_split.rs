@@ -534,7 +534,8 @@ pub fn split_tasks_f3(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::graph::ActKind;
+    use crate::ir::engine::SurfaceLayout;
+    use crate::ir::graph::{ActKind, DType};
 
     fn make_rgb_3x3_s2(h: u32, w: u32, oc: u32) -> (TensorIoMeta, ScheduledOpKind) {
         let io = TensorIoMeta {
@@ -546,6 +547,10 @@ mod tests {
             output_width: w / 2,
             output_height: h / 2,
             output_channels: oc,
+            input_dtype: DType::Int8,
+            output_dtype: DType::Int8,
+            input_layout: SurfaceLayout::Nhwc,
+            output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
             input_signed: true,
             output_signed: true,
             input_scale: 1.0 / 128.0,

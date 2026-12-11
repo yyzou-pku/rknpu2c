@@ -293,12 +293,29 @@ impl ActKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalLayout {
+    /// Standard 4D NCHW (`[N, C, H, W]`) or 1D/2D/3D channel-first (`[1, C, L]`, `[1, C]`).
+    Nchw,
+    /// Sequence/token channels-last (`[1, L, C]`), common in Transformer / ViT models.
+    Nlc,
+    /// General N-D logical tensor (prior to `NdTo4dPass` rank canonicalization).
+    Nd,
+}
+
+impl Default for LogicalLayout {
+    fn default() -> Self {
+        Self::Nchw
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphTensor {
     pub id: TensorId,
     pub name: String,
-    /// Logical NCHW shape (or [M, K] for 2D, [C] for 1D bias).
+    /// Logical shape (arbitrary N-D prior to `NdTo4dPass`, canonical 4D/3D/2D thereafter).
     pub shape: Vec<usize>,
+    pub logical_layout: LogicalLayout,
     pub dtype: DType,
     pub quant: QuantParam,
     pub qmeta: QuantMeta,
@@ -446,6 +463,11 @@ pub enum GraphOp {
         scale_h: u32,
         scale_w: u32,
     },
+    /// Zero-copy logical view reshape (`input` -> `output` with `target_shape`).
+    /// Resolved and canonicalized to 4D NCHW by `NdTo4dPass` before `CanonicalizePass`.
+    Reshape {
+        target_shape: Vec<usize>,
+    },
     Cast {
         to: DType,
     },
@@ -547,6 +569,7 @@ impl Graph {
             id,
             name,
             shape,
+            logical_layout: LogicalLayout::Nchw,
             dtype,
             quant,
             qmeta: QuantMeta::default(),

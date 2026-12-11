@@ -3,8 +3,8 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
-use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EwBroadcast, EwOpKind, LutId};
-use crate::ir::graph::{ActKind, Graph, QuantParam};
+use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EwBroadcast, EwOpKind, LutId, SurfaceLayout};
+use crate::ir::graph::{ActKind, DType, Graph, QuantParam};
 use anyhow::{bail, Context, Result};
 use std::fmt::Write;
 
@@ -21,6 +21,10 @@ pub struct TensorIoMeta {
     pub output_width: u32,
     pub output_height: u32,
     pub output_channels: u32,
+    pub input_dtype: DType,
+    pub output_dtype: DType,
+    pub input_layout: SurfaceLayout,
+    pub output_layout: SurfaceLayout,
     pub input_signed: bool,
     pub output_signed: bool,
     pub input_scale: f32,
@@ -324,6 +328,10 @@ fn surface_io_meta(eng: &EngineGraph, in_sid: usize, out_sid: usize) -> TensorIo
         output_height: out_s.dims_nhwc[1],
         output_width: out_s.dims_nhwc[2],
         output_channels: out_s.dims_nhwc[3],
+        input_dtype: in_s.dtype,
+        output_dtype: out_s.dtype,
+        input_layout: in_s.layout,
+        output_layout: out_s.layout,
         input_signed: in_s.dtype.is_signed(),
         output_signed: out_s.dtype.is_signed(),
         input_scale: in_scale,
@@ -351,6 +359,10 @@ fn lower_engine_node(
                     output_width: 1,
                     output_height: 1,
                     output_channels: 16,
+                    input_dtype: DType::Int8,
+                    output_dtype: DType::Int8,
+                    input_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+                    output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
                     input_signed: true,
                     output_signed: true,
                     input_scale: 0.0,
@@ -369,6 +381,7 @@ fn lower_engine_node(
             DpuOp::Fp16ToI8 => {
                 let in_sid = node.inputs[0].0;
                 let out_sid = node.outputs[0].0;
+                let in_s = &eng.surfaces[in_sid];
                 let out_s = &eng.surfaces[out_sid];
                 let (out_scale, out_zp) = tensor_scale_zp(&out_s.quant);
                 let io = TensorIoMeta {
@@ -380,6 +393,10 @@ fn lower_engine_node(
                     output_height: out_s.dims_nhwc[1],
                     output_width: out_s.dims_nhwc[2],
                     output_channels: out_s.dims_nhwc[3],
+                    input_dtype: in_s.dtype,
+                    output_dtype: out_s.dtype,
+                    input_layout: in_s.layout,
+                    output_layout: out_s.layout,
                     input_signed: true,
                     output_signed: out_s.dtype.is_signed(),
                     input_scale: 0.0,
