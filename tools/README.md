@@ -49,6 +49,12 @@ scp -r /tmp/rv1126b_suite root@<board>:/tmp/
 # Per-operator (or per-task) HW latency profiling via segmented RKNPU_SUBMIT
 /tmp/npu-verify run model.rknn --profile-ops --top 20
 /tmp/npu-verify run model.rknn --profile-tasks --top 20
+
+# Per-operator feature-map dump & 3-way (FP32 vs QDQ vs RV1126B NPU) accuracy analysis (no ADB)
+# Step 1 (host): rknpu2c-open model.onnx model.rknn --cal cal.npy --diag-quant --diag-out diag.json --dump-taps taps/
+# Step 2 (board):
+/root/npu-verify run /userdata/model.rknn --input /userdata/in.f32 --compare-ops /userdata/taps --warmup 0 --iters 1 --top 15
+/root/npu-verify run /userdata/model.rknn --input /userdata/in.f32 --dump-ops /userdata/npu_ops --warmup 0 --iters 1
 ```
 
 `--input` accepts `zeros`, `ones`, `ramp`, a flat NCHW `.f32` file, or a raw native `.bin` file.

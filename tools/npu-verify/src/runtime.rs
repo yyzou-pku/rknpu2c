@@ -35,6 +35,7 @@ pub struct OpSlice {
     pub name: String,
     pub task_start: u32,
     pub task_count: u32,
+    pub output: Option<TensorBinding>,
 }
 
 pub struct LoadedModel {
@@ -125,11 +126,17 @@ impl Runtime {
             )?;
         }
 
+        let internal_size = model.model_header.internal_size as usize;
         let mut ops = Vec::with_capacity(graph.operators.len());
         let mut cursor_task = 0u32;
         for (i, op) in graph.operators.iter().enumerate() {
             let cnt = op.task_counts.first().copied().unwrap_or(0);
             if cnt > 0 {
+                let output = op
+                    .output_indices
+                    .first()
+                    .and_then(|&tidx| bindings(graph, &[tidx], scratch_offset, internal_size).ok())
+                    .and_then(|mut v| v.pop());
                 ops.push(OpSlice {
                     op_type: op.operator_type.unwrap_or("Unknown").to_owned(),
                     name: op
@@ -138,6 +145,7 @@ impl Runtime {
                         .unwrap_or_else(|| format!("op_{i}")),
                     task_start: cursor_task,
                     task_count: cnt,
+                    output,
                 });
                 cursor_task += cnt;
             }
@@ -180,7 +188,12 @@ impl LoadedModel {
 
     pub fn output_native(&self, index: usize) -> Option<TensorReadAccess<'_>> {
         let binding = self.outputs.get(index)?;
-        let range = binding.allocation_offset..binding.allocation_offset + binding.byte_size;
+        self.read_binding(binding)
+    }
+
+    pub fn read_binding(&self, binding: &TensorBinding) -> Option<TensorReadAccess<'_>> {
+        let end = binding.allocation_offset.checked_add(binding.byte_size)?;
+        let range = binding.allocation_offset..end;
         Some(TensorReadAccess {
             access: self.model.read_range(range),
         })

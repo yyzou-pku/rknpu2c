@@ -202,6 +202,9 @@ pub struct RknnOpMeta {
     pub op_type: String,
     pub name: String,
     pub task_count: u32,
+    /// Optional output tensor descriptor (in scratch arena) so `npu-verify --dump-ops` /
+    /// `--compare-ops` can read and dequantize every intermediate op's live NPU feature map.
+    pub out_tensor: Option<RknnIoFfi>,
 }
 
 pub fn write_rknn_v1004(
@@ -218,7 +221,7 @@ pub fn write_rknn_v1004(
     in_name: &str,
     out_name: &str,
 ) -> std::io::Result<()> {
-    let mut fb = FbBuilder::new(65536 + ops.len() * 256);
+    let mut fb = FbBuilder::new(65536 + ops.len() * 512);
 
     let mut in_io_indices = Vec::new();
     let mut out_io_indices = Vec::new();
@@ -316,6 +319,48 @@ pub fn write_rknn_v1004(
         tensor_refs.push(fb.table(&tf, 12));
     }
 
+    // Emit intermediate per-op output tensors (role = 0) so `npu-verify --dump-ops` /
+    // `--compare-ops` can inspect every operator's scratch buffer immediately after execution.
+    let mut op_out_tensor_idx: Vec<Option<u32>> = vec![None; ops.len()];
+    for (idx, op) in ops.iter().enumerate() {
+        let Some(ref io) = op.out_tensor else {
+            continue;
+        };
+        if io.byte_size == 0 || io.dims[1] == 0 || io.dims[2] == 0 || io.dims[3] == 0 {
+            continue;
+        }
+        let tidx = tensor_refs.len() as u32;
+        let s_name = fb.string(&op.name);
+        let log = [1u32, io.dims[3], io.dims[1], io.dims[2]];
+        let phys = [
+            1u32,
+            io.dims[3].div_ceil(FEATURE_ATOMIC_SIZE),
+            io.dims[1],
+            io.dims[2],
+            FEATURE_ATOMIC_SIZE,
+        ];
+        let dtype = if io.is_signed != 0 { 3u8 } else { 2u8 };
+        let vp = fb.u32_vec(&phys);
+        let vl = fb.u32_vec(&log);
+        let v_sc = fb.f32_vec(&[io.scale]);
+        let v_zp = fb.i32_vec(&[io.zero_point]);
+        let tf = [
+            FbField { slot: 0, val: FbFieldVal::U8(dtype) },
+            FbField { slot: 1, val: FbFieldVal::U8(64u8) }, // Nc1hwc2
+            FbField { slot: 2, val: FbFieldVal::U8(0u8) },  // Intermediate
+            FbField { slot: 3, val: FbFieldVal::Ref(vp) },
+            FbField { slot: 4, val: FbFieldVal::Ref(vl) },
+            FbField { slot: 5, val: FbFieldVal::Ref(s_name) },
+            FbField { slot: 6, val: FbFieldVal::Ref(v_sc) },
+            FbField { slot: 7, val: FbFieldVal::Ref(v_zp) },
+            FbField { slot: 8, val: FbFieldVal::U32(io.byte_size) },
+            FbField { slot: 9, val: FbFieldVal::U32(io.scratch_off) },
+            FbField { slot: 12, val: FbFieldVal::U32(1) },
+        ];
+        tensor_refs.push(fb.table(&tf, 12));
+        op_out_tensor_idx[idx] = Some(tidx);
+    }
+
     let mut op_refs = Vec::with_capacity(ops.len().max(1));
     if ops.is_empty() {
         let s_optype = fb.string("RocketGraph");
@@ -343,7 +388,9 @@ pub fn write_rknn_v1004(
             } else {
                 fb.u32_vec(&[])
             };
-            let v_op_out = if idx + 1 == ops.len() {
+            let v_op_out = if let Some(tidx) = op_out_tensor_idx[idx] {
+                fb.u32_vec(&[tidx])
+            } else if idx + 1 == ops.len() {
                 fb.u32_vec(&out_io_indices)
             } else {
                 fb.u32_vec(&[])

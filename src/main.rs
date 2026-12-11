@@ -6,7 +6,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 use rknpu2c_open::compile_graph_to_rknn;
-use rknpu2c_open::frontend::onnx::load_onnx_to_graph;
+use rknpu2c_open::frontend::onnx::load_onnx_to_graph_with_diag;
 use rknpu2c_open::frontend::quantize::CalibMethod;
 use rknpu2c_open::target::TargetSpec;
 
@@ -51,6 +51,14 @@ struct Cli {
     #[arg(long)]
     diag_quant: bool,
 
+    /// Optional JSON output path for per-layer quantization sensitivity report
+    #[arg(long)]
+    diag_out: Option<PathBuf>,
+
+    /// Optional directory to dump per-layer FP32 & QDQ `.f32` taps for `npu-verify --compare-ops`
+    #[arg(long)]
+    dump_taps: Option<PathBuf>,
+
     /// Apply pre-quantization CLE + SmoothQuant channel equalization
     #[arg(long)]
     equalize: bool,
@@ -74,13 +82,15 @@ fn main() -> Result<()> {
         })
         .transpose()?;
 
-    let mut graph = load_onnx_to_graph(
+    let mut graph = load_onnx_to_graph_with_diag(
         &cli.input,
         cli.cal.as_deref(),
         cli.cal_method,
         cli.save_qdq.as_deref(),
         in_shape.as_deref(),
         cli.diag_quant,
+        cli.diag_out.as_deref(),
+        cli.dump_taps.as_deref(),
         cli.equalize,
         cli.ibc,
     )?;

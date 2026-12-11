@@ -83,6 +83,15 @@ enum Command {
         /// Show top-N hottest entries in addition to sequential order (0 = all)
         #[arg(long, default_value_t = 20)]
         top: usize,
+
+        /// Execute op-by-op and dump every operator's unpacked f32 output into this directory
+        #[arg(long)]
+        dump_ops: Option<PathBuf>,
+
+        /// Execute op-by-op and compare every operator's NPU output against host `--dump-taps`
+        /// `<name>.fp32.f32` / `<name>.qdq.f32` reference files in this directory
+        #[arg(long)]
+        compare_ops: Option<PathBuf>,
     },
 
     /// Run a full verification suite directory (`manifest.json` from `verify-gen`)
@@ -279,6 +288,8 @@ mod linux_exec {
         profile_ops: bool,
         profile_tasks: bool,
         top: usize,
+        dump_ops: Option<&Path>,
+        compare_ops: Option<&Path>,
     ) -> Result<()> {
         let rt = Runtime::open().context("open /dev/rknpu")?;
         let drv_ver = rt.driver_version_code().unwrap_or(0);
@@ -296,6 +307,7 @@ mod linux_exec {
             .collect();
 
         // Populate all input buffers (comma-separated list or single value applied to all inputs)
+        let mut saved_native_inputs: Vec<Vec<u8>> = Vec::with_capacity(n_in);
         let in_parts: Vec<&str> = input.split(',').collect();
         for i in 0..n_in {
             let src = if i < in_parts.len() {
@@ -339,6 +351,9 @@ mod linux_exec {
                         pack_nchw_f32_to_native(&vals, &in_specs[i], slice)?;
                     }
                 }
+            }
+            if dump_ops.is_some() || compare_ops.is_some() {
+                saved_native_inputs.push(slice.to_vec());
             }
         }
 
@@ -421,6 +436,137 @@ mod linux_exec {
                     m.rmse,
                     m.max_abs
                 );
+            }
+        }
+
+        if dump_ops.is_some() || compare_ops.is_some() {
+            // Re-populate input buffers so op-by-op execution starts from clean inputs even on
+            // models that alias scratch with IN[0].
+            for (i, native) in saved_native_inputs.iter().enumerate() {
+                if let Some(mut dst) = loaded.input_native_mut(i) {
+                    dst.as_mut_slice().copy_from_slice(native);
+                }
+            }
+            if let Some(dir) = dump_ops {
+                std::fs::create_dir_all(dir)?;
+            }
+
+            let sanitize = |s: &str| -> String {
+                s.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect()
+            };
+
+            let ops = loaded.ops().to_vec();
+            let mut matched_rows: Vec<(usize, String, String, f64, Option<f64>, Option<f64>, f64)> =
+                Vec::new();
+            let mut dumped = 0usize;
+
+            if compare_ops.is_some() {
+                println!("\n  3-WAY PER-OP ACCURACY (FP32 vs QDQ vs RV1126B NPU):");
+                println!(
+                    "  {:>4} {:<16} {:>9} {:>9} {:>9} {:>9}  {}",
+                    "IDX", "TYPE", "FP32-QDQ", "FP32-NPU", "QDQ-NPU", "MAE(NPU)", "TENSOR"
+                );
+                println!("  {}", "-".repeat(94));
+            }
+
+            for (i, op) in ops.iter().enumerate() {
+                loaded.run_range(op.task_start, op.task_count)?;
+                let Some(ref binding) = op.output else {
+                    continue;
+                };
+                if binding.byte_size == 0 {
+                    continue;
+                }
+                let raw = match loaded.read_binding(binding) {
+                    Some(r) => r.to_vec(),
+                    None => continue,
+                };
+                let spec = binding_to_spec(binding);
+                let Ok(npu_f32) = unpack_native_to_nchw_f32(&raw, &spec) else {
+                    continue;
+                };
+                let raw_name = binding.name.as_str();
+                let base_name = raw_name
+                    .strip_suffix("_DequantizeLinear_Output")
+                    .unwrap_or(raw_name);
+                let san = sanitize(base_name);
+
+                if let Some(dir) = dump_ops {
+                    let out_p = dir.join(format!("{i:04}_{san}.f32"));
+                    write_f32_file(&out_p, &npu_f32)?;
+                    dumped += 1;
+                }
+
+                if let Some(ref_dir) = compare_ops {
+                    let fp_p = ref_dir.join(format!("{san}.fp32.f32"));
+                    let qdq_p = ref_dir.join(format!("{san}.qdq.f32"));
+                    if fp_p.exists() {
+                        let fp = read_f32_file(&fp_p)?;
+                        if fp.len() == npu_f32.len() {
+                            let m_fp_npu = compute_metrics(&npu_f32, &fp)?;
+                            let (cos_fp_qdq, cos_qdq_npu) = if qdq_p.exists() {
+                                let qdq = read_f32_file(&qdq_p)?;
+                                if qdq.len() == npu_f32.len() {
+                                    (
+                                        Some(compute_metrics(&qdq, &fp)?.cos),
+                                        Some(compute_metrics(&npu_f32, &qdq)?.cos),
+                                    )
+                                } else {
+                                    (None, None)
+                                }
+                            } else {
+                                (None, None)
+                            };
+                            let s_fq = cos_fp_qdq
+                                .map(|v| format!("{v:.5}"))
+                                .unwrap_or_else(|| "   n/a ".into());
+                            let s_qn = cos_qdq_npu
+                                .map(|v| format!("{v:.5}"))
+                                .unwrap_or_else(|| "   n/a ".into());
+                            println!(
+                                "  {:>4} {:<16} {:>9} {:>9.5} {:>9} {:>9.5}  {}",
+                                i, op.op_type, s_fq, m_fp_npu.cos, s_qn, m_fp_npu.mae, base_name
+                            );
+                            matched_rows.push((
+                                i,
+                                op.op_type.clone(),
+                                base_name.to_string(),
+                                m_fp_npu.cos,
+                                cos_fp_qdq,
+                                cos_qdq_npu,
+                                m_fp_npu.mae,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(dir) = dump_ops {
+                println!("\n  DUMPED {} op outputs to {}", dumped, dir.display());
+            }
+            if compare_ops.is_some() && !matched_rows.is_empty() {
+                matched_rows.sort_by(|a, b| a.3.total_cmp(&b.3));
+                println!(
+                    "\n  WORST {} LAYERS (FP32 vs NPU, matched {} ops):",
+                    top.min(matched_rows.len()),
+                    matched_rows.len()
+                );
+                for (i, ot, nm, c_fn, c_fq, c_qn, mae) in matched_rows.iter().take(top.max(1)) {
+                    let s_fq = c_fq.map(|v| format!("{v:.5}")).unwrap_or_else(|| "n/a".into());
+                    let s_qn = c_qn.map(|v| format!("{v:.5}")).unwrap_or_else(|| "n/a".into());
+                    println!(
+                        "  {:>4} {:<16} fp-qdq={:<8} fp-npu={:.5}  qdq-npu={:<8} mae={:.5}  {}",
+                        i, ot, s_fq, c_fn, s_qn, mae, nm
+                    );
+                }
             }
         }
 
@@ -648,6 +794,8 @@ fn main() -> Result<()> {
             profile_ops,
             profile_tasks,
             top,
+            dump_ops,
+            compare_ops,
         } => linux_exec::cmd_run(
             &model,
             &input,
@@ -659,6 +807,8 @@ fn main() -> Result<()> {
             profile_ops,
             profile_tasks,
             top,
+            dump_ops.as_deref(),
+            compare_ops.as_deref(),
         ),
         #[cfg(target_os = "linux")]
         Command::Suite {

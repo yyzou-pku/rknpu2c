@@ -214,6 +214,7 @@ pub struct SubgraphMetadata<'a> {
 pub struct OperatorMetadata<'a> {
     pub operator_type: Option<&'a str>,
     pub name: Option<&'a str>,
+    pub output_indices: Vec<u32>,
     pub task_counts: Vec<u32>,
     pub task_flags: Vec<u32>,
 }
@@ -338,6 +339,7 @@ impl<'a> ModelMetadata<'a> {
                 operators.push(OperatorMetadata {
                     operator_type: operator.string(1)?,
                     name: operator.string(2)?,
+                    output_indices: operator.u32_vector(5)?,
                     task_counts: operator.u32_vector(9)?,
                     task_flags: operator.u32_vector(10)?,
                 });

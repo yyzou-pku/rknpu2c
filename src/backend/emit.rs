@@ -103,10 +103,36 @@ pub fn emit_rknn_v1004(
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| format!("op_{emitted_op_idx}")),
         };
+        let out_tensor = match &op.kind {
+            ScheduledOpKind::LutInit { .. } => None,
+            _ => prog.eng.surfaces.get(op.io.output_index).and_then(|s| {
+                let abs_off = prog.tensor_addr(op.io.output_index);
+                if abs_off < prog.scratch_offset {
+                    return None;
+                }
+                let dims = s.dims_nhwc;
+                let (scale, zp) = tensor_scale_zp(&s.quant);
+                let byte_size = dims[3].div_ceil(FEATURE_ATOMIC_SIZE)
+                    * dims[1]
+                    * dims[2]
+                    * FEATURE_ATOMIC_SIZE;
+                Some(RknnIoFfi {
+                    dims,
+                    scale,
+                    zero_point: zp,
+                    is_signed: i32::from(s.dtype.is_signed()),
+                    is_input: 0,
+                    is_tight_rgb: 0,
+                    scratch_off: abs_off - prog.scratch_offset,
+                    byte_size,
+                })
+            }),
+        };
         op_metas.push(RknnOpMeta {
             op_type,
             name: op_name,
             task_count: op.tasks.len() as u32,
+            out_tensor,
         });
         let ctx = EmitCtx {
             luts: &prog.eng.luts,

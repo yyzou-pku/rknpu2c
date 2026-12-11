@@ -2038,6 +2038,8 @@ pub struct LayerQuantDiag {
     pub tensor_name: String,
     pub op_type: String,
     pub cos: f64,
+    /// Isolated single-tensor activation quantization cosine on FP32 golden (`single` mode).
+    pub self_cos: f64,
     pub euc_dist: f64,
     pub sqnr_db: f64,
     pub mae: f64,
@@ -2159,12 +2161,15 @@ fn eval_model_taps(
 }
 
 /// Offline per-layer FP32 vs QDQ sensitivity diagnostic using `tract-onnx`.
+/// When `dump_taps` is provided, writes `<sanitized_name>.fp32.f32` and `<sanitized_name>.qdq.f32`
+/// so `npu-verify run --compare-ops <dir>` can perform 3-way (`FP32 vs QDQ vs RV1126B NPU`) analysis.
 pub fn diagnose_quant_sensitivity(
     fp32_model: &proto::ModelProto,
     qdq_model: &proto::ModelProto,
     calib: &CalibResult,
     in_shape: &[usize],
     sample0: &[f32],
+    dump_taps: Option<&Path>,
 ) -> Result<Vec<LayerQuantDiag>> {
     let fg = fp32_model.graph.as_ref().ok_or_else(|| anyhow!("No FP32 graph"))?;
     let g_outs: HashSet<&str> = fg.output.iter().map(|v| v.name()).collect();
@@ -2185,6 +2190,29 @@ pub fn diagnose_quant_sensitivity(
     let fp_vals = eval_model_taps(fp32_model, in_shape, sample0, &fp_targets)?;
     let qdq_vals = eval_model_taps(qdq_model, in_shape, sample0, &qdq_targets)?;
 
+    if let Some(dir) = dump_taps {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create tap dir {}", dir.display()))?;
+    }
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let write_f32 = |p: &Path, vals: &[f32]| -> Result<()> {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(p, bytes).with_context(|| format!("write {}", p.display()))
+    };
+
     let mut diags = Vec::new();
     for n in &fg.node {
         for o in &n.output {
@@ -2195,6 +2223,11 @@ pub fn diagnose_quant_sensitivity(
             let Some(qv) = qv_opt else { continue };
             if fv.len() != qv.len() || fv.is_empty() {
                 continue;
+            }
+            if let Some(dir) = dump_taps {
+                let san = sanitize(o);
+                let _ = write_f32(&dir.join(format!("{san}.fp32.f32")), fv);
+                let _ = write_f32(&dir.join(format!("{san}.qdq.f32")), qv);
             }
             let (mut dot, mut nf, mut nq, mut sq_err, mut abs_err) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for (&a, &b) in fv.iter().zip(qv.iter()) {
@@ -2212,6 +2245,32 @@ pub fn diagnose_quant_sensitivity(
                 1.0
             } else {
                 0.0
+            };
+            // Isolated single-layer activation quantization cosine on FP32 golden tensor (`single` mode).
+            let cal_range = calib.ranges.get(o.as_str()).copied().unwrap_or((0.0, 0.0));
+            let self_cos = if cal_range.1 > cal_range.0 {
+                let (sc, zp) = if calib.symmetric_tensors.contains(o.as_str()) {
+                    calc_sym_i8(cal_range.0, cal_range.1)
+                } else {
+                    calc_asym_i8(cal_range.0, cal_range.1)
+                };
+                let (scf, zpf) = (sc as f64, zp as f64);
+                let inv = 1.0 / scf.max(1e-12);
+                let (mut sdot, mut snq) = (0.0f64, 0.0f64);
+                for &a in fv {
+                    let af = a as f64;
+                    let q = (af * inv + zpf).round().clamp(-128.0, 127.0);
+                    let dq = (q - zpf) * scf;
+                    sdot += af * dq;
+                    snq += dq * dq;
+                }
+                if nf > 1e-18 && snq > 1e-18 {
+                    sdot / (nf.sqrt() * snq.sqrt())
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
             };
             let euc_dist = if nf > 1e-18 {
                 (sq_err / nf).sqrt()
@@ -2241,11 +2300,12 @@ pub fn diagnose_quant_sensitivity(
                 tensor_name: o.clone(),
                 op_type: prod_op.get(o.as_str()).copied().unwrap_or("?").to_string(),
                 cos,
+                self_cos,
                 euc_dist,
                 sqnr_db,
                 mae,
                 obs_range: calib.observed_ranges.get(o.as_str()).copied().unwrap_or((0.0, 0.0)),
-                cal_range: calib.ranges.get(o.as_str()).copied().unwrap_or((0.0, 0.0)),
+                cal_range,
                 ch_outlier_ratio,
                 is_graph_output: g_outs.contains(o.as_str()),
             });
@@ -2254,13 +2314,29 @@ pub fn diagnose_quant_sensitivity(
     Ok(diags)
 }
 
+pub fn write_quant_diag_json(path: &Path, diags: &[LayerQuantDiag]) -> Result<()> {
+    let mut s = String::from("[\n");
+    for (i, d) in diags.iter().enumerate() {
+        let esc = d.tensor_name.replace('\\', "\\\\").replace('"', "\\\"");
+        let comma = if i + 1 < diags.len() { "," } else { "" };
+        s.push_str(&format!(
+            "  {{\"tensor\":\"{esc}\",\"op\":\"{}\",\"cos\":{:.6},\"self_cos\":{:.6},\"euc_dist\":{:.6},\"sqnr_db\":{:.3},\"mae\":{:.6},\"obs_range\":[{:.6},{:.6}],\"cal_range\":[{:.6},{:.6}],\"ch_outlier_ratio\":{:.3},\"is_output\":{}}}{comma}\n",
+            d.op_type, d.cos, d.self_cos, d.euc_dist, d.sqnr_db, d.mae,
+            d.obs_range.0, d.obs_range.1, d.cal_range.0, d.cal_range.1,
+            d.ch_outlier_ratio, d.is_graph_output
+        ));
+    }
+    s.push_str("]\n");
+    std::fs::write(path, s).with_context(|| format!("write diag JSON {}", path.display()))
+}
+
 pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
     eprintln!("\n=== Offline Quantization Sensitivity Report ({} layers) ===", diags.len());
     let mut worst: Vec<&LayerQuantDiag> = diags.iter().collect();
     worst.sort_by(|a, b| a.cos.total_cmp(&b.cos));
     eprintln!(
-        "{:<14} {:>8} {:>8} {:>8} {:>9} {:>21} {:>7}  {}",
-        "Op", "Cos", "EucDist", "SQNR(dB)", "MAE", "ObsRange", "ChOutl", "Tensor"
+        "{:<14} {:>8} {:>8} {:>8} {:>8} {:>9} {:>21} {:>7}  {}",
+        "Op", "Cos", "SelfCos", "EucDist", "SQNR(dB)", "MAE", "ObsRange", "ChOutl", "Tensor"
     );
     for d in worst.iter().take(15) {
         let ovf = if d.obs_range.0.abs().max(d.obs_range.1.abs()) > 65_504.0 {
@@ -2270,9 +2346,10 @@ pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
         };
         let out_tag = if d.is_graph_output { " [OUT]" } else { "" };
         eprintln!(
-            "{:<14} {:>8.5} {:>8.4} {:>8.2} {:>9.5} [{:>8.2}, {:>8.2}] {:>6.1}x  {}{}{}",
+            "{:<14} {:>8.5} {:>8.5} {:>8.4} {:>8.2} {:>9.5} [{:>8.2}, {:>8.2}] {:>6.1}x  {}{}{}",
             d.op_type,
             d.cos,
+            d.self_cos,
             d.euc_dist,
             d.sqnr_db,
             d.mae,
@@ -2298,6 +2375,32 @@ pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
 /// calibrates via `tract-onnx`, and returns a standard QDQ `ModelProto` plus `CalibResult`
 /// (optionally saving the QDQ ONNX to disk and/or running per-layer sensitivity diagnostics).
 pub fn quantize_float_onnx(
+    model: proto::ModelProto,
+    cal_npy: Option<&Path>,
+    cal_method: CalibMethod,
+    in_shape: &[usize],
+    override_shape: Option<&[usize]>,
+    save_qdq: Option<&Path>,
+    diag_quant: bool,
+    equalize: bool,
+    ibc: bool,
+) -> Result<(proto::ModelProto, CalibResult)> {
+    quantize_float_onnx_with_diag(
+        model,
+        cal_npy,
+        cal_method,
+        in_shape,
+        override_shape,
+        save_qdq,
+        diag_quant,
+        None,
+        None,
+        equalize,
+        ibc,
+    )
+}
+
+pub fn quantize_float_onnx_with_diag(
     mut model: proto::ModelProto,
     cal_npy: Option<&Path>,
     cal_method: CalibMethod,
@@ -2305,6 +2408,8 @@ pub fn quantize_float_onnx(
     override_shape: Option<&[usize]>,
     save_qdq: Option<&Path>,
     diag_quant: bool,
+    diag_out: Option<&Path>,
+    dump_taps: Option<&Path>,
     equalize: bool,
     ibc: bool,
 ) -> Result<(proto::ModelProto, CalibResult)> {
@@ -2321,13 +2426,25 @@ pub fn quantize_float_onnx(
             calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
         }
     }
-    let fp32_ref = if diag_quant { Some(model.clone()) } else { None };
+    let run_diag = diag_quant || diag_out.is_some() || dump_taps.is_some();
+    let fp32_ref = if run_diag { Some(model.clone()) } else { None };
     let qdq_model = build_qdq_model(model, &mut calib, cal_method, ibc)?;
 
-    if diag_quant {
+    if run_diag {
         if let (Some(fp32_m), Some(s0)) = (&fp32_ref, samples.first()) {
-            match diagnose_quant_sensitivity(fp32_m, &qdq_model, &calib, in_shape, s0) {
-                Ok(diags) => print_quant_diag_report(&diags),
+            match diagnose_quant_sensitivity(fp32_m, &qdq_model, &calib, in_shape, s0, dump_taps) {
+                Ok(diags) => {
+                    if diag_quant {
+                        print_quant_diag_report(&diags);
+                    }
+                    if let Some(jp) = diag_out {
+                        write_quant_diag_json(jp, &diags)?;
+                        eprintln!("[diag-quant] wrote JSON report to {}", jp.display());
+                    }
+                    if let Some(dir) = dump_taps {
+                        eprintln!("[diag-quant] dumped {} FP32/QDQ layer taps to {}", diags.len(), dir.display());
+                    }
+                }
                 Err(e) => eprintln!("[diag-quant] warning: diagnostic failed: {e:#}"),
             }
         }

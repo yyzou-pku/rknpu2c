@@ -11,7 +11,7 @@ mod ops_elemwise;
 mod ops_shape;
 mod proto_util;
 
-use crate::frontend::quantize::{quantize_float_onnx, CalibMethod, CalibResult};
+use crate::frontend::quantize::{quantize_float_onnx_with_diag, CalibMethod, CalibResult};
 use crate::ir::graph::{Graph, GraphOp, TensorId, TensorRole, ValueRange};
 use anyhow::{anyhow, bail, Result};
 use ctx::ImportCtx;
@@ -33,6 +33,32 @@ pub fn load_onnx_to_graph(
     equalize: bool,
     ibc: bool,
 ) -> Result<Graph> {
+    load_onnx_to_graph_with_diag(
+        in_path,
+        cal_npy,
+        cal_method,
+        save_qdq,
+        override_shape,
+        diag_quant,
+        None,
+        None,
+        equalize,
+        ibc,
+    )
+}
+
+pub fn load_onnx_to_graph_with_diag(
+    in_path: &Path,
+    cal_npy: Option<&Path>,
+    cal_method: CalibMethod,
+    save_qdq: Option<&Path>,
+    override_shape: Option<&[usize]>,
+    diag_quant: bool,
+    diag_out: Option<&Path>,
+    dump_taps: Option<&Path>,
+    equalize: bool,
+    ibc: bool,
+) -> Result<Graph> {
     let mut model = decode_model(in_path)?;
 
     let mut calib_opt: Option<CalibResult> = None;
@@ -43,7 +69,7 @@ pub fn load_onnx_to_graph(
             .map(|s| s.to_vec())
             .or_else(|| vi_shape(in_vi).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| vec![1, 1, 128, 128]);
-        let (qdq_model, calib) = quantize_float_onnx(
+        let (qdq_model, calib) = quantize_float_onnx_with_diag(
             model,
             cal_npy,
             cal_method,
@@ -51,6 +77,8 @@ pub fn load_onnx_to_graph(
             override_shape,
             save_qdq,
             diag_quant,
+            diag_out,
+            dump_taps,
             equalize,
             ibc,
         )?;
