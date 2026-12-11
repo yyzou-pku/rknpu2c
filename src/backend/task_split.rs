@@ -183,7 +183,8 @@ pub fn split_tasks_f3(
         }
         ScheduledOpKind::LutInit { .. }
         | ScheduledOpKind::Elementwise(_)
-        | ScheduledOpKind::Fp16ToI8 => {
+        | ScheduledOpKind::Fp16ToI8 { .. }
+        | ScheduledOpKind::I8ToFp16 => {
             return vec![SplitTask::default()];
         }
         ScheduledOpKind::MaxPool(pool) => {

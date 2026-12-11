@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
-use rknpu2c_open::compile_graph_to_rknn;
+use rknpu2c_open::compile_graph_to_rknn_mixed;
 use rknpu2c_open::frontend::onnx::load_onnx_to_graph_with_diag;
 use rknpu2c_open::frontend::quantize::CalibMethod;
 use rknpu2c_open::target::TargetSpec;
@@ -66,6 +66,10 @@ struct Cli {
     /// Apply Iterative Bias Correction (IBC) on Conv/ConvTranspose/Gemm layers
     #[arg(long)]
     ibc: bool,
+
+    /// Comma-separated list of node or output tensor names to run in FP16 mixed precision
+    #[arg(long)]
+    fp16_layers: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -99,6 +103,24 @@ fn main() -> Result<()> {
         eprintln!("--- Initial Graph IR ---\n{}", graph.dump());
     }
 
-    compile_graph_to_rknn(&mut graph, &target, &cli.output, cli.fp16_io, cli.dump_ir)?;
+    let fp16_layers: Vec<String> = cli
+        .fp16_layers
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    compile_graph_to_rknn_mixed(
+        &mut graph,
+        &target,
+        &cli.output,
+        cli.fp16_io,
+        cli.dump_ir,
+        &fp16_layers,
+    )?;
     Ok(())
 }

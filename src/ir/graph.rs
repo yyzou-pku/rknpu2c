@@ -600,6 +600,9 @@ define_graph_ops! {
     /// `start` from each 16-channel NC1HWC2 surface (`[1, C, 1, W_in]` -> `[1, C, 1, len]`).
     SpatialSlice { start: u32, len: u32 }
         => emit_spatial_slice(x) -> y [layout_preserving: true, elemwise: false],
+    /// Explicit precision conversion (`Int8 <-> Fp16`) inserted at mixed-precision boundaries.
+    DataConvert { dst_dtype: DType }
+        => emit_data_convert(x) -> y [layout_preserving: true, elemwise: true],
 }
 
 #[derive(Debug, Clone)]

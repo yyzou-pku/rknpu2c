@@ -10,6 +10,7 @@ pub mod canonicalize;
 pub mod fusion;
 pub mod layout;
 pub mod lut_canonicalize;
+pub mod mixed_precision;
 pub mod nd_to_4d;
 pub mod pack_coefs;
 pub mod pattern;

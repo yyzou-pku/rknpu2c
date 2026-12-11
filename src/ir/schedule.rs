@@ -149,7 +149,8 @@ pub enum ScheduledOpKind {
     SpatialScatter2D(SpatialScatter2DDesc),
     Resize,
     LutInit { lut_id: LutId, sync_prev: bool },
-    Fp16ToI8,
+    Fp16ToI8 { quantize: bool },
+    I8ToFp16,
 }
 
 pub fn tensor_scale_zp(q: &QuantParam) -> (f32, i32) {
@@ -378,7 +379,7 @@ fn lower_engine_node(
                     },
                 ));
             }
-            DpuOp::Fp16ToI8 => {
+            DpuOp::Fp16ToI8 { quantize } => {
                 let in_sid = node.inputs[0].0;
                 let out_sid = node.outputs[0].0;
                 let in_s = &eng.surfaces[in_sid];
@@ -404,7 +405,40 @@ fn lower_engine_node(
                     output_scale: out_scale,
                     output_zp: out_zp,
                 };
-                return Ok(ScheduledOp::new(io, ScheduledOpKind::Fp16ToI8));
+                return Ok(ScheduledOp::new(
+                    io,
+                    ScheduledOpKind::Fp16ToI8 {
+                        quantize: *quantize,
+                    },
+                ));
+            }
+            DpuOp::I8ToFp16 => {
+                let in_sid = node.inputs[0].0;
+                let out_sid = node.outputs[0].0;
+                let in_s = &eng.surfaces[in_sid];
+                let out_s = &eng.surfaces[out_sid];
+                let (in_scale, in_zp) = tensor_scale_zp(&in_s.quant);
+                let io = TensorIoMeta {
+                    input_index: in_sid,
+                    output_index: out_sid,
+                    input_height: out_s.dims_nhwc[1],
+                    input_width: out_s.dims_nhwc[2],
+                    input_channels: out_s.dims_nhwc[3],
+                    output_height: out_s.dims_nhwc[1],
+                    output_width: out_s.dims_nhwc[2],
+                    output_channels: out_s.dims_nhwc[3],
+                    input_dtype: in_s.dtype,
+                    output_dtype: out_s.dtype,
+                    input_layout: in_s.layout,
+                    output_layout: out_s.layout,
+                    input_signed: in_s.dtype.is_signed(),
+                    output_signed: true,
+                    input_scale: in_scale,
+                    input_zp: in_zp,
+                    output_scale: 0.0,
+                    output_zp: 0,
+                };
+                return Ok(ScheduledOp::new(io, ScheduledOpKind::I8ToFp16));
             }
             DpuOp::Concat => {
                 let out_sid = node.outputs[0].0;

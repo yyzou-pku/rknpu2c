@@ -321,7 +321,7 @@ pub fn lower_graph_to_engine(
                         id: cvt_eid,
                         name: format!("{}_fp16_to_i8", n.name),
                         cna_core: None,
-                        dpu: Some(DpuOp::Fp16ToI8),
+                        dpu: Some(DpuOp::Fp16ToI8 { quantize: false }),
                         ppu: None,
                         inputs: vec![mid_sid],
                         outputs: vec![y_sid],
@@ -874,6 +874,32 @@ pub fn lower_graph_to_engine(
                         start: *start,
                         len: *len,
                     }),
+                    ppu: None,
+                    inputs: vec![x],
+                    outputs: vec![y],
+                    tile_plan: TilePlan::Full,
+                });
+            }
+            GraphOp::DataConvert { dst_dtype } => {
+                let x = tid_to_sid[&n.inputs[0]];
+                let y = tid_to_sid[&n.outputs[0]];
+                let src_dtype = eg.surfaces[x.0].dtype;
+                let dpu = match (src_dtype, *dst_dtype) {
+                    (DType::Int8, DType::Fp16) => DpuOp::I8ToFp16,
+                    (DType::Fp16, DType::Int8) => DpuOp::Fp16ToI8 { quantize: true },
+                    _ => bail!(
+                        "Unsupported DataConvert {:?} -> {:?} on node '{}'",
+                        src_dtype,
+                        dst_dtype,
+                        n.name
+                    ),
+                };
+                let eid = EngineNodeId(eg.nodes.len());
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: None,
+                    dpu: Some(dpu),
                     ppu: None,
                     inputs: vec![x],
                     outputs: vec![y],

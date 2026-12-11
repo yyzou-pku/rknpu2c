@@ -56,6 +56,7 @@ impl SchedulePass for ArenaLayoutPass {
             if let Some(bm) = &op.packed.biases {
                 let (has_bn, is_dw) = match &op.kind {
                     ScheduledOpKind::Conv(c) => (c.bn_offset > 0, c.depthwise),
+                    ScheduledOpKind::I8ToFp16 | ScheduledOpKind::Fp16ToI8 { .. } => (true, false),
                     _ => (false, false),
                 };
                 let msz = if has_bn {

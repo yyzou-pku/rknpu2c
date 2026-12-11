@@ -92,7 +92,8 @@ pub fn emit_rknn_v1004(
             ScheduledOpKind::SpatialScatter2D(_) => "SpatialScatter2D".to_string(),
             ScheduledOpKind::Resize => "Resize".to_string(),
             ScheduledOpKind::LutInit { .. } => "LutInit".to_string(),
-            ScheduledOpKind::Fp16ToI8 => "FP16ToI8".to_string(),
+            ScheduledOpKind::Fp16ToI8 { .. } => "FP16ToI8".to_string(),
+            ScheduledOpKind::I8ToFp16 => "I8ToFP16".to_string(),
         };
         let op_name = match &op.kind {
             ScheduledOpKind::LutInit { lut_id, .. } => format!("lut_init_{}", lut_id.0),

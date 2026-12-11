@@ -289,7 +289,15 @@ pub enum DpuOp {
         lut_id: LutId,
         sync_prev: bool,
     },
-    Fp16ToI8,
+    /// Convert `NC1HWC2(c2=8)` FP16 surface to `NC1HWC2(c2=16)` INT8 surface.
+    /// When `quantize` is true, applies `round(x / out_scale + out_zp)` via BS+BN;
+    /// when false (pre-scaled `fc_fp16_1ch`), only adds `out_zp` via `0x40ac`.
+    Fp16ToI8 {
+        quantize: bool,
+    },
+    /// Convert `NC1HWC2(c2=16)` INT8 surface to `NC1HWC2(c2=8)` FP16 surface:
+    /// computes `(x - in_zp) * in_scale` via BN(`-in_zp`) + OUT_CVT(`in_scale`).
+    I8ToFp16,
 }
 
 #[derive(Debug, Clone)]

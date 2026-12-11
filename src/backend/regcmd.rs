@@ -403,7 +403,7 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
 }
 
-fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_fp16_to_i8(io: &TensorIoMeta, quantize: bool, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf = ow * oh;
     let dual_surf = oc > 8;
@@ -420,7 +420,8 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_dpu(regs, 0x402c, oc - 1);
     r_dpu(regs, 0x4030, ((oc - 1) << 16) | DPU_WDMA_BURST16);
     r_dpu(regs, 0x4034, ((oh - 1) << 16) | (ow - 1));
-    r_dpu(regs, 0x4038, DPU_BS_CFG_BYPASS);
+    // When quantize=true: BS multiplies FP16 by f16(1/out_scale), BN adds f32(out_zp).
+    r_dpu(regs, 0x4038, if quantize { 0x0000_0052 } else { DPU_BS_CFG_BYPASS });
     r_dpu(regs, 0x403c, 0);
     r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
     r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
@@ -428,7 +429,7 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_dpu(regs, 0x4050, 0);
     r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
-    r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4060, if quantize { 0x0000_0920 } else { DPU_BN_CFG_BYPASS_F3 });
     r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
@@ -440,7 +441,7 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
-    r_dpu(regs, 0x40ac, io.output_zp as u32);
+    r_dpu(regs, 0x40ac, if quantize { 0 } else { io.output_zp as u32 });
     r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
     r_dpu(regs, 0x40b4, 0);
     r_dpu(regs, 0x40b8, 0);
@@ -453,7 +454,16 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_rdma(regs, 0x5010, oh - 1);
     r_rdma(regs, 0x5014, oc - 1);
     r_rdma(regs, 0x5018, addrs.input_addr);
-    for r in [0x501c, 0x5020, 0x5024, 0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+    if quantize {
+        r_rdma(regs, 0x501c, 0x0000_0008);
+        r_rdma(regs, 0x5020, 0);
+        r_rdma(regs, 0x5024, addrs.bias_addr);
+        r_rdma(regs, 0x5028, 0x0000_0002);
+        r_rdma(regs, 0x502c, 0);
+        r_rdma(regs, 0x5030, addrs.bias_addr + 64);
+    } else {
+        for r in [0x501c, 0x5020, 0x5024, 0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+    }
     if dual_surf {
         r_rdma(regs, 0x5034, RDMA_ERDMA_FP16_PIX_F3);
         r_rdma(regs, 0x5038, addrs.input_addr + surf * 16);
@@ -473,6 +483,83 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
         r_rdma(regs, 0x5064, 0);
         r_rdma(regs, 0x506c, 0);
     }
+    r_rdma(regs, 0x5078, 0);
+    r_rdma(regs, 0x507c, 0);
+    emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
+}
+
+fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+    let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
+    let surf = ow * oh;
+    let in_scale = if io.input_scale > 0.0 {
+        io.input_scale as f64
+    } else {
+        1.0
+    };
+    let (fmul, tot_sh) = quantize_ratio_f64(in_scale, 40);
+    let fp_sh = tot_sh.min(14);
+    let int_sh = tot_sh - fp_sh;
+
+    r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
+    r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
+    r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
+    r_dpu(regs, 0x4010, DPU_FMT_I8_TO_FP16);
+    r_dpu(regs, 0x4014, 0);
+    r_dpu(regs, 0x4018, addrs.output_addr);
+    r_dpu(regs, 0x401c, surf);
+    r_dpu(regs, 0x4020, ow - 1);
+    r_dpu(regs, 0x4024, oh - 1);
+    r_dpu(regs, 0x4028, 0);
+    r_dpu(regs, 0x402c, oc - 1);
+    r_dpu(regs, 0x4030, ((oc - 1) << 16) | DPU_WDMA_RESIZE);
+    r_dpu(regs, 0x4034, ((oh - 1) << 16) | (ow - 1));
+    r_dpu(regs, 0x4038, DPU_BS_CFG_BYPASS);
+    r_dpu(regs, 0x403c, 0);
+    r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
+    r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_FP16_1CH);
+    r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4060, 0x0000_0920); // BN scalar add (-in_zp) from NRDMA
+    r_dpu(regs, 0x406c, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x4074, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
+    r_dpu(regs, 0x4080, 0);
+    r_dpu(regs, 0x4084, 1);
+    r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+    r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
+    r_dpu(regs, 0x40ac, 1); // F3 I8->FP16 requires 1 so exact zero (x == zp) converts to 0.0 instead of +Inf/NaN
+    r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_EN | fmul);
+    r_dpu(regs, 0x40b4, (((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+    r_dpu(regs, 0x40b8, surf);
+    r_dpu(regs, 0x40bc, 0);
+    r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
+    r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+    r_rdma(regs, 0x500c, ow - 1);
+    r_rdma(regs, 0x5010, oh - 1);
+    r_rdma(regs, 0x5014, oc - 1);
+    r_rdma(regs, 0x5018, addrs.input_addr);
+    r_rdma(regs, 0x501c, 0);
+    r_rdma(regs, 0x5020, 0);
+    r_rdma(regs, 0x5024, 0);
+    r_rdma(regs, 0x5028, 0x0000_0002);
+    r_rdma(regs, 0x502c, 0);
+    r_rdma(regs, 0x5030, addrs.bias_addr);
+    r_rdma(regs, 0x5034, 0x0000_0041);
+    r_rdma(regs, 0x5038, 0);
+    r_rdma(regs, 0x5040, 0);
+    r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
+    r_rdma(regs, 0x5048, 0);
+    r_rdma(regs, 0x504c, 0);
+    r_rdma(regs, 0x5064, 0);
+    r_rdma(regs, 0x506c, 0);
     r_rdma(regs, 0x5078, 0);
     r_rdma(regs, 0x507c, 0);
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
@@ -1707,7 +1794,10 @@ pub fn emit_regcmd_f3(
         ScheduledOpKind::LutInit { lut_id, sync_prev } => {
             emit_lut_init(&ctx.luts[lut_id.0], *sync_prev, addrs, &mut regs)
         }
-        ScheduledOpKind::Fp16ToI8 => emit_fp16_to_i8(io, addrs, &mut regs),
+        ScheduledOpKind::Fp16ToI8 { quantize } => {
+            emit_fp16_to_i8(io, *quantize, addrs, &mut regs)
+        }
+        ScheduledOpKind::I8ToFp16 => emit_i8_to_fp16(io, addrs, &mut regs),
         ScheduledOpKind::Elementwise(ew) if ew.op == crate::ir::engine::EwOpKind::Mul => {
             emit_mul(io, ew, task, addrs, &mut regs)
         }

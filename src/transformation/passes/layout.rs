@@ -75,7 +75,10 @@ impl EnginePass for LayoutPropagationPass {
         //    Catching incompatible Nc1hwc2 atom widths or mismatched non-converting op layouts here
         //    prevents silent hardware corruption in RegCmd emission.
         for node in &eng.nodes {
-            if matches!(node.dpu, Some(DpuOp::LutInit { .. } | DpuOp::Fp16ToI8)) {
+            if matches!(
+                node.dpu,
+                Some(DpuOp::LutInit { .. } | DpuOp::Fp16ToI8 { .. } | DpuOp::I8ToFp16)
+            ) {
                 continue;
             }
             // Non-Conv data-movement / pooling ops (Concat, Resize) require all activation

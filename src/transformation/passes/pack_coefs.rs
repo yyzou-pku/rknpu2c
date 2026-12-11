@@ -288,6 +288,30 @@ impl SchedulePass for PackCoefsPass {
                         op.packed.weights = Some(nc1);
                     }
                 }
+                ScheduledOpKind::I8ToFp16 => {
+                    // NRDMA scalar BN offset: 2 x 16B entries carrying i32(-input_zp).
+                    let mut bm = vec![0u8; 64];
+                    let neg_zp = (-op.io.input_zp).to_le_bytes();
+                    bm[0..4].copy_from_slice(&neg_zp);
+                    bm[16..20].copy_from_slice(&neg_zp);
+                    op.packed.biases = Some(bm);
+                }
+                ScheduledOpKind::Fp16ToI8 { quantize: true } => {
+                    // +0: BRDMA scalar BS f16(1.0 / output_scale)
+                    // +64: NRDMA scalar BN f32(output_zp) in 2 x 16B entries
+                    let mut bm = vec![0u8; 128];
+                    let inv_s = if op.io.output_scale.abs() > 1e-12 {
+                        1.0f32 / op.io.output_scale
+                    } else {
+                        1.0f32
+                    };
+                    let inv_s_f16 = half::f16::from_f32(inv_s).to_bits().to_le_bytes();
+                    bm[0..2].copy_from_slice(&inv_s_f16);
+                    let zp_f32 = (op.io.output_zp as f32).to_le_bytes();
+                    bm[64..68].copy_from_slice(&zp_f32);
+                    bm[80..84].copy_from_slice(&zp_f32);
+                    op.packed.biases = Some(bm);
+                }
                 _ => {}
             }
         }
