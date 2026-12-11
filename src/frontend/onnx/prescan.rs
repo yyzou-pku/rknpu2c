@@ -355,10 +355,6 @@ impl<'a> ImportCtx<'a> {
         }
     }
 
-    // Pre-scan channels-last detection-head pattern (RetinaFace):
-    //   t: Transpose([0,2,3,1]) ([1, A*K, H, W]) -> r: Reshape ([1, H*W*A, K])
-    let mut nhwc_reshape_skip: HashSet<usize> = HashSet::new();
-    let mut nhwc_reshape_emit: HashMap<usize, (String, usize, usize, usize, usize)> = HashMap::new();
     // Pre-scan Transformer multi-head split & merge patterns (Whisper, Lite-Transformer):
     let mut mha_split_skip: HashSet<usize> = HashSet::new();
     let mut mha_split_emit: HashMap<usize, (String, usize, usize, usize, bool)> = HashMap::new();
@@ -385,31 +381,7 @@ impl<'a> ImportCtx<'a> {
                 }
             }
         }
-        // 1) NHWC Reshape detection head
-        for (r_idx, r) in self.og.node.iter().enumerate() {
-            if r.op_type() != "Reshape" || r.input.is_empty() { continue; }
-            let t_key = self.canonical_act(&r.input[0]);
-            if real_uses.get(&t_key).copied().unwrap_or(0) != 1 { continue; }
-            let Some(&t_idx) = prod_idx.get(&t_key) else { continue };
-            let t = &self.og.node[t_idx];
-            if t.op_type() != "Transpose" || attr_ints(t, "perm", &[]) != [0, 2, 3, 1] { continue; }
-            let in_key = self.canonical_act(&t.input[0]);
-            let out_key = self.canonical_act(&r.output[0]);
-            let Some(x_sh) = self.shapes.get(in_key.as_str()).or_else(|| self.shapes.get(t.input[0].as_str())) else { continue };
-            let Some(y_sh) = self.shapes.get(out_key.as_str()).or_else(|| self.shapes.get(r.output[0].as_str())) else { continue };
-            if x_sh.len() == 4 && y_sh.len() == 3 && x_sh[0] == 1 && y_sh[0] == 1 {
-                let (c_in, h, w) = (x_sh[1], x_sh[2], x_sh[3]);
-                let (n_out, k_out) = (y_sh[1], y_sh[2]);
-                if k_out > 0 && c_in % k_out == 0 {
-                    let a_cnt = c_in / k_out;
-                    if a_cnt * h * w == n_out && (a_cnt == 1 || k_out <= 16) {
-                        nhwc_reshape_skip.insert(t_idx);
-                        nhwc_reshape_emit.insert(r_idx, (t.input[0].clone(), h, w, a_cnt, k_out));
-                    }
-                }
-            }
-        }
-        // 3) MHA split & merge
+        // 1) MHA split & merge
         for (tr_idx, tr) in self.og.node.iter().enumerate() {
             if tr.op_type() != "Transpose" || tr.input.is_empty() { continue; }
             let perm: Vec<i64> = attr_ints(tr, "perm", &[]);
@@ -660,7 +632,7 @@ impl<'a> ImportCtx<'a> {
         let mut skip_nodes = HashSet::new();
         for s in [
             &gelu_skip_nodes, &ln_skip_nodes, &shape_only_nodes,
-            &nhwc_reshape_skip, &mha_split_skip, &mha_merge_skip, &yw_skip,
+            &mha_split_skip, &mha_merge_skip, &yw_skip,
             &stft_skip,
         ] {
             skip_nodes.extend(s.iter().copied());
@@ -670,7 +642,6 @@ impl<'a> ImportCtx<'a> {
             gelu_emit_at,
             hswish_emit_at,
             ln_emit_at,
-            nhwc_reshape_emit,
             mha_split_emit,
             mha_merge_emit,
             yw_dfl_emit,
@@ -939,29 +910,6 @@ impl<'a> ImportCtx<'a> {
                 self.graph.add_node("stft_log_mel_cat".to_string(), GraphOp::Concat { axis: 2 }, vec![valid_out, tail_const], vec![y]);
             }
             self.layout.transposed_3d.insert(out_cname);
-            return Ok(true);
-        }
-        if let Some((x_raw, h, w, a_cnt, k_out)) = ps.nhwc_reshape_emit.get(&node_idx).cloned() {
-            let x_name = self.resolve_alias(&x_raw);
-            let out_cname = self.canonical_act(&n.output[0]);
-            let x = self.get_act(&x_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            let n_out = h * w * a_cnt;
-            self.graph.tensors[y.0].shape = vec![1, k_out, n_out];
-            self.layout.transposed_3d.insert(out_cname.clone());
-            let node_name = if n.name().is_empty() { format!("NhwcReshape_{}", self.graph.nodes.len()) } else { n.name().to_string() };
-            if a_cnt == 1 {
-                self.alias_map.insert(out_cname, x_name);
-            } else {
-                let x_dtype = self.graph.tensors[x.0].dtype;
-                let x_quant = self.graph.tensors[x.0].quant.clone();
-                let mut anchor_tids = Vec::with_capacity(a_cnt);
-                for ai in 0..a_cnt {
-                    anchor_tids.push(self.graph.add_tensor(format!("{node_name}_a{ai}"), vec![1, k_out, h, w], x_dtype, x_quant.clone(), TensorRole::Intermediate, None));
-                }
-                self.graph.add_node(format!("{node_name}_split"), GraphOp::Split { axis: 1, splits: vec![k_out; a_cnt] }, vec![x], anchor_tids.clone());
-                self.graph.add_node(format!("{node_name}_interleave"), GraphOp::AtomTranspose { s_in: vec![1; a_cnt], p_in: (h * w) as u32, dst_surf_atoms: a_cnt as u32, dst_pix_offs: (0..a_cnt as u32).collect(), src_surf_atoms: Vec::new(), src_pix_offs: Vec::new() }, anchor_tids, vec![y]);
-            }
             return Ok(true);
         }
         if let Some((x_raw, h_dim, d_dim, t_dim, is_t)) = ps.mha_split_emit.get(&node_idx).cloned() {

@@ -24,7 +24,6 @@ pub(super) struct PrescanTables {
     pub gelu_emit_at: HashMap<usize, String>,
     pub hswish_emit_at: HashMap<usize, String>,
     pub ln_emit_at: HashMap<usize, (String, String, String, f32, Option<f32>)>,
-    pub nhwc_reshape_emit: HashMap<usize, (String, usize, usize, usize, usize)>,
     pub mha_split_emit: HashMap<usize, (String, usize, usize, usize, bool)>,
     pub mha_merge_emit: HashMap<usize, (String, usize, usize)>,
     pub yw_dfl_emit: HashMap<usize, (String, usize, usize, Vec<f32>, usize, usize)>,

@@ -240,6 +240,89 @@ fn lower_nd_graph_patterns(graph: &mut Graph) -> bool {
         }
     }
 
+    // 5. NHWC flatten: Transpose([0,2,3,1]) ([1, A*K, H, W]) -> Reshape([1, H*W*A, K])
+    //    => Split(axis=1) + AtomTranspose (or zero-copy RAUW when A==1) producing LogicalLayout::Nlc `[1, K, H*W*A]`.
+    let mut nhwc_rewrites = Vec::new();
+    for r_id in graph.live_node_ids() {
+        if graph.node(r_id).dead || !matches!(graph.node(r_id).op, GraphOp::Reshape { .. }) {
+            continue;
+        }
+        let t_tid = graph.node(r_id).inputs[0];
+        if live_user_count(graph, t_tid) != 1 {
+            continue;
+        }
+        let Some(t_id) = graph.tensors[t_tid.0].producer else { continue };
+        let GraphOp::Transpose { ref perm } = graph.node(t_id).op else { continue };
+        if perm.as_slice() != [0, 2, 3, 1] {
+            continue;
+        }
+        let x_tid = graph.node(t_id).inputs[0];
+        let y_tid = graph.node(r_id).outputs[0];
+        let x_sh = &graph.tensors[x_tid.0].shape;
+        let y_sh = &graph.tensors[y_tid.0].shape;
+        if x_sh.len() == 4 && y_sh.len() == 3 && x_sh[0] == 1 && y_sh[0] == 1 {
+            let (c_in, h, w) = (x_sh[1], x_sh[2], x_sh[3]);
+            let (n_out, k_out) = (y_sh[1], y_sh[2]);
+            if k_out > 0 && c_in % k_out == 0 {
+                let a_cnt = c_in / k_out;
+                if a_cnt * h * w == n_out && (a_cnt == 1 || k_out <= 16) {
+                    nhwc_rewrites.push((t_id, r_id, x_tid, y_tid, h, w, a_cnt, k_out));
+                }
+            }
+        }
+    }
+    for (t_id, r_id, x_tid, y_tid, h, w, a_cnt, k_out) in nhwc_rewrites {
+        let n_out = h * w * a_cnt;
+        let node_name = graph.node(r_id).name.clone();
+        graph.tensors[y_tid.0].shape = vec![1, k_out, n_out];
+        graph.tensors[y_tid.0].logical_layout = LogicalLayout::Nlc;
+        if a_cnt == 1 {
+            graph.tensors[x_tid.0].logical_layout = LogicalLayout::Nlc;
+            graph.replace_all_uses_with(y_tid, x_tid);
+            graph.erase_node(r_id);
+            graph.erase_node(t_id);
+        } else {
+            let x_dtype = graph.tensors[x_tid.0].dtype;
+            let x_quant = graph.tensors[x_tid.0].quant.clone();
+            let mut anchor_tids = Vec::with_capacity(a_cnt);
+            for ai in 0..a_cnt {
+                anchor_tids.push(graph.add_tensor(
+                    format!("{node_name}_a{ai}"),
+                    vec![1, k_out, h, w],
+                    x_dtype,
+                    x_quant.clone(),
+                    TensorRole::Intermediate,
+                    None,
+                ));
+            }
+            // Place Split in `t_id`'s slot (precedes `r_id`) and AtomTranspose in `r_id`'s slot.
+            graph.nodes[t_id.0] = crate::ir::graph::GraphNode {
+                id: t_id,
+                name: format!("{node_name}_split"),
+                op: GraphOp::Split { axis: 1, splits: vec![k_out; a_cnt] },
+                inputs: vec![x_tid],
+                outputs: anchor_tids.clone(),
+                dead: false,
+            };
+            graph.nodes[r_id.0] = crate::ir::graph::GraphNode {
+                id: r_id,
+                name: format!("{node_name}_interleave"),
+                op: GraphOp::AtomTranspose {
+                    s_in: vec![1; a_cnt],
+                    p_in: (h * w) as u32,
+                    dst_surf_atoms: a_cnt as u32,
+                    dst_pix_offs: (0..a_cnt as u32).collect(),
+                    src_surf_atoms: Vec::new(),
+                    src_pix_offs: Vec::new(),
+                },
+                inputs: anchor_tids,
+                outputs: vec![y_tid],
+                dead: false,
+            };
+        }
+        any = true;
+    }
+
     if any {
         graph.rebuild_use_def();
     }
@@ -464,41 +547,104 @@ impl GraphPass for NdTo4dPass {
                 continue;
             }
 
-            // 3. Propagate LogicalLayout::Nchw / Nlc across shape-preserving unary/elementwise ops.
+            // 3. Propagate LogicalLayout::Nlc across 3D ops (Concat, Softmax, elemwise).
             for nid in graph.live_node_ids() {
-                let n = graph.node(nid);
+                let n = graph.node(nid).clone();
                 if n.inputs.is_empty() || n.outputs.is_empty() {
                     continue;
                 }
                 let in0: TensorId = n.inputs[0];
                 let out0: TensorId = n.outputs[0];
                 let in_ll = graph.tensors[in0.0].logical_layout;
-                if in_ll == LogicalLayout::Nlc
-                    && matches!(
-                        n.op,
-                        GraphOp::Relu
-                            | GraphOp::Sigmoid
-                            | GraphOp::Gelu
-                            | GraphOp::HardSwish
-                            | GraphOp::Tanh
-                            | GraphOp::HardSigmoid { .. }
-                            | GraphOp::Clip { .. }
-                            | GraphOp::LeakyRelu { .. }
-                            | GraphOp::Add
-                            | GraphOp::Sub
-                            | GraphOp::Mul
-                    )
-                    && graph.tensors[out0.0].logical_layout != LogicalLayout::Nlc
-                {
-                    graph.tensors[out0.0].logical_layout = LogicalLayout::Nlc;
-                    changed = true;
-                    any_changed = true;
+                if in_ll != LogicalLayout::Nlc {
+                    continue;
+                }
+                match n.op {
+                    GraphOp::Concat { axis: 1 }
+                        if n.inputs
+                            .iter()
+                            .all(|&t| graph.tensors[t.0].logical_layout == LogicalLayout::Nlc) =>
+                    {
+                        let k_dim = graph.tensors[in0.0].shape[1];
+                        let n_tot: usize = n
+                            .inputs
+                            .iter()
+                            .map(|&t| {
+                                let sh = &graph.tensors[t.0].shape;
+                                if sh.len() == 4 { sh[2] * sh[3] } else { sh[2] }
+                            })
+                            .sum();
+                        graph.node_mut(nid).op = GraphOp::Concat { axis: 2 };
+                        graph.tensors[out0.0].shape = vec![1, k_dim, n_tot];
+                        graph.tensors[out0.0].logical_layout = LogicalLayout::Nlc;
+                        changed = true;
+                        any_changed = true;
+                    }
+                    GraphOp::Softmax { axis: 2 } => {
+                        let sh = graph.tensors[in0.0].shape.clone();
+                        graph.node_mut(nid).op = GraphOp::Softmax { axis: 1 };
+                        graph.tensors[out0.0].shape = sh;
+                        graph.tensors[out0.0].logical_layout = LogicalLayout::Nlc;
+                        changed = true;
+                        any_changed = true;
+                    }
+                    GraphOp::Relu
+                    | GraphOp::Sigmoid
+                    | GraphOp::Gelu
+                    | GraphOp::HardSwish
+                    | GraphOp::Tanh
+                    | GraphOp::HardSigmoid { .. }
+                    | GraphOp::Clip { .. }
+                    | GraphOp::LeakyRelu { .. }
+                    | GraphOp::Add
+                    | GraphOp::Sub
+                    | GraphOp::Mul
+                        if graph.tensors[out0.0].logical_layout != LogicalLayout::Nlc =>
+                    {
+                        graph.tensors[out0.0].logical_layout = LogicalLayout::Nlc;
+                        changed = true;
+                        any_changed = true;
+                    }
+                    _ => {}
                 }
             }
 
             if !changed {
                 break;
             }
+        }
+
+        // Restore external `[1, N, K]` layout for any graph output still in `LogicalLayout::Nlc`.
+        for i in 0..graph.outputs.len() {
+            let out_tid = graph.outputs[i];
+            if graph.tensors[out_tid.0].logical_layout == LogicalLayout::Nlc {
+                let sh = graph.tensors[out_tid.0].shape.clone();
+                if sh.len() == 3 && sh[0] == 1 {
+                    let oname = graph.tensors[out_tid.0].name.clone();
+                    let dtype = graph.tensors[out_tid.0].dtype;
+                    let quant = graph.tensors[out_tid.0].quant.clone();
+                    graph.tensors[out_tid.0].role = TensorRole::Intermediate;
+                    let final_out = graph.add_tensor(
+                        format!("{oname}_nlc_out"),
+                        vec![1, sh[2], sh[1]],
+                        dtype,
+                        quant,
+                        TensorRole::Output,
+                        None,
+                    );
+                    graph.add_node(
+                        format!("{oname}_out_tr"),
+                        GraphOp::Transpose { perm: vec![0, 2, 1] },
+                        vec![out_tid],
+                        vec![final_out],
+                    );
+                    graph.outputs[i] = final_out;
+                    any_changed = true;
+                }
+            }
+        }
+        if any_changed {
+            graph.rebuild_use_def();
         }
 
         Ok(any_changed)
