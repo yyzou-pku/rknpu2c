@@ -6,7 +6,7 @@
 //!   (folds adjacent Mul(const) -> Add(const) chains and trailing affine DWConvs into one Conv).
 
 use crate::ir::graph::{ActKind, DType, Graph, GraphOp, NodeId, QuantParam, TensorRole};
-use crate::backend::passes::GraphPass;
+use crate::transformation::passes::GraphPass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 

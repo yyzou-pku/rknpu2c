@@ -9,7 +9,6 @@ pub mod buffer_alloc;
 pub mod canonicalize;
 pub mod fusion;
 pub mod layout;
-pub mod lower_engine;
 pub mod lut_canonicalize;
 pub mod pack_coefs;
 pub mod task_split;

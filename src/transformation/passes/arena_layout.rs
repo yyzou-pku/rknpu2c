@@ -4,7 +4,7 @@
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
 use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
 use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram, ALIGN_ARENA};
-use crate::backend::passes::SchedulePass;
+use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 

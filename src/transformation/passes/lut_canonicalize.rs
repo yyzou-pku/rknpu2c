@@ -7,7 +7,7 @@
 //!   (non-ping-ponged 0x4100/0x4104 SRAM requires PC_SYNC before mid-graph reloads).
 
 use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EngineNodeId, LutId, SurfaceId, TilePlan};
-use crate::backend::passes::EnginePass;
+use crate::transformation::passes::EnginePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 use std::collections::HashMap;

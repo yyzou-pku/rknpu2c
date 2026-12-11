@@ -5,7 +5,7 @@ use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
 use crate::ir::schedule::{
     calc_raw_output_size, is_tight_rgb_conv, ScheduledOpKind, ScheduledProgram, ScratchBuf,
 };
-use crate::backend::passes::SchedulePass;
+use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 

@@ -5,6 +5,7 @@ pub mod backend;
 pub mod frontend;
 pub mod ir;
 pub mod target;
+pub mod transformation;
 
 use anyhow::Result;
 use std::path::Path;
@@ -12,16 +13,16 @@ use std::path::Path;
 use crate::backend::emit::emit_rknn_v1004;
 use crate::ir::graph::Graph;
 use crate::ir::schedule::ScheduledProgram;
-use crate::backend::passes::arena_layout::ArenaLayoutPass;
-use crate::backend::passes::buffer_alloc::BufferAliasPass;
-use crate::backend::passes::canonicalize::{CanonicalizePass, ConvOcSplitPass, StandaloneActPass};
-use crate::backend::passes::fusion::ActivationFusionPass;
-use crate::backend::passes::layout::LayoutPropagationPass;
-use crate::backend::passes::lower_engine::lower_graph_to_engine;
-use crate::backend::passes::lut_canonicalize::LutCanonicalizePass;
-use crate::backend::passes::pack_coefs::PackCoefsPass;
-use crate::backend::passes::task_split::TaskSplitPass;
-use crate::backend::passes::{EnginePassManager, GraphPassManager, SchedulePassManager};
+use crate::transformation::passes::arena_layout::ArenaLayoutPass;
+use crate::transformation::passes::buffer_alloc::BufferAliasPass;
+use crate::transformation::passes::canonicalize::{CanonicalizePass, ConvOcSplitPass, StandaloneActPass};
+use crate::transformation::passes::fusion::ActivationFusionPass;
+use crate::transformation::passes::layout::LayoutPropagationPass;
+use crate::transformation::lowering::graph_to_engine::lower_graph_to_engine;
+use crate::transformation::passes::lut_canonicalize::LutCanonicalizePass;
+use crate::transformation::passes::pack_coefs::PackCoefsPass;
+use crate::transformation::passes::task_split::TaskSplitPass;
+use crate::transformation::passes::{EnginePassManager, GraphPassManager, SchedulePassManager};
 use crate::target::TargetSpec;
 
 /// Run the full 3-tier pass pipeline (`Graph IR` -> `Engine IR` -> `Schedule IR` -> `emit_rknn_v1004`).

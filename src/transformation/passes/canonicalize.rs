@@ -7,7 +7,7 @@
 use crate::ir::graph::{
     ActKind, DType, Graph, GraphNode, GraphOp, NodeId, QuantParam, TensorId, TensorRole,
 };
-use crate::backend::passes::GraphPass;
+use crate::transformation::passes::GraphPass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 
@@ -900,7 +900,7 @@ impl GraphPass for CanonicalizePass {
                             // Full-spatial Softmax over S (3D [1, C, S] or 4D [1, C, 1, W]).
                             let c_dim = x_sh[1];
                             let (h_dim, w_dim) = if x_sh.len() == 3 {
-                                let (h, w) = crate::backend::passes::lower_engine::factor_spatial_len(x_sh[2]);
+                                let (h, w) = crate::transformation::lowering::graph_to_engine::factor_spatial_len(x_sh[2]);
                                 (h as usize, w as usize)
                             } else {
                                 (1usize, x_sh[3])
