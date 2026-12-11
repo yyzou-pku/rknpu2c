@@ -40,55 +40,6 @@ impl<'a> ImportCtx<'a> {
     pub(super) fn emit_conv_op(&mut self, n: &proto::NodeProto, node_name: String) -> Result<bool> {
         match n.op_type() {
             "Conv" => {
-                let in0_cname = self.canonical_act(&n.input[0]);
-                if let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() {
-                    let out_cname = self.canonical_act(&n.output[0]);
-                    let out_sh = self
-                        .shapes
-                        .get(out_cname.as_str())
-                        .or_else(|| self.shapes.get(n.output[0].as_str()))
-                        .cloned()
-                        .unwrap_or_default();
-                    let w = self.get_quant_const(&n.input[1], true)?;
-                    let oc = self.graph.tensors[w.0].shape[0];
-                    let b = self.get_conv_bias(n, &node_name, in_batch[0], w, oc)?;
-                    let grp = attr_int(n, "group", 1) as u32;
-                    let s = attr_ints(n, "strides", &[1, 1]);
-                    let p = attr_ints(n, "pads", &[0, 0, 0, 0]);
-                    let d = attr_ints(n, "dilations", &[1, 1]);
-                    let out_q = self.out_qparam_or(&out_cname, in_batch[0]);
-                    let dtype = self.graph.tensors[in_batch[0].0].dtype;
-                    let y_sh = if out_sh.len() == 4 {
-                        vec![1, out_sh[1], out_sh[2], out_sh[3]]
-                    } else {
-                        out_sh
-                    };
-                    let mut out_batch = Vec::with_capacity(in_batch.len());
-                    for (bi, x_b) in in_batch.into_iter().enumerate() {
-                        let y_b = self.graph.add_intermediate(
-                            format!("{out_cname}_b{bi}"),
-                            y_sh.clone(),
-                            dtype,
-                            out_q.clone(),
-                        );
-                        self.graph.add_node(
-                            format!("{node_name}_b{bi}"),
-                            GraphOp::Conv {
-                                stride: [s[0] as u32, s[1] as u32],
-                                pads: [p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32],
-                                group: grp,
-                                dilation: [d[0] as u32, d[1] as u32],
-                                act: ActKind::None,
-                            },
-                            vec![x_b, w, b],
-                            vec![y_b],
-                        );
-                        out_batch.push(y_b);
-                    }
-                    self.layout.batched_tensors.insert(out_cname, out_batch);
-                    return Ok(true);
-                }
-
                 let (x, y) = self.unary_io(n)?;
                 let w = self.get_quant_const(&n.input[1], true)?;
                 let oc = self.graph.tensors[w.0].shape[0];
@@ -271,34 +222,6 @@ impl<'a> ImportCtx<'a> {
                 );
             }
             "Gemm" => {
-                let in0_cname = self.canonical_act(&n.input[0]);
-                if let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() {
-                    let out_cname = self.canonical_act(&n.output[0]);
-                    let w = self.get_quant_const(&n.input[1], true)?;
-                    let b = self.get_quant_const(&n.input[2], false)?;
-                    let trans_b = attr_int(n, "transB", 1) != 0;
-                    let oc = self.graph.tensors[w.0].shape[0];
-                    let out_q = self.out_qparam_or(&out_cname, in_batch[0]);
-                    let dtype = self.graph.tensors[in_batch[0].0].dtype;
-                    let mut out_batch = Vec::with_capacity(in_batch.len());
-                    for (bi, x_b) in in_batch.into_iter().enumerate() {
-                        let y_b = self.graph.add_intermediate(
-                            format!("{out_cname}_b{bi}"),
-                            vec![1, oc, 1, 1],
-                            dtype,
-                            out_q.clone(),
-                        );
-                        self.graph.add_node(
-                            format!("{node_name}_b{bi}"),
-                            GraphOp::Gemm { trans_b },
-                            vec![x_b, w, b],
-                            vec![y_b],
-                        );
-                        out_batch.push(y_b);
-                    }
-                    self.layout.batched_tensors.insert(out_cname, out_batch);
-                    return Ok(true);
-                }
                 let (x, y) = self.unary_io(n)?;
                 let w = self.get_quant_const(&n.input[1], true)?;
                 let b = self.get_quant_const(&n.input[2], false)?;
@@ -307,14 +230,6 @@ impl<'a> ImportCtx<'a> {
                     .add_node(node_name, GraphOp::Gemm { trans_b }, vec![x, w, b], vec![y]);
             }
             "GlobalAveragePool" => {
-                if self.try_emit_batched_unary(
-                    n,
-                    &node_name,
-                    GraphOp::GlobalAvgPool,
-                    |sh| vec![1, sh[1], 1, 1],
-                )? {
-                    return Ok(true);
-                }
                 let (x, y) = self.unary_io(n)?;
                 self.graph
                     .add_node(node_name, GraphOp::GlobalAvgPool, vec![x], vec![y]);

@@ -275,45 +275,6 @@ impl<'a> ImportCtx<'a> {
                 }
             }
         }
-        if let Some(batch_outs) = self.layout.batched_tensors.get(&out_cname).cloned() {
-            let b_cnt = batch_outs.len();
-            let b0_sh = self.graph.tensors[batch_outs[0].0].shape.clone();
-            let c_dim = b0_sh[1];
-            let b0_dtype = self.graph.tensors[batch_outs[0].0].dtype;
-            let b0_quant = self.graph.tensors[batch_outs[0].0].quant.clone();
-            let cat_tid = self.graph.add_tensor(
-                format!("{oname}_bcat"),
-                vec![1, c_dim, b_cnt],
-                b0_dtype,
-                b0_quant.clone(),
-                TensorRole::Intermediate,
-                None,
-            );
-            self.graph.add_node(
-                format!("{oname}_bcat"),
-                GraphOp::Concat { axis: 2 },
-                batch_outs,
-                vec![cat_tid],
-            );
-            let final_out = self.graph.add_tensor(
-                oname.to_string(),
-                vec![1, b_cnt, c_dim],
-                b0_dtype,
-                b0_quant,
-                TensorRole::Output,
-                None,
-            );
-            self.graph.add_node(
-                format!("{oname}_btr"),
-                GraphOp::Transpose { perm: vec![0, 2, 1] },
-                vec![cat_tid],
-                vec![final_out],
-            );
-            if !self.graph.outputs.contains(&final_out) {
-                self.graph.outputs.push(final_out);
-            }
-            continue;
-        }
         let resolved = self.resolve_alias(oname);
         let mut out_tid = self.get_act(&resolved, TensorRole::Output)?;
         if self.layout.transposed_3d.contains(&out_cname)

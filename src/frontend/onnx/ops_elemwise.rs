@@ -423,9 +423,6 @@ impl<'a> ImportCtx<'a> {
                 }
             }
             "Sigmoid" => {
-                if self.try_emit_batched_unary(n, &node_name, GraphOp::Sigmoid, |sh| sh.to_vec())? {
-                    return Ok(true);
-                }
                 let (x, y) = self.unary_io(n)?;
                 let in0_cname = self.canonical_act(&n.input[0]);
                 if let Some(&p) = self.layout.packed_4d.get(&in0_cname) {
@@ -437,9 +434,6 @@ impl<'a> ImportCtx<'a> {
                 self.graph.emit_sigmoid(node_name, x, y);
             }
             "Relu" => {
-                if self.try_emit_batched_unary(n, &node_name, GraphOp::Relu, |sh| sh.to_vec())? {
-                    return Ok(true);
-                }
                 let (x, y) = self.unary_io(n)?;
                 self.propagate_t3d(&n.input[0], &n.output[0], x, y);
                 self.graph.emit_relu(node_name, x, y);

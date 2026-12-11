@@ -8,10 +8,11 @@
 //! 3. `LogicalLayout::Nlc` (`[1, L, C]`) tensors are tagged consistently across layout-preserving
 //!    ops so downstream passes know logical vs physical axis semantics.
 
-use crate::ir::graph::{Graph, GraphOp, LogicalLayout, NodeId, TensorId};
+use crate::ir::graph::{Graph, GraphOp, LogicalLayout, NodeId, TensorId, TensorRole};
 use crate::target::TargetSpec;
 use crate::transformation::passes::GraphPass;
 use anyhow::Result;
+use std::collections::HashMap;
 
 fn live_user_count(graph: &Graph, tid: TensorId) -> usize {
     graph.tensors[tid.0]
@@ -245,6 +246,132 @@ fn lower_nd_graph_patterns(graph: &mut Graph) -> bool {
     any
 }
 
+/// General `B > 1` batch unrolling pass on Graph IR (replaces ad-hoc `batched_tensors` in `ctx.rs`):
+/// Any `Concat { axis: 0 }` packing `B > 1` `[1, ...]` slices into `[B, ...]` is unrolled through
+/// all downstream ops (Conv, Gemm, Pool, Elemwise, Reshape) into `B` independent `[1, ...]` ops,
+/// and any batched graph output is packed via `Concat(axis=2) -> Transpose([0,2,1])` into `[1, B, C]`.
+fn lower_batch_unroll(graph: &mut Graph) -> bool {
+    let mut unrolled: HashMap<TensorId, Vec<TensorId>> = HashMap::new();
+    let has_batch_concat = graph.live_node_ids().iter().any(|&nid| {
+        matches!(graph.node(nid).op, GraphOp::Concat { axis: 0 }) && graph.node(nid).inputs.len() > 1
+    });
+    if !has_batch_concat {
+        return false;
+    }
+
+    let orig_nodes = std::mem::take(&mut graph.nodes);
+    let mut new_nodes = Vec::with_capacity(orig_nodes.len());
+    let mut any = false;
+
+    for mut n in orig_nodes {
+        if n.dead {
+            continue;
+        }
+        if matches!(n.op, GraphOp::Concat { axis: 0 }) && n.inputs.len() > 1 {
+            unrolled.insert(n.outputs[0], n.inputs.clone());
+            any = true;
+            continue;
+        }
+        let batch_len = n
+            .inputs
+            .iter()
+            .find_map(|tid| unrolled.get(tid).map(|v| v.len()));
+        let Some(b_cnt) = batch_len else {
+            n.id = NodeId(new_nodes.len());
+            new_nodes.push(n);
+            continue;
+        };
+
+        // Pass-through Reshape keeping batch dim B (e.g. [B, C, 1, 1] <-> [B, C]).
+        if matches!(n.op, GraphOp::Reshape { .. }) {
+            let x_slices = unrolled[&n.inputs[0]].clone();
+            let y_sh = &graph.tensors[n.outputs[0].0].shape;
+            if y_sh.first().copied() == Some(b_cnt) {
+                unrolled.insert(n.outputs[0], x_slices);
+                any = true;
+                continue;
+            }
+        }
+
+        // General per-batch clone for any op consuming one or more unrolled tensors.
+        let out_tid = n.outputs[0];
+        let out_t = graph.tensors[out_tid.0].clone();
+        let mut slice_sh = out_t.shape.clone();
+        if slice_sh.first().copied() == Some(b_cnt) {
+            slice_sh[0] = 1;
+        }
+        if matches!(n.op, GraphOp::Gemm { .. } | GraphOp::GlobalAvgPool) && slice_sh.len() == 2 {
+            slice_sh = vec![1, slice_sh[1], 1, 1];
+        }
+        let mut out_slices = Vec::with_capacity(b_cnt);
+        for bi in 0..b_cnt {
+            let y_b = graph.add_intermediate(
+                format!("{}_b{bi}", out_t.name),
+                slice_sh.clone(),
+                out_t.dtype,
+                out_t.quant.clone(),
+            );
+            let ins_b: Vec<TensorId> = n
+                .inputs
+                .iter()
+                .map(|tid| unrolled.get(tid).map_or(*tid, |v| v[bi]))
+                .collect();
+            let nid = NodeId(new_nodes.len());
+            new_nodes.push(crate::ir::graph::GraphNode {
+                id: nid,
+                name: format!("{}_b{bi}", n.name),
+                op: n.op.clone(),
+                inputs: ins_b,
+                outputs: vec![y_b],
+                dead: false,
+            });
+            out_slices.push(y_b);
+        }
+        unrolled.insert(out_tid, out_slices);
+        any = true;
+    }
+
+    graph.nodes = new_nodes;
+
+    // Pack any batched graph outputs into `[1, B, C]` via `Concat(axis=2) -> Transpose([0,2,1])`.
+    for i in 0..graph.outputs.len() {
+        let out_tid = graph.outputs[i];
+        let Some(slices) = unrolled.get(&out_tid).cloned() else { continue };
+        let b_cnt = slices.len();
+        let s0 = graph.tensors[slices[0].0].clone();
+        let c_dim = s0.shape.get(1).copied().unwrap_or(1);
+        let oname = graph.tensors[out_tid.0].name.clone();
+        let cat_tid = graph.add_tensor(
+            format!("{oname}_bcat"),
+            vec![1, c_dim, b_cnt],
+            s0.dtype,
+            s0.quant.clone(),
+            TensorRole::Intermediate,
+            None,
+        );
+        graph.add_node(
+            format!("{oname}_bcat"),
+            GraphOp::Concat { axis: 2 },
+            slices,
+            vec![cat_tid],
+        );
+        graph.tensors[out_tid.0].shape = vec![1, b_cnt, c_dim];
+        graph.tensors[out_tid.0].role = TensorRole::Output;
+        graph.add_node(
+            format!("{oname}_btr"),
+            GraphOp::Transpose { perm: vec![0, 2, 1] },
+            vec![cat_tid],
+            vec![out_tid],
+        );
+        any = true;
+    }
+
+    if any {
+        graph.rebuild_use_def();
+    }
+    any
+}
+
 /// Returns true iff reshaping `a` -> `b` is a pure singleton-dim view change that preserves
 /// physical `NC1HWC2` memory layout (identical total elements and identical channel dim `dim[1]`).
 fn is_layout_preserving_reshape(a: &[usize], b: &[usize]) -> bool {
@@ -277,6 +404,7 @@ impl GraphPass for NdTo4dPass {
 
     fn run(&self, graph: &mut Graph, _target: &TargetSpec) -> Result<bool> {
         let mut any_changed = lower_nd_graph_patterns(graph);
+        any_changed |= lower_batch_unroll(graph);
 
         for _round in 0..8 {
             let mut changed = false;

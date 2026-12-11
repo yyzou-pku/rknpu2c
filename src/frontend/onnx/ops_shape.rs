@@ -33,13 +33,6 @@ impl<'a> ImportCtx<'a> {
                     .cloned()
                     .unwrap_or_default();
 
-                // Pass-through Reshape/Squeeze on batched `[B, C, H, W]` tensors (e.g. YamNet).
-                if let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() {
-                    if !out_sh.is_empty() && out_sh[0] == in_batch.len() {
-                        self.layout.batched_tensors.insert(out_cname, in_batch);
-                        return Ok(true);
-                    }
-                }
                 // Pass-through Squeeze/Reshape on multi-head `[1, H, M, S]` tensors (e.g. Squeeze(0)
                 // after 5D QKV Slice, or identity Reshape after Q * 1/sqrt(d_k)).
                 if let Some((heads, is_t)) = self.layout.multi_head.get(&in0_cname).cloned() {
@@ -820,7 +813,14 @@ impl<'a> ImportCtx<'a> {
                                         );
                                         batch_outs.push(bt);
                                     }
-                                    self.layout.batched_tensors.insert(out_cname, batch_outs);
+                                    let y = self.act_out(&n.output[0])?;
+                                    self.graph.tensors[y.0].shape = vec![b_cnt, 1, win_h, c_dim];
+                                    self.graph.add_node(
+                                        format!("{node_name}_bpack"),
+                                        GraphOp::Concat { axis: 0 },
+                                        batch_outs,
+                                        vec![y],
+                                    );
                                     return Ok(true);
                                 }
                             }

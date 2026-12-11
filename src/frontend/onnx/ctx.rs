@@ -48,7 +48,6 @@ pub(super) struct LayoutState {
     pub win_partition: HashMap<String, (usize, usize, usize, usize)>,
     pub win_qkv_4d: HashMap<String, (usize, usize, usize, usize, usize, usize)>,
     pub win_multi_head: HashMap<String, (usize, usize, usize, usize, usize)>,
-    pub batched_tensors: HashMap<String, Vec<TensorId>>,
 }
 
 pub(super) struct ImportCtx<'a> {
@@ -397,41 +396,5 @@ impl<'a> ImportCtx<'a> {
             _ => vec![1.0; oc],
         };
         Ok(self.graph.add_zero_bias(format!("{node_name}_zero_b"), in_sc, &w_scales))
-    }
-
-    /// If `n.input[0]` is a batched tensor list, emit `op` per batch element and return `Ok(true)`.
-    pub fn try_emit_batched_unary(
-        &mut self,
-        n: &proto::NodeProto,
-        node_name: &str,
-        op: GraphOp,
-        shape_fn: impl Fn(&[usize]) -> Vec<usize>,
-    ) -> Result<bool> {
-        let in0_cname = self.canonical_act(&n.input[0]);
-        let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() else {
-            return Ok(false);
-        };
-        let out_cname = self.canonical_act(&n.output[0]);
-        let out_q = self.out_qparam_or(&out_cname, in_batch[0]);
-        let dtype = self.graph.tensors[in_batch[0].0].dtype;
-        let mut out_batch = Vec::with_capacity(in_batch.len());
-        for (bi, x_b) in in_batch.into_iter().enumerate() {
-            let y_sh = shape_fn(&self.graph.tensors[x_b.0].shape);
-            let y_b = self.graph.add_intermediate(
-                format!("{out_cname}_b{bi}"),
-                y_sh,
-                dtype,
-                out_q.clone(),
-            );
-            self.graph.add_node(
-                format!("{node_name}_b{bi}"),
-                op.clone(),
-                vec![x_b],
-                vec![y_b],
-            );
-            out_batch.push(y_b);
-        }
-        self.layout.batched_tensors.insert(out_cname, out_batch);
-        Ok(true)
     }
 }
