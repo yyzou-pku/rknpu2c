@@ -1010,36 +1010,18 @@ impl<'a> ImportCtx<'a> {
                 Some(ValueRange::new(0.0, mel_max));
             self.graph.tensors[valid_out.0].qmeta.calib_range =
                 Some(ValueRange::new(-log_y_max, log_y_max));
-            self.graph.add_node(
-                "stft_mel_log".to_string(),
-                GraphOp::Conv {
-                    stride: [1, 1],
-                    pads: [0, 0, 0, 0],
-                    group: 1,
-                    dilation: [1, 1],
-                    act: ActKind::Log,
-                },
-                vec![mag_tid, mel_w, mel_b],
-                vec![valid_out],
-            );
+            self.graph.add_conv1x1("stft_mel_log", mag_tid, mel_w, mel_b, valid_out, 1, ActKind::Log);
             if n_valid < stft.n_frames {
                 let tail_n = stft.n_frames - n_valid;
-                let tail_src = self.graph.add_tensor(
-                    "stft_tail_src".to_string(),
+                let tail_src = self.graph.add_intermediate(
+                    "stft_tail_src",
                     vec![1, n_mel, tail_n, 1],
                     x_dtype,
                     y_quant.clone(),
-                    TensorRole::Intermediate,
-                    None,
                 );
                 self.graph.add_node(
                     "stft_tail_crop".to_string(),
-                    GraphOp::SpatialCrop2D {
-                        y0: 0,
-                        x0: 0,
-                        h: tail_n as u32,
-                        w: 1,
-                    },
+                    GraphOp::SpatialCrop2D { y0: 0, x0: 0, h: tail_n as u32, w: 1 },
                     vec![valid_out],
                     vec![tail_src],
                 );
@@ -1051,72 +1033,19 @@ impl<'a> ImportCtx<'a> {
                 for _ in 0..n_mel {
                     b_bytes.extend_from_slice(&bq.to_le_bytes());
                 }
-                let tw = self.graph.add_tensor(
-                    "stft_tail_w".to_string(),
-                    vec![n_mel, 1, 1, 1],
-                    DType::Int8,
-                    QuantParam::PerChannel {
-                        axis: 0,
-                        scales: vec![ws; n_mel],
-                        zps: vec![0; n_mel],
-                    },
-                    TensorRole::Constant,
-                    Some(vec![0u8; n_mel]),
-                );
-                let tb = self.graph.add_tensor(
-                    "stft_tail_b".to_string(),
-                    vec![n_mel],
-                    DType::Int32,
-                    QuantParam::PerChannel {
-                        axis: 0,
-                        scales: vec![bs; n_mel],
-                        zps: vec![0; n_mel],
-                    },
-                    TensorRole::Constant,
-                    Some(b_bytes),
-                );
-                let tail_const = self.graph.add_tensor(
-                    "stft_tail_const".to_string(),
-                    vec![1, n_mel, tail_n, 1],
-                    x_dtype,
-                    y_quant,
-                    TensorRole::Intermediate,
-                    None,
-                );
-                self.graph.add_node(
-                    "stft_tail_fill".to_string(),
-                    GraphOp::Conv {
-                        stride: [1, 1],
-                        pads: [0, 0, 0, 0],
-                        group: n_mel as u32,
-                        dilation: [1, 1],
-                        act: ActKind::None,
-                    },
-                    vec![tail_src, tw, tb],
-                    vec![tail_const],
-                );
-                self.graph.add_node(
-                    "stft_log_mel_cat".to_string(),
-                    GraphOp::Concat { axis: 2 },
-                    vec![valid_out, tail_const],
-                    vec![y],
-                );
+                let tw = self.graph.add_weight_i8("stft_tail_w", vec![n_mel, 1, 1, 1], vec![ws; n_mel], vec![0u8; n_mel]);
+                let tb = self.graph.add_bias_i32("stft_tail_b", vec![bs; n_mel], b_bytes);
+                let tail_const = self.graph.add_intermediate("stft_tail_const", vec![1, n_mel, tail_n, 1], x_dtype, y_quant);
+                self.graph.add_conv1x1("stft_tail_fill", tail_src, tw, tb, tail_const, n_mel as u32, ActKind::None);
+                self.graph.add_node("stft_log_mel_cat".to_string(), GraphOp::Concat { axis: 2 }, vec![valid_out, tail_const], vec![y]);
             }
             self.layout.transposed_3d.insert(out_cname);
             return Ok(true);
         }
         if let Some(x_raw) = ps.l2norm_emit.get(&node_idx).cloned() {
-            let x_cname = self.canonical_act(&x_raw);
-            let x_name = self.resolve_alias(&x_raw);
-            let x = self.get_act(&x_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            let out_cname = self.canonical_act(&n.output[0]);
-            if self.layout.transposed_3d.contains(&x_cname)
-                || self.layout.transposed_3d.contains(&self.canonical_act(&x_name))
-            {
-                self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                self.layout.transposed_3d.insert(out_cname);
-            }
+            let x = self.act_in(&x_raw)?;
+            let y = self.act_out(&n.output[0])?;
+            self.propagate_t3d(&x_raw, &n.output[0], x, y);
             let node_name = if n.name().is_empty() {
                 format!("L2Norm_{}", self.graph.nodes.len())
             } else {
@@ -1225,23 +1154,17 @@ impl<'a> ImportCtx<'a> {
             return Ok(true);
         }
         if let Some((x_raw, gate_raw, m_heads, c_head)) = ps.yw_gate_emit.get(&node_idx).cloned() {
-            let x_name = self.resolve_alias(&x_raw);
-            let gate_name = self.resolve_alias(&gate_raw);
-            let x = self.get_act(&x_name, TensorRole::Intermediate)?;
-            let gate = self.get_act(&gate_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
+            let x = self.act_in(&x_raw)?;
+            let gate = self.act_in(&gate_raw)?;
+            let y = self.act_out(&n.output[0])?;
             let node_name = if n.name().is_empty() { format!("YwGate_{}", self.graph.nodes.len()) } else { n.name().to_string() };
             let c_tot = m_heads * c_head;
-            let in_sc = match self.graph.tensors[gate.0].quant { QuantParam::PerTensor { scale, .. } => scale, _ => 1.0 };
-            let ws = 1.0f32 / 127.0f32;
             let mut w_data = vec![0u8; c_tot * m_heads];
             for mi in 0..m_heads { for ci in 0..c_head { w_data[(mi * c_head + ci) * m_heads + mi] = 127i8 as u8; } }
-            let w_tid = self.graph.add_tensor(format!("{node_name}_bw"), vec![c_tot, m_heads, 1, 1], DType::Int8, QuantParam::PerChannel { axis: 0, scales: vec![ws; c_tot], zps: vec![0; c_tot] }, TensorRole::Constant, Some(w_data));
-            let b_tid = self.graph.add_tensor(format!("{node_name}_bb"), vec![c_tot], DType::Int32, QuantParam::PerChannel { axis: 0, scales: vec![in_sc * ws; c_tot], zps: vec![0; c_tot] }, TensorRole::Constant, Some(vec![0u8; c_tot * 4]));
             let mut bcast_sh = self.graph.tensors[gate.0].shape.clone();
             bcast_sh[1] = c_tot;
-            let g_exp = self.graph.add_tensor(format!("{node_name}_gexp"), bcast_sh, self.graph.tensors[gate.0].dtype, self.graph.tensors[gate.0].quant.clone(), TensorRole::Intermediate, None);
-            self.graph.add_node(format!("{node_name}_bcast"), GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], group: 1, dilation: [1, 1], act: ActKind::None }, vec![gate, w_tid, b_tid], vec![g_exp]);
+            let g_exp = self.graph.add_intermediate_like(format!("{node_name}_gexp"), gate, bcast_sh);
+            self.graph.add_selector_conv1x1(format!("{node_name}_bcast"), gate, g_exp, c_tot, m_heads, w_data);
             self.graph.add_node(node_name, GraphOp::Mul, vec![x, g_exp], vec![y]);
             return Ok(true);
         }
@@ -1265,82 +1188,39 @@ impl<'a> ImportCtx<'a> {
             return Ok(true);
         }
         if let Some((x_raw, gamma_name, beta_name, eps, cal_var_max)) = ps.ln_emit_at.get(&node_idx) {
-            let x_cname = self.canonical_act(x_raw);
-            let x_name = self.resolve_alias(x_raw);
-            let mut x = self.get_act(&x_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
+            let mut x = self.act_in(x_raw)?;
+            let y = self.act_out(&n.output[0])?;
             let out_cname = self.canonical_act(&n.output[0]);
-            if self.layout.transposed_3d.contains(&x_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
-                self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                self.layout.transposed_3d.insert(out_cname);
-            } else {
-                let xsh = self.graph.tensors[x.0].shape.clone();
-                if xsh.len() == 3 && (xsh[0] == 1 || xsh[1] == 1) {
-                    let (t_len, c_dim) = if xsh[0] == 1 { (xsh[1], xsh[2]) } else { (xsh[0], xsh[2]) };
-                    if let Some(&cached) = self.layout.transposed_3d_cache.get(&x) {
-                        x = cached;
-                    } else {
-                        let xt = self.graph.add_tensor(format!("{}_t3d", self.graph.tensors[x.0].name), vec![1, c_dim, t_len], self.graph.tensors[x.0].dtype, self.graph.tensors[x.0].quant.clone(), TensorRole::Intermediate, None);
-                        if xsh[0] != 1 { self.graph.tensors[x.0].shape = vec![1, t_len, c_dim]; }
-                        self.graph.add_node(format!("Transpose_t3d_{}", self.graph.nodes.len()), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![x], vec![xt]);
-                        self.layout.transposed_3d_cache.insert(x, xt);
-                        x = xt;
-                    }
+            if !self.propagate_t3d(x_raw, &n.output[0], x, y) {
+                let x_new = self.maybe_transpose_3d(x_raw, x);
+                if x_new != x {
+                    x = x_new;
                     self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
                     self.layout.transposed_3d.insert(out_cname);
                 }
             }
             let gamma_f = extract_floats(self.inits[gamma_name.as_str()]);
             let beta_f = extract_floats(self.inits[beta_name.as_str()]);
-            let mut g_bytes = Vec::with_capacity(gamma_f.len() * 4);
-            for &v in &gamma_f {
-                g_bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            let mut b_bytes = Vec::with_capacity(beta_f.len() * 4);
-            for &v in &beta_f {
-                b_bytes.extend_from_slice(&v.to_le_bytes());
-            }
             let node_name = if n.name().is_empty() {
                 format!("LayerNorm_{}", self.graph.nodes.len())
             } else {
                 format!("LayerNorm_{}", n.name())
             };
-            let g_tid = self.graph.add_tensor(
-                format!("{node_name}_gamma"),
-                vec![gamma_f.len()],
-                DType::Fp32,
-                QuantParam::None,
-                TensorRole::Constant,
-                Some(g_bytes),
-            );
-            let b_tid = self.graph.add_tensor(
-                format!("{node_name}_beta"),
-                vec![beta_f.len()],
-                DType::Fp32,
-                QuantParam::None,
-                TensorRole::Constant,
-                Some(b_bytes),
-            );
+            let g_tid = self.graph.add_const_f32(format!("{node_name}_gamma"), &gamma_f);
+            let b_tid = self.graph.add_const_f32(format!("{node_name}_beta"), &beta_f);
             self.graph.add_node(
                 node_name,
-                GraphOp::LayerNorm {
-                    eps: *eps,
-                    var_max: *cal_var_max,
-                },
+                GraphOp::LayerNorm { eps: *eps, var_max: *cal_var_max },
                 vec![x, g_tid, b_tid],
                 vec![y],
             );
             return Ok(true);
         }
         if let Some(x_raw) = ps.gelu_emit_at.get(&node_idx) {
-            let x_cname = self.canonical_act(x_raw);
-            let x_name = self.resolve_alias(x_raw);
-            let x = self.get_act(&x_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            if self.layout.transposed_3d.contains(&x_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
-                self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                self.layout.transposed_3d.insert(self.canonical_act(&n.output[0]));
-            } else if self.graph.tensors[x.0].shape.len() == 4
+            let x = self.act_in(x_raw)?;
+            let y = self.act_out(&n.output[0])?;
+            if !self.propagate_t3d(x_raw, &n.output[0], x, y)
+                && self.graph.tensors[x.0].shape.len() == 4
                 && self.graph.tensors[x.0].shape[3] == 1
                 && self.graph.tensors[y.0].shape.len() == 3
             {
@@ -1355,9 +1235,8 @@ impl<'a> ImportCtx<'a> {
             return Ok(true);
         }
         if let Some(x_raw) = ps.hswish_emit_at.get(&node_idx) {
-            let x_name = self.resolve_alias(x_raw);
-            let x = self.get_act(&x_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
+            let x = self.act_in(x_raw)?;
+            let y = self.act_out(&n.output[0])?;
             let node_name = if n.name().is_empty() {
                 format!("HardSwish_{}", self.graph.nodes.len())
             } else {

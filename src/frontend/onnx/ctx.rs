@@ -258,13 +258,10 @@ impl<'a> ImportCtx<'a> {
         if let Some(&cached) = self.layout.transposed_3d_cache.get(&x) {
             return cached;
         }
-        let xt = self.graph.add_tensor(
+        let xt = self.graph.add_intermediate_like(
             format!("{}_t3d", self.graph.tensors[x.0].name),
+            x,
             vec![1, c_dim, t_len],
-            self.graph.tensors[x.0].dtype,
-            self.graph.tensors[x.0].quant.clone(),
-            TensorRole::Intermediate,
-            None,
         );
         if self.graph.tensors[x.0].shape.first() != Some(&1) {
             self.graph.tensors[x.0].shape = vec![1, t_len, c_dim];
@@ -279,5 +276,151 @@ impl<'a> ImportCtx<'a> {
         );
         self.layout.transposed_3d_cache.insert(x, xt);
         xt
+    }
+
+    /// Resolve alias and fetch an input activation tensor.
+    pub fn act_in(&mut self, raw: &str) -> Result<TensorId> {
+        let name = self.resolve_alias(raw);
+        self.get_act(&name, TensorRole::Intermediate)
+    }
+
+    /// Fetch an output activation tensor.
+    pub fn act_out(&mut self, raw: &str) -> Result<TensorId> {
+        self.get_act(raw, TensorRole::Intermediate)
+    }
+
+    /// Resolve a standard unary node's `(input[0], output[0])` activation pair.
+    pub fn unary_io(&mut self, n: &proto::NodeProto) -> Result<(TensorId, TensorId)> {
+        let x = self.act_in(&n.input[0])?;
+        let y = self.act_out(&n.output[0])?;
+        Ok((x, y))
+    }
+
+    /// Resolve a standard binary node's `(input[0], input[1], output[0])` activations.
+    pub fn binary_io(&mut self, n: &proto::NodeProto) -> Result<(TensorId, TensorId, TensorId)> {
+        let a = self.act_in(&n.input[0])?;
+        let b = self.act_in(&n.input[1])?;
+        let y = self.act_out(&n.output[0])?;
+        Ok((a, b, y))
+    }
+
+    /// Look up Q/DQ params for `out_cname`, falling back to `fallback`'s quantization.
+    pub fn out_qparam_or(&self, out_cname: &str, fallback: TensorId) -> QuantParam {
+        self.qparams_of(out_cname)
+            .ok()
+            .map(|(scale, zp)| QuantParam::PerTensor { scale, zp })
+            .unwrap_or_else(|| self.graph.tensors[fallback.0].quant.clone())
+    }
+
+    /// Check whether `raw` (or its alias target) is tracked in `transposed_3d`.
+    pub fn is_transposed_3d(&self, raw: &str) -> bool {
+        let cname = self.canonical_act(raw);
+        if self.layout.transposed_3d.contains(&cname) {
+            return true;
+        }
+        let resolved = self.resolve_alias(raw);
+        self.layout.transposed_3d.contains(&self.canonical_act(&resolved))
+    }
+
+    /// If `in_raw` is `transposed_3d`, propagate shape, `transposed_3d`, and `win_partition` to `out_raw`.
+    pub fn propagate_t3d(&mut self, in_raw: &str, out_raw: &str, x: TensorId, y: TensorId) -> bool {
+        if !self.is_transposed_3d(in_raw) {
+            return false;
+        }
+        let in_cname = self.canonical_act(in_raw);
+        let out_cname = self.canonical_act(out_raw);
+        self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
+        self.layout.transposed_3d.insert(out_cname.clone());
+        if let Some(&wp) = self.layout.win_partition.get(&in_cname) {
+            self.layout.win_partition.insert(out_cname, wp);
+        }
+        true
+    }
+
+    /// If `raw` is not yet `transposed_3d` and `tid` is 3D `[1, L, C]` or `[L, 1, C]`, lazily transpose it.
+    pub fn maybe_transpose_3d(&mut self, raw: &str, tid: TensorId) -> TensorId {
+        if self.is_transposed_3d(raw) {
+            return tid;
+        }
+        let sh = self.graph.tensors[tid.0].shape.clone();
+        if sh.len() == 3 && (sh[0] == 1 || sh[1] == 1) {
+            let t_len = if sh[0] == 1 { sh[1] } else { sh[0] };
+            self.ensure_transposed_3d(tid, t_len, sh[2])
+        } else {
+            tid
+        }
+    }
+
+    /// Register multi-head outputs and propagate `win_multi_head` from any source canonical name.
+    pub fn finish_multi_head(
+        &mut self,
+        src_cnames: &[&str],
+        out_cname: String,
+        out_heads: Vec<TensorId>,
+        is_t: bool,
+    ) {
+        if let Some(&wm) = src_cnames
+            .iter()
+            .find_map(|&s| self.layout.win_multi_head.get(s))
+        {
+            self.layout.win_multi_head.insert(out_cname.clone(), wm);
+        }
+        self.layout.multi_head.insert(out_cname, (out_heads, is_t));
+    }
+
+    /// Fetch Conv/ConvTranspose bias tensor from `n.input[2]`, or synthesize an all-zero INT32 bias.
+    pub fn get_conv_bias(
+        &mut self,
+        n: &proto::NodeProto,
+        node_name: &str,
+        x: TensorId,
+        w: TensorId,
+        oc: usize,
+    ) -> Result<TensorId> {
+        if n.input.len() > 2 && self.dq_by_out.contains_key(n.input[2].as_str()) {
+            return self.get_quant_const(&n.input[2], false);
+        }
+        let in_sc = self.graph.tensor_scale(x);
+        let w_scales = match &self.graph.tensors[w.0].quant {
+            QuantParam::PerChannel { scales, .. } => scales.clone(),
+            _ => vec![1.0; oc],
+        };
+        Ok(self.graph.add_zero_bias(format!("{node_name}_zero_b"), in_sc, &w_scales))
+    }
+
+    /// If `n.input[0]` is a batched tensor list, emit `op` per batch element and return `Ok(true)`.
+    pub fn try_emit_batched_unary(
+        &mut self,
+        n: &proto::NodeProto,
+        node_name: &str,
+        op: GraphOp,
+        shape_fn: impl Fn(&[usize]) -> Vec<usize>,
+    ) -> Result<bool> {
+        let in0_cname = self.canonical_act(&n.input[0]);
+        let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() else {
+            return Ok(false);
+        };
+        let out_cname = self.canonical_act(&n.output[0]);
+        let out_q = self.out_qparam_or(&out_cname, in_batch[0]);
+        let dtype = self.graph.tensors[in_batch[0].0].dtype;
+        let mut out_batch = Vec::with_capacity(in_batch.len());
+        for (bi, x_b) in in_batch.into_iter().enumerate() {
+            let y_sh = shape_fn(&self.graph.tensors[x_b.0].shape);
+            let y_b = self.graph.add_intermediate(
+                format!("{out_cname}_b{bi}"),
+                y_sh,
+                dtype,
+                out_q.clone(),
+            );
+            self.graph.add_node(
+                format!("{node_name}_b{bi}"),
+                op.clone(),
+                vec![x_b],
+                vec![y_b],
+            );
+            out_batch.push(y_b);
+        }
+        self.layout.batched_tensors.insert(out_cname, out_batch);
+        Ok(true)
     }
 }

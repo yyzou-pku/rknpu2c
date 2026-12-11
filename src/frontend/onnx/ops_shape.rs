@@ -297,23 +297,14 @@ impl<'a> ImportCtx<'a> {
                     if rem == 1 && !factors.is_empty() {
                         let x_dtype = self.graph.tensors[x.0].dtype;
                         let x_quant = self.graph.tensors[x.0].quant.clone();
-                        let in_sc = match &x_quant {
-                            QuantParam::PerTensor { scale, .. } => *scale,
-                            _ => 1.0,
-                        };
-                        let out_q = self.qparams_of(out_cname.as_str())
-                            .ok()
-                            .map(|(scale, zp)| QuantParam::PerTensor { scale, zp })
-                            .unwrap_or_else(|| x_quant.clone());
+                        let in_sc = self.graph.tensor_scale(x);
+                        let out_q = self.out_qparam_or(&out_cname, x);
                         let mut raw_heads = Vec::with_capacity(h_cnt);
                         for hi in 0..h_cnt {
-                            raw_heads.push(self.graph.add_tensor(
+                            raw_heads.push(self.graph.add_intermediate_like(
                                 format!("{node_name}_kv_h{hi}_raw"),
+                                x,
                                 vec![1, 1, t_len, d_dim],
-                                x_dtype,
-                                x_quant.clone(),
-                                TensorRole::Intermediate,
-                                None,
                             ));
                         }
                         if h_cnt == 1 {
@@ -342,42 +333,28 @@ impl<'a> ImportCtx<'a> {
                                         w_data[(oc * cur_c + ic) * f + kx] = 127i8 as u8;
                                     }
                                 }
-                                let w_tid = self.graph.add_tensor(
+                                let w_scales = vec![ws; next_c];
+                                let w_tid = self.graph.add_weight_i8(
                                     format!("{node_name}_kv_h{hi}_s{si}_w"),
                                     vec![next_c, cur_c, 1, f],
-                                    DType::Int8,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![ws; next_c],
-                                        zps: vec![0; next_c],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(w_data),
+                                    w_scales.clone(),
+                                    w_data,
                                 );
-                                let b_tid = self.graph.add_tensor(
+                                let b_tid = self.graph.add_zero_bias(
                                     format!("{node_name}_kv_h{hi}_s{si}_b"),
-                                    vec![next_c],
-                                    DType::Int32,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![in_sc * ws; next_c],
-                                        zps: vec![0; next_c],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(vec![0u8; next_c * 4]),
+                                    in_sc,
+                                    &w_scales,
                                 );
                                 let nxt_sh = if is_last {
                                     vec![1, next_c, t_len, 1]
                                 } else {
                                     vec![1, next_c, t_len, next_w]
                                 };
-                                let nxt = self.graph.add_tensor(
+                                let nxt = self.graph.add_intermediate(
                                     format!("{out_cname}_h{hi}_s{si}"),
                                     nxt_sh,
                                     x_dtype,
                                     if is_last { out_q.clone() } else { x_quant.clone() },
-                                    TensorRole::Intermediate,
-                                    None,
                                 );
                                 self.graph.add_node(
                                     format!("{node_name}_kv_h{hi}_s{si}"),
@@ -606,11 +583,7 @@ impl<'a> ImportCtx<'a> {
                                             format!("{node_name}_qkv{st}_h{hi}_w"),
                                             vec![d_dim, base_ic, 1, 1],
                                             DType::Int8,
-                                            QuantParam::PerChannel {
-                                                axis: 0,
-                                                scales: w_sc,
-                                                zps: w_zp,
-                                            },
+                                            QuantParam::PerChannel { axis: 0, scales: w_sc, zps: w_zp },
                                             TensorRole::Constant,
                                             Some(bw_raw),
                                         );
@@ -618,11 +591,7 @@ impl<'a> ImportCtx<'a> {
                                             format!("{node_name}_qkv{st}_h{hi}_b"),
                                             vec![d_dim],
                                             DType::Int32,
-                                            QuantParam::PerChannel {
-                                                axis: 0,
-                                                scales: b_sc,
-                                                zps: b_zp,
-                                            },
+                                            QuantParam::PerChannel { axis: 0, scales: b_sc, zps: b_zp },
                                             TensorRole::Constant,
                                             Some(bb_raw),
                                         );
@@ -632,51 +601,34 @@ impl<'a> ImportCtx<'a> {
                                         for j in 0..d_dim {
                                             w_data[j * c_in + (ch_base + j)] = 127i8 as u8;
                                         }
-                                        let w_t = self.graph.add_tensor(
+                                        let w_scales = vec![ws; d_dim];
+                                        let w_t = self.graph.add_weight_i8(
                                             format!("{node_name}_qkv{st}_h{hi}_w"),
                                             vec![d_dim, c_in, 1, 1],
-                                            DType::Int8,
-                                            QuantParam::PerChannel {
-                                                axis: 0,
-                                                scales: vec![ws; d_dim],
-                                                zps: vec![0; d_dim],
-                                            },
-                                            TensorRole::Constant,
-                                            Some(w_data),
+                                            w_scales.clone(),
+                                            w_data,
                                         );
-                                        let b_t = self.graph.add_tensor(
+                                        let b_t = self.graph.add_zero_bias(
                                             format!("{node_name}_qkv{st}_h{hi}_b"),
-                                            vec![d_dim],
-                                            DType::Int32,
-                                            QuantParam::PerChannel {
-                                                axis: 0,
-                                                scales: vec![in_sc * ws; d_dim],
-                                                zps: vec![0; d_dim],
-                                            },
-                                            TensorRole::Constant,
-                                            Some(vec![0u8; d_dim * 4]),
+                                            in_sc,
+                                            &w_scales,
                                         );
                                         (x_tid, w_t, b_t)
                                     };
-                                let h_tid = self.graph.add_tensor(
+                                let h_tid = self.graph.add_intermediate(
                                     format!("{out_cname}_h{hi}"),
                                     vec![1, d_dim, l_dim],
                                     x_dtype,
                                     out_q.clone(),
-                                    TensorRole::Intermediate,
-                                    None,
                                 );
-                                self.graph.add_node(
+                                self.graph.add_conv1x1(
                                     format!("{node_name}_qkv{st}_h{hi}"),
-                                    GraphOp::Conv {
-                                        stride: [1, 1],
-                                        pads: [0, 0, 0, 0],
-                                        group: 1,
-                                        dilation: [1, 1],
-                                        act: ActKind::None,
-                                    },
-                                    vec![conv_in, w_tid, b_tid],
-                                    vec![h_tid],
+                                    conv_in,
+                                    w_tid,
+                                    b_tid,
+                                    h_tid,
+                                    1,
+                                    ActKind::None,
                                 );
                                 heads.push(h_tid);
                             }
@@ -705,53 +657,13 @@ impl<'a> ImportCtx<'a> {
                             self.graph.tensors[y.0].shape = vec![1, c_out, s_dim];
                             self.layout.packed_4d.insert(out_cname, (k_dim, m_out, s_dim));
 
-                            let in_sc = match &self.graph.tensors[x.0].quant {
-                                QuantParam::PerTensor { scale, .. } => *scale,
-                                _ => 1.0,
-                            };
-                            let ws = 1.0f32 / 127.0f32;
                             let mut w_data = vec![0u8; c_out * c_in];
                             for ki in 0..k_dim {
                                 for ji in 0..m_out {
                                     w_data[(ki * m_out + ji) * c_in + (ki * m_dim + st + ji)] = 127i8 as u8;
                                 }
                             }
-                            let w_tid = self.graph.add_tensor(
-                                format!("{node_name}_sel_w"),
-                                vec![c_out, c_in, 1, 1],
-                                DType::Int8,
-                                QuantParam::PerChannel {
-                                    axis: 0,
-                                    scales: vec![ws; c_out],
-                                    zps: vec![0; c_out],
-                                },
-                                TensorRole::Constant,
-                                Some(w_data),
-                            );
-                            let b_tid = self.graph.add_tensor(
-                                format!("{node_name}_sel_b"),
-                                vec![c_out],
-                                DType::Int32,
-                                QuantParam::PerChannel {
-                                    axis: 0,
-                                    scales: vec![in_sc * ws; c_out],
-                                    zps: vec![0; c_out],
-                                },
-                                TensorRole::Constant,
-                                Some(vec![0u8; c_out * 4]),
-                            );
-                            self.graph.add_node(
-                                node_name,
-                                GraphOp::Conv {
-                                    stride: [1, 1],
-                                    pads: [0, 0, 0, 0],
-                                    group: 1,
-                                    dilation: [1, 1],
-                                    act: ActKind::None,
-                                },
-                                vec![x, w_tid, b_tid],
-                                vec![y],
-                            );
+                            self.graph.add_selector_conv1x1(node_name, x, y, c_out, c_in, w_data);
                             return Ok(true);
                         }
                     }
@@ -762,52 +674,12 @@ impl<'a> ImportCtx<'a> {
                         let c_in = x_sh[1];
                         let en = (ends[0].max(0) as usize).min(c_in);
                         let c_out = en.saturating_sub(st);
-                        let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                        let in_sc = match &self.graph.tensors[x.0].quant {
-                            QuantParam::PerTensor { scale, .. } => *scale,
-                            _ => 1.0,
-                        };
-                        let ws = 1.0f32 / 127.0f32;
+                        let y = self.act_out(&n.output[0])?;
                         let mut w_data = vec![0u8; c_out * c_in];
                         for c in 0..c_out {
                             w_data[c * c_in + (st + c)] = 127i8 as u8;
                         }
-                        let w_tid = self.graph.add_tensor(
-                            format!("{node_name}_sel_w"),
-                            vec![c_out, c_in, 1, 1],
-                            DType::Int8,
-                            QuantParam::PerChannel {
-                                axis: 0,
-                                scales: vec![ws; c_out],
-                                zps: vec![0; c_out],
-                            },
-                            TensorRole::Constant,
-                            Some(w_data),
-                        );
-                        let b_tid = self.graph.add_tensor(
-                            format!("{node_name}_sel_b"),
-                            vec![c_out],
-                            DType::Int32,
-                            QuantParam::PerChannel {
-                                axis: 0,
-                                scales: vec![in_sc * ws; c_out],
-                                zps: vec![0; c_out],
-                            },
-                            TensorRole::Constant,
-                            Some(vec![0u8; c_out * 4]),
-                        );
-                        self.graph.add_node(
-                            node_name,
-                            GraphOp::Conv {
-                                stride: [1, 1],
-                                pads: [0, 0, 0, 0],
-                                group: 1,
-                                dilation: [1, 1],
-                                act: ActKind::None,
-                            },
-                            vec![x, w_tid, b_tid],
-                            vec![y],
-                        );
+                        self.graph.add_selector_conv1x1(node_name, x, y, c_out, c_in, w_data);
                         return Ok(true);
                     }
                 }
@@ -924,10 +796,7 @@ impl<'a> ImportCtx<'a> {
                                     for (si, &f) in factors.iter().rev().enumerate() {
                                         let next_c = cur_c / f;
                                         let next_w = cur_w * f;
-                                        let cur_sc = match &self.graph.tensors[cur.0].quant {
-                                            QuantParam::PerTensor { scale, .. } => *scale,
-                                            _ => 1.0,
-                                        };
+                                        let cur_sc = self.graph.tensor_scale(cur);
                                         let mut w_data = vec![0u8; cur_c * next_c * f];
                                         for kx in 0..f {
                                             for oc in 0..next_c {
@@ -935,37 +804,22 @@ impl<'a> ImportCtx<'a> {
                                                 w_data[(ic * next_c + oc) * f + kx] = 127i8 as u8;
                                             }
                                         }
-                                        let w_tid = self.graph.add_tensor(
+                                        let w_scales = vec![ws; next_c];
+                                        let w_tid = self.graph.add_weight_i8(
                                             format!("{node_name}_u{si}_w"),
                                             vec![cur_c, next_c, 1, f],
-                                            DType::Int8,
-                                            QuantParam::PerChannel {
-                                                axis: 0,
-                                                scales: vec![ws; next_c],
-                                                zps: vec![0; next_c],
-                                            },
-                                            TensorRole::Constant,
-                                            Some(w_data),
+                                            w_scales.clone(),
+                                            w_data,
                                         );
-                                        let b_tid = self.graph.add_tensor(
+                                        let b_tid = self.graph.add_zero_bias(
                                             format!("{node_name}_u{si}_b"),
-                                            vec![next_c],
-                                            DType::Int32,
-                                            QuantParam::PerChannel {
-                                                axis: 0,
-                                                scales: vec![cur_sc * ws; next_c],
-                                                zps: vec![0; next_c],
-                                            },
-                                            TensorRole::Constant,
-                                            Some(vec![0u8; next_c * 4]),
+                                            cur_sc,
+                                            &w_scales,
                                         );
-                                        let nxt = self.graph.add_tensor(
+                                        let nxt = self.graph.add_intermediate_like(
                                             format!("{node_name}_u{si}"),
+                                            cur,
                                             vec![1, next_c, t_len, next_w],
-                                            x_dtype,
-                                            x_quant.clone(),
-                                            TensorRole::Intermediate,
-                                            None,
                                         );
                                         self.graph.add_node(
                                             format!("{node_name}_u{si}"),
@@ -1062,12 +916,7 @@ impl<'a> ImportCtx<'a> {
                     let fh_list = factor_le7(cur_h);
                     let fw_list = factor_le7(cur_w);
                     let steps = fh_list.len().max(fw_list.len()).max(1);
-                    let x_dtype = self.graph.tensors[x.0].dtype;
-                    let x_quant = self.graph.tensors[x.0].quant.clone();
-                    let in_sc = match &x_quant {
-                        QuantParam::PerTensor { scale, .. } => *scale,
-                        _ => 1.0,
-                    };
+                    let in_sc = self.graph.tensor_scale(x);
                     let ws = 1.0f32 / 127.0f32;
                     let mut cur = x;
                     self.graph.tensors[y.0].shape = vec![1, c_dim, 1, 1];
@@ -1081,30 +930,23 @@ impl<'a> ImportCtx<'a> {
                         let nxt = if is_last {
                             y
                         } else {
-                            self.graph.add_tensor(
+                            self.graph.add_intermediate_like(
                                 format!("{node_name}_cls_s{si}"),
+                                x,
                                 vec![1, c_dim, cur_h, cur_w],
-                                x_dtype,
-                                x_quant.clone(),
-                                TensorRole::Intermediate,
-                                None,
                             )
                         };
-                        let w_tid = self.graph.add_tensor(
+                        let w_scales = vec![ws; c_dim];
+                        let w_tid = self.graph.add_weight_i8(
                             format!("{node_name}_cls_s{si}_w"),
                             vec![c_dim, 1, 1, 1],
-                            DType::Int8,
-                            QuantParam::PerChannel { axis: 0, scales: vec![ws; c_dim], zps: vec![0; c_dim] },
-                            TensorRole::Constant,
-                            Some(vec![127i8 as u8; c_dim]),
+                            w_scales.clone(),
+                            vec![127i8 as u8; c_dim],
                         );
-                        let b_tid = self.graph.add_tensor(
+                        let b_tid = self.graph.add_zero_bias(
                             format!("{node_name}_cls_s{si}_b"),
-                            vec![c_dim],
-                            DType::Int32,
-                            QuantParam::PerChannel { axis: 0, scales: vec![in_sc * ws; c_dim], zps: vec![0; c_dim] },
-                            TensorRole::Constant,
-                            Some(vec![0u8; c_dim * 4]),
+                            in_sc,
+                            &w_scales,
                         );
                         self.graph.add_node(
                             format!("{node_name}_cls_s{si}"),
@@ -1156,11 +998,6 @@ impl<'a> ImportCtx<'a> {
                         let full_w = gw * ws_w;
                         let x_dtype = self.graph.tensors[x.0].dtype;
                         let x_quant = self.graph.tensors[x.0].quant.clone();
-                        let in_sc = match &x_quant {
-                            QuantParam::PerTensor { scale, .. } => *scale,
-                            _ => 1.0,
-                        };
-                        let ws = 1.0f32 / 127.0f32;
                         let mut m_off = 0usize;
                         for (si, (&m_i, out_raw)) in splits.iter().zip(n.output.iter()).enumerate() {
                             let out_cname = self.canonical_act(out_raw);
@@ -1174,49 +1011,19 @@ impl<'a> ImportCtx<'a> {
                                 for j in 0..m_i {
                                     w_data[j * c_in + (hi * m_dim + m_off + j)] = 127i8 as u8;
                                 }
-                                let w_tid = self.graph.add_tensor(
-                                    format!("{node_name}_s{si}_h{hi}_w"),
-                                    vec![m_i, c_in, 1, 1],
-                                    DType::Int8,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![ws; m_i],
-                                        zps: vec![0; m_i],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(w_data),
-                                );
-                                let b_tid = self.graph.add_tensor(
-                                    format!("{node_name}_s{si}_h{hi}_b"),
-                                    vec![m_i],
-                                    DType::Int32,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![in_sc * ws; m_i],
-                                        zps: vec![0; m_i],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(vec![0u8; m_i * 4]),
-                                );
-                                let fh = self.graph.add_tensor(
+                                let fh = self.graph.add_intermediate(
                                     format!("{out_cname}_full_h{hi}"),
                                     vec![1, m_i, full_h, full_w],
                                     x_dtype,
                                     out_q.clone(),
-                                    TensorRole::Intermediate,
-                                    None,
                                 );
-                                self.graph.add_node(
+                                self.graph.add_selector_conv1x1(
                                     format!("{node_name}_s{si}_h{hi}"),
-                                    GraphOp::Conv {
-                                        stride: [1, 1],
-                                        pads: [0, 0, 0, 0],
-                                        group: 1,
-                                        dilation: [1, 1],
-                                        act: ActKind::None,
-                                    },
-                                    vec![x, w_tid, b_tid],
-                                    vec![fh],
+                                    x,
+                                    fh,
+                                    m_i,
+                                    c_in,
+                                    w_data,
                                 );
                                 full_heads.push(fh);
                             }
@@ -1269,12 +1076,7 @@ impl<'a> ImportCtx<'a> {
                         let c_in = h_dim * m_dim;
                         let x_dtype = self.graph.tensors[x.0].dtype;
                         let x_quant = self.graph.tensors[x.0].quant.clone();
-                        let in_sc = match &x_quant {
-                            QuantParam::PerTensor { scale, .. } => *scale,
-                            _ => 1.0,
-                        };
                         let sp_hw = self.layout.head_spatial.get(&in0_cname).copied();
-                        let ws = 1.0f32 / 127.0f32;
                         let mut m_off = 0usize;
                         for (si, (&m_i, out_raw)) in splits.iter().zip(n.output.iter()).enumerate() {
                             let out_cname = self.canonical_act(out_raw);
@@ -1293,49 +1095,19 @@ impl<'a> ImportCtx<'a> {
                                 for j in 0..m_i {
                                     w_data[j * c_in + (hi * m_dim + m_off + j)] = 127i8 as u8;
                                 }
-                                let w_tid = self.graph.add_tensor(
-                                    format!("{node_name}_s{si}_h{hi}_w"),
-                                    vec![m_i, c_in, 1, 1],
-                                    DType::Int8,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![ws; m_i],
-                                        zps: vec![0; m_i],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(w_data),
-                                );
-                                let b_tid = self.graph.add_tensor(
-                                    format!("{node_name}_s{si}_h{hi}_b"),
-                                    vec![m_i],
-                                    DType::Int32,
-                                    QuantParam::PerChannel {
-                                        axis: 0,
-                                        scales: vec![in_sc * ws; m_i],
-                                        zps: vec![0; m_i],
-                                    },
-                                    TensorRole::Constant,
-                                    Some(vec![0u8; m_i * 4]),
-                                );
-                                let h_tid = self.graph.add_tensor(
+                                let h_tid = self.graph.add_intermediate(
                                     format!("{out_cname}_h{hi}"),
                                     head_sh,
                                     x_dtype,
                                     out_q.clone(),
-                                    TensorRole::Intermediate,
-                                    None,
                                 );
-                                self.graph.add_node(
+                                self.graph.add_selector_conv1x1(
                                     format!("{node_name}_s{si}_h{hi}"),
-                                    GraphOp::Conv {
-                                        stride: [1, 1],
-                                        pads: [0, 0, 0, 0],
-                                        group: 1,
-                                        dilation: [1, 1],
-                                        act: ActKind::None,
-                                    },
-                                    vec![x, w_tid, b_tid],
-                                    vec![h_tid],
+                                    x,
+                                    h_tid,
+                                    m_i,
+                                    c_in,
+                                    w_data,
                                 );
                                 heads.push(h_tid);
                             }
@@ -1619,29 +1391,22 @@ impl<'a> ImportCtx<'a> {
                                     } else {
                                         b_bytes.resize(c_dim * 4, 0);
                                     }
-                                    let w_tid = self.graph.add_tensor(
+                                    let w_tid = self.graph.add_weight_i8(
                                         format!("{node_name}_clsgen_s{si}_w"),
                                         vec![c_dim, 1, 1, 1],
-                                        DType::Int8,
-                                        QuantParam::PerChannel { axis: 0, scales: vec![ws; c_dim], zps: vec![0; c_dim] },
-                                        TensorRole::Constant,
-                                        Some(w_vals),
+                                        vec![ws; c_dim],
+                                        w_vals,
                                     );
-                                    let b_tid = self.graph.add_tensor(
+                                    let b_tid = self.graph.add_bias_i32(
                                         format!("{node_name}_clsgen_s{si}_b"),
-                                        vec![c_dim],
-                                        DType::Int32,
-                                        QuantParam::PerChannel { axis: 0, scales: vec![bs; c_dim], zps: vec![0; c_dim] },
-                                        TensorRole::Constant,
-                                        Some(b_bytes),
+                                        vec![bs; c_dim],
+                                        b_bytes,
                                     );
-                                    let nxt = self.graph.add_tensor(
+                                    let nxt = self.graph.add_intermediate(
                                         format!("{node_name}_clsgen_s{si}"),
                                         vec![1, c_dim, cur_h, cur_w],
                                         a_dtype,
                                         if is_last { y_quant.clone() } else { a_quant.clone() },
-                                        TensorRole::Intermediate,
-                                        None,
                                     );
                                     self.graph.add_node(
                                         format!("{node_name}_clsgen_s{si}"),
@@ -1705,17 +1470,12 @@ impl<'a> ImportCtx<'a> {
 
                     let y_dtype = self.graph.tensors[y.0].dtype;
                     let y_quant = self.graph.tensors[y.0].quant.clone();
-                    let ws = 1.0f32 / 127.0f32;
                     let mut m_off = 0usize;
                     let mut scattered = Vec::with_capacity(ins.len());
                     for (bi, (&in_tid, &(_, m_i, _))) in
                         ins.iter().zip(packed_branches.iter()).enumerate()
                     {
                         let c_in = k_dim * m_i;
-                        let in_sc = match &self.graph.tensors[in_tid.0].quant {
-                            QuantParam::PerTensor { scale, .. } => *scale,
-                            _ => 1.0,
-                        };
                         let mut w_data = vec![0u8; c_tot * c_in];
                         for ki in 0..k_dim {
                             for ji in 0..m_i {
@@ -1723,49 +1483,18 @@ impl<'a> ImportCtx<'a> {
                                     127i8 as u8;
                             }
                         }
-                        let w_tid = self.graph.add_tensor(
-                            format!("{node_name}_pcat{bi}_w"),
-                            vec![c_tot, c_in, 1, 1],
-                            DType::Int8,
-                            QuantParam::PerChannel {
-                                axis: 0,
-                                scales: vec![ws; c_tot],
-                                zps: vec![0; c_tot],
-                            },
-                            TensorRole::Constant,
-                            Some(w_data),
-                        );
-                        let b_tid = self.graph.add_tensor(
-                            format!("{node_name}_pcat{bi}_b"),
-                            vec![c_tot],
-                            DType::Int32,
-                            QuantParam::PerChannel {
-                                axis: 0,
-                                scales: vec![in_sc * ws; c_tot],
-                                zps: vec![0; c_tot],
-                            },
-                            TensorRole::Constant,
-                            Some(vec![0u8; c_tot * 4]),
-                        );
-                        let sc_out = self.graph.add_tensor(
+                        let sc_out = self.graph.add_intermediate_like(
                             format!("{node_name}_pcat{bi}_out"),
+                            y,
                             vec![1, c_tot, s_dim],
-                            y_dtype,
-                            y_quant.clone(),
-                            TensorRole::Intermediate,
-                            None,
                         );
-                        self.graph.add_node(
+                        self.graph.add_selector_conv1x1(
                             format!("{node_name}_pcat{bi}"),
-                            GraphOp::Conv {
-                                stride: [1, 1],
-                                pads: [0, 0, 0, 0],
-                                group: 1,
-                                dilation: [1, 1],
-                                act: ActKind::None,
-                            },
-                            vec![in_tid, w_tid, b_tid],
-                            vec![sc_out],
+                            in_tid,
+                            sc_out,
+                            c_tot,
+                            c_in,
+                            w_data,
                         );
                         scattered.push(sc_out);
                         m_off += m_i;

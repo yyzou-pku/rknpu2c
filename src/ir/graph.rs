@@ -356,151 +356,201 @@ impl GraphTensor {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum GraphOp {
-    Conv {
-        stride: [u32; 2],
-        pads: [u32; 4],
-        group: u32,
-        dilation: [u32; 2],
-        act: ActKind,
-    },
-    Gemm {
-        trans_b: bool,
-    },
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Max {
-        a_ch_offset: u32,
-        b_ch_offset: u32,
-    },
-    Sigmoid,
-    Relu,
-    Gelu,
-    HardSwish,
-    Tanh,
-    UnaryAct {
-        act: ActKind,
-    },
-    HardSigmoid {
-        alpha: f32,
-        beta: f32,
-    },
-    Clip {
-        min: f32,
-        max: f32,
-    },
-    LeakyRelu {
-        alpha: f32,
-    },
-    Split {
-        axis: i32,
-        splits: Vec<usize>,
-    },
-    ReduceSum {
-        axis: i32,
-    },
-    ReduceMean {
-        axis: i32,
-    },
-    ReduceMax {
-        axis: i32,
-    },
+/// Declarative ODS-style macro that generates `enum GraphOp`, its trait/metadata methods
+/// (`op_name`, `is_layout_preserving`, `is_elemwise`), and typed `Graph::emit_<op>(...)` builders
+/// with compile-time checked input/output arity — with zero proc-macro dependencies.
+macro_rules! define_graph_ops {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident $( { $( $field:ident : $fty:ty ),* $(,)? } )?
+                => $builder:ident ( $( $in_spec:tt )* ) -> $out_spec:tt
+                [ layout_preserving: $lp:expr, elemwise: $ew:expr ]
+        ),* $(,)?
+    ) => {
+        #[derive(Debug, Clone)]
+        pub enum GraphOp {
+            $(
+                $(#[$meta])*
+                $variant $( { $( $field : $fty ),* } )?,
+            )*
+        }
+
+        impl GraphOp {
+            pub fn op_name(&self) -> &'static str {
+                match self {
+                    $(
+                        Self::$variant { .. } => stringify!($variant),
+                    )*
+                }
+            }
+
+            pub fn is_layout_preserving(&self) -> bool {
+                match self {
+                    $(
+                        Self::$variant { .. } => $lp,
+                    )*
+                }
+            }
+
+            pub fn is_elemwise(&self) -> bool {
+                match self {
+                    $(
+                        Self::$variant { .. } => $ew,
+                    )*
+                }
+            }
+        }
+
+        impl Graph {
+            $(
+                define_graph_ops!(@builder $variant $( { $( $field : $fty ),* } )? => $builder ( $( $in_spec )* ) -> $out_spec);
+            )*
+        }
+    };
+
+    // Single output, fixed inputs: (a, b, ...) -> y
+    (@builder $variant:ident $( { $( $field:ident : $fty:ty ),* } )? => $builder:ident ( $( $in_arg:ident ),* ) -> $out_arg:ident) => {
+        #[allow(dead_code, clippy::too_many_arguments)]
+        pub fn $builder(
+            &mut self,
+            name: impl Into<String>,
+            $( $in_arg: TensorId, )*
+            $out_arg: TensorId,
+            $( $( $field: $fty, )* )?
+        ) -> NodeId {
+            self.add_node(
+                name.into(),
+                GraphOp::$variant $( { $( $field ),* } )?,
+                vec![ $( $in_arg ),* ],
+                vec![ $out_arg ],
+            )
+        }
+    };
+
+    // Single output, variadic inputs: ([ins]) -> y
+    (@builder $variant:ident $( { $( $field:ident : $fty:ty ),* } )? => $builder:ident ( [$in_vec:ident] ) -> $out_arg:ident) => {
+        #[allow(dead_code, clippy::too_many_arguments)]
+        pub fn $builder(
+            &mut self,
+            name: impl Into<String>,
+            $in_vec: Vec<TensorId>,
+            $out_arg: TensorId,
+            $( $( $field: $fty, )* )?
+        ) -> NodeId {
+            self.add_node(
+                name.into(),
+                GraphOp::$variant $( { $( $field ),* } )?,
+                $in_vec,
+                vec![ $out_arg ],
+            )
+        }
+    };
+
+    // Variadic outputs, fixed inputs: (x) -> [outs]
+    (@builder $variant:ident $( { $( $field:ident : $fty:ty ),* } )? => $builder:ident ( $( $in_arg:ident ),* ) -> [$out_vec:ident]) => {
+        #[allow(dead_code, clippy::too_many_arguments)]
+        pub fn $builder(
+            &mut self,
+            name: impl Into<String>,
+            $( $in_arg: TensorId, )*
+            $out_vec: Vec<TensorId>,
+            $( $( $field: $fty, )* )?
+        ) -> NodeId {
+            self.add_node(
+                name.into(),
+                GraphOp::$variant $( { $( $field ),* } )?,
+                vec![ $( $in_arg ),* ],
+                $out_vec,
+            )
+        }
+    };
+}
+
+define_graph_ops! {
+    Conv { stride: [u32; 2], pads: [u32; 4], group: u32, dilation: [u32; 2], act: ActKind }
+        => emit_conv(x, w, b) -> y [layout_preserving: false, elemwise: false],
+    Gemm { trans_b: bool }
+        => emit_gemm(x, w, b) -> y [layout_preserving: false, elemwise: false],
+    Add => emit_add(a, b) -> y [layout_preserving: true, elemwise: true],
+    Sub => emit_sub(a, b) -> y [layout_preserving: true, elemwise: true],
+    Mul => emit_mul(a, b) -> y [layout_preserving: true, elemwise: true],
+    Div => emit_div(a, b) -> y [layout_preserving: true, elemwise: true],
+    Max { a_ch_offset: u32, b_ch_offset: u32 }
+        => emit_max(a, b) -> y [layout_preserving: true, elemwise: true],
+    Sigmoid => emit_sigmoid(x) -> y [layout_preserving: true, elemwise: true],
+    Relu => emit_relu(x) -> y [layout_preserving: true, elemwise: true],
+    Gelu => emit_gelu(x) -> y [layout_preserving: true, elemwise: true],
+    HardSwish => emit_hard_swish(x) -> y [layout_preserving: true, elemwise: true],
+    Tanh => emit_tanh(x) -> y [layout_preserving: true, elemwise: true],
+    UnaryAct { act: ActKind }
+        => emit_unary_act(x) -> y [layout_preserving: true, elemwise: true],
+    HardSigmoid { alpha: f32, beta: f32 }
+        => emit_hard_sigmoid(x) -> y [layout_preserving: true, elemwise: true],
+    Clip { min: f32, max: f32 }
+        => emit_clip(x) -> y [layout_preserving: true, elemwise: true],
+    LeakyRelu { alpha: f32 }
+        => emit_leaky_relu(x) -> y [layout_preserving: true, elemwise: true],
+    Split { axis: i32, splits: Vec<usize> }
+        => emit_split(x) -> [outs] [layout_preserving: true, elemwise: false],
+    ReduceSum { axis: i32 }
+        => emit_reduce_sum(x) -> y [layout_preserving: false, elemwise: false],
+    ReduceMean { axis: i32 }
+        => emit_reduce_mean(x) -> y [layout_preserving: false, elemwise: false],
+    ReduceMax { axis: i32 }
+        => emit_reduce_max(x) -> y [layout_preserving: false, elemwise: false],
     /// Channel-axis LayerNorm: inputs = [x, gamma_const, beta_const], output = [y].
     /// Optional `var_max` carries the calibrated upper bound of `var = mean((x - mean)^2)` from the
     /// decomposed ONNX `ReduceMean(xc^2)` QDQ node so `var` INT8 quantization and `Rsqrt` LUT stay tight.
-    LayerNorm {
-        eps: f32,
-        var_max: Option<f32>,
-    },
+    LayerNorm { eps: f32, var_max: Option<f32> }
+        => emit_layer_norm(x, gamma, beta) -> y [layout_preserving: true, elemwise: false],
     /// Channel-axis L2 normalization: `y = x / sqrt(sum_c(x^2) + eps)`.
-    L2Norm,
+    L2Norm => emit_l2_norm(x) -> y [layout_preserving: true, elemwise: false],
     /// Strided channel subsampling (`out[c] = in[c * stride_c]`, e.g. PyTorch MaxPool3d channel stride).
-    ChannelSubsample {
-        stride_c: usize,
-    },
+    ChannelSubsample { stride_c: usize }
+        => emit_channel_subsample(x) -> y [layout_preserving: true, elemwise: false],
     /// Multi-head Max-Sigmoid cross-attention block (e.g. YOLO-World):
     /// inputs = [feat, guide], output = [y].
-    MaxSigmoidAttn {
-        m_heads: usize,
-        c_head: usize,
-        n_text: usize,
-        h: usize,
-        w: usize,
-    },
+    MaxSigmoidAttn { m_heads: usize, c_head: usize, n_text: usize, h: usize, w: usize }
+        => emit_max_sigmoid_attn(feat, guide) -> y [layout_preserving: false, elemwise: false],
     /// Distribution Focal Loss (DFL) head (`Split -> Softmax -> 1x1 Proj -> Concat`).
-    DflHead {
-        n_groups: usize,
-        n_bins: usize,
-        w_vals: Vec<f32>,
-        h: usize,
-        w: usize,
-    },
-    ConvTranspose {
-        stride: [u32; 2],
-        pads: [u32; 4],
-        group: u32,
-        dilation: [u32; 2],
-        act: ActKind,
-    },
-    AvgPool {
-        kernel: [u32; 2],
-        stride: [u32; 2],
-        pads: [u32; 4],
-    },
-    MaxPool {
-        kernel: [u32; 2],
-        stride: [u32; 2],
-        pads: [u32; 4],
-    },
-    GlobalAvgPool,
-    Concat {
-        axis: i32,
-    },
-    ResizeNearest {
-        scale_h: u32,
-        scale_w: u32,
-    },
+    DflHead { n_groups: usize, n_bins: usize, w_vals: Vec<f32>, h: usize, w: usize }
+        => emit_dfl_head(x) -> y [layout_preserving: false, elemwise: false],
+    ConvTranspose { stride: [u32; 2], pads: [u32; 4], group: u32, dilation: [u32; 2], act: ActKind }
+        => emit_conv_transpose(x, w, b) -> y [layout_preserving: false, elemwise: false],
+    AvgPool { kernel: [u32; 2], stride: [u32; 2], pads: [u32; 4] }
+        => emit_avg_pool(x) -> y [layout_preserving: true, elemwise: false],
+    MaxPool { kernel: [u32; 2], stride: [u32; 2], pads: [u32; 4] }
+        => emit_max_pool(x) -> y [layout_preserving: true, elemwise: false],
+    GlobalAvgPool => emit_global_avg_pool(x) -> y [layout_preserving: true, elemwise: false],
+    Concat { axis: i32 }
+        => emit_concat([ins]) -> y [layout_preserving: true, elemwise: false],
+    ResizeNearest { scale_h: u32, scale_w: u32 }
+        => emit_resize_nearest(x) -> y [layout_preserving: true, elemwise: false],
     /// Zero-copy logical view reshape (`input` -> `output` with `target_shape`).
     /// Resolved and canonicalized to 4D NCHW by `NdTo4dPass` before `CanonicalizePass`.
-    Reshape {
-        target_shape: Vec<usize>,
-    },
-    Cast {
-        to: DType,
-    },
+    Reshape { target_shape: Vec<usize> }
+        => emit_reshape(x) -> y [layout_preserving: false, elemwise: false],
+    Cast { to: DType }
+        => emit_cast(x) -> y [layout_preserving: true, elemwise: true],
     /// Softmax along normalized axis (channel axis=1 or spatial axis=2/3).
-    Softmax {
-        axis: i32,
-    },
+    Softmax { axis: i32 }
+        => emit_softmax(x) -> y [layout_preserving: true, elemwise: false],
     /// General tensor permutation (lowered to 4x4 block transpose + DPU AtomTranspose).
-    Transpose {
-        perm: Vec<usize>,
-    },
+    Transpose { perm: Vec<usize> }
+        => emit_transpose(x) -> y [layout_preserving: false, elemwise: false],
     /// Activation x Activation (or static weight) matrix multiplication.
     /// When `trans_a` is true, computes `A^T @ B` where `A` is `[1, K, M]` and `B` is `[1, K, N]`.
-    MatMul {
-        trans_a: bool,
-        trans_b: bool,
-        scale_mul: f32,
-    },
+    MatMul { trans_a: bool, trans_b: bool, scale_mul: f32 }
+        => emit_matmul(a, b) -> y [layout_preserving: false, elemwise: false],
     /// 16-channel chunk of dynamic 1x1 pointwise Conv (`X` in `[1, K, H, W]`, `W` in `[1, K, M_h, M_w]`),
     /// where `W`'s surface `wt_ch_offset/16` in Scratch arena is consumed directly as CNA weights.
-    DynamicConv1x1 {
-        in_ch_offset: u32,
-        wt_ch_offset: u32,
-        oc: usize,
-        scale_mul: f32,
-    },
+    DynamicConv1x1 { in_ch_offset: u32, wt_ch_offset: u32, oc: usize, scale_mul: f32 }
+        => emit_dynamic_conv1x1(x, w) -> y [layout_preserving: false, elemwise: false],
     /// 16-channel 4x4 stride-4 block transpose Conv reading surface(s) starting at `in_byte_offset`
     /// as `[1, 16, in_h_rows, 4]`.
-    BlockTranspose4x4 {
-        in_byte_offset: u32,
-        b_blocks: u32,
-        in_h_rows: u32,
-    },
+    BlockTranspose4x4 { in_byte_offset: u32, b_blocks: u32, in_h_rows: u32 }
+        => emit_block_transpose_4x4(x) -> y [layout_preserving: false, elemwise: false],
     /// DPU hardware atom-level transpose: swaps `[s_in surfaces, p_in pixels, 16]` -> `[p_in surfaces, s_in pixels, 16]`,
     /// writing each input branch `k` at pixel offset `dst_pix_offs[k]` within `dst_surf_atoms` per surface.
     /// Optional `src_surf_atoms` / `src_pix_offs` (empty => defaults to `p_in` / `0`) allow slicing
@@ -512,28 +562,18 @@ pub enum GraphOp {
         dst_pix_offs: Vec<u32>,
         src_surf_atoms: Vec<u32>,
         src_pix_offs: Vec<u32>,
-    },
+    } => emit_atom_transpose([ins]) -> y [layout_preserving: false, elemwise: false],
     /// PPU 1x1 2D spatial window crop from `[1, C, H, W]` -> `[1, C, h, w]` at `(y0, x0)`.
-    SpatialCrop2D {
-        y0: u32,
-        x0: u32,
-        h: u32,
-        w: u32,
-    },
+    SpatialCrop2D { y0: u32, x0: u32, h: u32, w: u32 }
+        => emit_spatial_crop_2d(x) -> y [layout_preserving: true, elemwise: false],
     /// PPU 1x1 2D spatial window scatter from `grid_h * grid_w` tiles `[1, C, tile_h, tile_w]`
     /// into `[1, C, grid_h * tile_h, grid_w * tile_w]`.
-    SpatialScatter2D {
-        grid_h: u32,
-        grid_w: u32,
-        tile_h: u32,
-        tile_w: u32,
-    },
+    SpatialScatter2D { grid_h: u32, grid_w: u32, tile_h: u32, tile_w: u32 }
+        => emit_spatial_scatter_2d([ins]) -> y [layout_preserving: true, elemwise: false],
     /// DPU spatial slice along flattened H*W atoms: extracts `len` contiguous atoms starting at
     /// `start` from each 16-channel NC1HWC2 surface (`[1, C, 1, W_in]` -> `[1, C, 1, len]`).
-    SpatialSlice {
-        start: u32,
-        len: u32,
-    },
+    SpatialSlice { start: u32, len: u32 }
+        => emit_spatial_slice(x) -> y [layout_preserving: true, elemwise: false],
 }
 
 #[derive(Debug, Clone)]
@@ -579,6 +619,206 @@ impl Graph {
             users: Vec::new(),
         });
         id
+    }
+
+    #[inline]
+    pub fn tensor_scale_zp(&self, tid: TensorId) -> (f32, i32) {
+        match self.tensors[tid.0].quant {
+            QuantParam::PerTensor { scale, zp } => (scale, zp),
+            _ => (1.0, 0),
+        }
+    }
+
+    #[inline]
+    pub fn tensor_scale(&self, tid: TensorId) -> f32 {
+        self.tensor_scale_zp(tid).0
+    }
+
+    pub fn add_intermediate(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        dtype: DType,
+        quant: QuantParam,
+    ) -> TensorId {
+        self.add_tensor(name.into(), shape, dtype, quant, TensorRole::Intermediate, None)
+    }
+
+    pub fn add_intermediate_like(
+        &mut self,
+        name: impl Into<String>,
+        like: TensorId,
+        shape: Vec<usize>,
+    ) -> TensorId {
+        let dtype = self.tensors[like.0].dtype;
+        let quant = self.tensors[like.0].quant.clone();
+        self.add_intermediate(name, shape, dtype, quant)
+    }
+
+    pub fn add_weight_i8(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        scales: Vec<f32>,
+        data: Vec<u8>,
+    ) -> TensorId {
+        let oc = scales.len();
+        self.add_tensor(
+            name.into(),
+            shape,
+            DType::Int8,
+            QuantParam::PerChannel {
+                axis: 0,
+                scales,
+                zps: vec![0; oc],
+            },
+            TensorRole::Constant,
+            Some(data),
+        )
+    }
+
+    pub fn add_zero_bias(
+        &mut self,
+        name: impl Into<String>,
+        in_scale: f32,
+        w_scales: &[f32],
+    ) -> TensorId {
+        let oc = w_scales.len();
+        self.add_bias_i32(
+            name,
+            w_scales.iter().map(|&s| s * in_scale).collect(),
+            vec![0u8; oc * 4],
+        )
+    }
+
+    pub fn add_bias_i32(
+        &mut self,
+        name: impl Into<String>,
+        scales: Vec<f32>,
+        data: Vec<u8>,
+    ) -> TensorId {
+        let oc = scales.len();
+        self.add_tensor(
+            name.into(),
+            vec![oc],
+            DType::Int32,
+            QuantParam::PerChannel {
+                axis: 0,
+                scales,
+                zps: vec![0; oc],
+            },
+            TensorRole::Constant,
+            Some(data),
+        )
+    }
+
+    pub fn add_const_f32(&mut self, name: impl Into<String>, vals: &[f32]) -> TensorId {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_tensor(
+            name.into(),
+            vec![vals.len()],
+            DType::Fp32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(bytes),
+        )
+    }
+
+    pub fn add_const_i8_per_tensor(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        scale: f32,
+        zp: i32,
+        data: Vec<u8>,
+    ) -> TensorId {
+        self.add_tensor(
+            name.into(),
+            shape,
+            DType::Int8,
+            QuantParam::PerTensor { scale, zp },
+            TensorRole::Constant,
+            Some(data),
+        )
+    }
+
+    pub fn add_conv1x1(
+        &mut self,
+        name: impl Into<String>,
+        x: TensorId,
+        w: TensorId,
+        b: TensorId,
+        y: TensorId,
+        group: u32,
+        act: ActKind,
+    ) -> NodeId {
+        self.add_node(
+            name.into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                group,
+                dilation: [1, 1],
+                act,
+            },
+            vec![x, w, b],
+            vec![y],
+        )
+    }
+
+    /// Emit a 1x1 channel-routing Conv with uniform `1/127` weight scale and zero bias.
+    pub fn add_selector_conv1x1(
+        &mut self,
+        name: impl Into<String>,
+        x: TensorId,
+        y: TensorId,
+        c_out: usize,
+        c_in: usize,
+        w_data: Vec<u8>,
+    ) -> NodeId {
+        let name = name.into();
+        let ws = 1.0f32 / 127.0f32;
+        let in_sc = self.tensor_scale(x);
+        let w_scales = vec![ws; c_out];
+        let w_tid = self.add_weight_i8(format!("{name}_w"), vec![c_out, c_in, 1, 1], w_scales.clone(), w_data);
+        let b_tid = self.add_zero_bias(format!("{name}_b"), in_sc, &w_scales);
+        self.add_conv1x1(name, x, w_tid, b_tid, y, 1, ActKind::None)
+    }
+
+    /// Build a per-channel affine 1x1 depthwise Conv: `y[c] = w_f[c] * x[c] + b_f[c]`.
+    pub fn add_affine_dwconv1x1(
+        &mut self,
+        name: impl Into<String>,
+        x: TensorId,
+        y: TensorId,
+        w_f: &[f32],
+        b_f: &[f32],
+    ) -> NodeId {
+        let name = name.into();
+        let c = w_f.len();
+        let in_sc = self.tensor_scale(x);
+        let mut w_q = Vec::with_capacity(c);
+        let mut w_scales = Vec::with_capacity(c);
+        let mut b_scales = Vec::with_capacity(c);
+        let mut b_bytes = Vec::with_capacity(c * 4);
+        for ch in 0..c {
+            let wf = w_f[ch];
+            let bf = b_f.get(ch).copied().unwrap_or(0.0);
+            let ws = (wf.abs() / 127.0).max(1e-8);
+            let wq = (wf / ws).round().clamp(-127.0, 127.0) as i8 as u8;
+            let bs = (in_sc * ws).max(1e-12);
+            let bq = ((bf as f64) / (bs as f64)).round() as i32;
+            w_q.push(wq);
+            w_scales.push(ws);
+            b_scales.push(bs);
+            b_bytes.extend_from_slice(&bq.to_le_bytes());
+        }
+        let w_tid = self.add_weight_i8(format!("{name}_w"), vec![c, 1, 1, 1], w_scales, w_q);
+        let b_tid = self.add_bias_i32(format!("{name}_b"), b_scales, b_bytes);
+        self.add_conv1x1(name, x, w_tid, b_tid, y, c as u32, ActKind::None)
     }
 
     pub fn add_node(
@@ -854,5 +1094,23 @@ mod tests {
         let mut visited = Vec::new();
         g.walk(|id, _| visited.push(id));
         assert_eq!(visited, vec![n1]);
+    }
+
+    #[test]
+    fn define_graph_ops_builders_and_metadata() {
+        let mut g = Graph::default();
+        let x = g.add_intermediate("x", vec![1, 16, 4, 4], DType::Int8, QuantParam::None);
+        let y = g.add_intermediate("y", vec![1, 16, 4, 4], DType::Int8, QuantParam::None);
+        let z = g.add_intermediate("z", vec![1, 16, 4, 4], DType::Int8, QuantParam::None);
+
+        let n_relu = g.emit_relu("r0", x, y);
+        let n_add = g.emit_add("a0", x, y, z);
+
+        assert_eq!(g.node(n_relu).op.op_name(), "Relu");
+        assert!(g.node(n_relu).op.is_elemwise());
+        assert!(g.node(n_relu).op.is_layout_preserving());
+        assert_eq!(g.node(n_add).op.op_name(), "Add");
+        assert_eq!(g.node(n_add).inputs, vec![x, y]);
+        assert_eq!(g.node(n_add).outputs, vec![z]);
     }
 }
