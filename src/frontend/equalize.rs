@@ -7,7 +7,7 @@
 //!    [MatMul/Conv]+` (e.g. Transformer LayerNorm -> Q/K/V or FFN) and linear `Conv -> Conv` pairs.
 
 use crate::frontend::onnx::proto;
-use crate::frontend::onnx_ir::{OnnxGraph, OpId};
+use crate::ir::onnx::{OnnxGraph, OpId};
 use std::collections::HashMap;
 
 /// Data-free Cross-Layer Weight Equalization (CLE) on FP32 `OnnxGraph`.

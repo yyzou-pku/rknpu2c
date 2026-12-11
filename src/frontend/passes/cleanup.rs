@@ -1,13 +1,13 @@
 //! Cleanup pass: Identity/Dropout removal, Constant->Initializer, +/-inf clamping, opset-9 upgrade.
 
 use crate::frontend::onnx::proto;
-use crate::frontend::onnx_ir::OnnxGraph;
+use crate::ir::onnx::OnnxGraph;
 use super::OnnxPass;
 
 // ---------------------------------------------------------------------------
 // Pass 1: CleanupPass (Identity/Dropout, Constant->Init, +/-inf clamp, legacy Upsample)
 // ---------------------------------------------------------------------------
-fn constant_op_to_proto(op: &crate::frontend::onnx_ir::OnnxOp, out_name: String) -> Option<proto::TensorProto> {
+fn constant_op_to_proto(op: &crate::ir::onnx::OnnxOp, out_name: String) -> Option<proto::TensorProto> {
     for a in &op.attrs {
         match a.name() {
             "value" => {

@@ -1,6 +1,6 @@
 //! Pad fusion pass: absorb constant-zero 4D `Pad` into downstream `Conv` / `-inf Pad` into `MaxPool`.
 
-use crate::frontend::onnx_ir::OnnxGraph;
+use crate::ir::onnx::OnnxGraph;
 use super::OnnxPass;
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 //! General compile-time constant folding pass (`ConstantFoldPass`).
 
-use crate::frontend::onnx_ir::OnnxGraph;
+use crate::ir::onnx::OnnxGraph;
 use super::OnnxPass;
 
 // ---------------------------------------------------------------------------

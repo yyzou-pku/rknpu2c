@@ -1,14 +1,14 @@
 //! Layout optimization passes: `TransposeMeshPass`, `LayoutSimplifyPass`, and dead-code elimination.
 
 use crate::frontend::onnx::proto;
-use crate::frontend::onnx_ir::{OnnxGraph, ValueId};
+use crate::ir::onnx::{OnnxGraph, ValueId};
 use std::collections::HashSet;
 use super::OnnxPass;
 
 // ---------------------------------------------------------------------------
 // Pass 5: TransposeMeshPass (push Transpose across layout-invariant chains & Concat)
 // ---------------------------------------------------------------------------
-fn is_layout_invariant_op(g: &OnnxGraph, oid: crate::frontend::onnx_ir::OpId, cur_vid: ValueId) -> bool {
+fn is_layout_invariant_op(g: &OnnxGraph, oid: crate::ir::onnx::OpId, cur_vid: ValueId) -> bool {
     let op = g.op(oid);
     match op.op_type.as_str() {
         "Relu" | "Sigmoid" | "Tanh" | "LeakyRelu" | "Silu" | "HardSigmoid" | "HardSwish"
@@ -66,7 +66,7 @@ impl OnnxPass for TransposeMeshPass {
             let mut cur_u = first_u;
             let mut cur_v = g.op(cur_u).outputs[0];
             let mut steps = 0usize;
-            let mut target_tp: Option<crate::frontend::onnx_ir::OpId> = None;
+            let mut target_tp: Option<crate::ir::onnx::OpId> = None;
             while steps < 16 {
                 let Some(next_u) = g.single_user(cur_v) else {
                     break;
@@ -184,8 +184,8 @@ impl OnnxPass for TransposeMeshPass {
             }
 
             // Insert the factored Transpose immediately after `oid` to preserve topological order.
-            let new_tp = crate::frontend::onnx_ir::OnnxOp {
-                id: crate::frontend::onnx_ir::OpId(0),
+            let new_tp = crate::ir::onnx::OnnxOp {
+                id: crate::ir::onnx::OpId(0),
                 name: format!("{}_factored_tp", g.op(oid).name),
                 op_type: "Transpose".to_string(),
                 domain: String::new(),
@@ -203,7 +203,7 @@ impl OnnxPass for TransposeMeshPass {
             // Re-index OpIds after insertion and break out of this pass (fixed-point loop will
             // re-run cleanly with rebuilt use-def).
             for (idx, op) in g.ops.iter_mut().enumerate() {
-                op.id = crate::frontend::onnx_ir::OpId(idx);
+                op.id = crate::ir::onnx::OpId(idx);
             }
             return true;
         }

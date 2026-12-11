@@ -2,7 +2,7 @@
 
 use crate::backend::task_split::split_tasks_f3;
 use crate::ir::schedule::ScheduledProgram;
-use crate::pass::SchedulePass;
+use crate::backend::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 

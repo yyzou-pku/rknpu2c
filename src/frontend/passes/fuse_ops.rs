@@ -4,7 +4,7 @@
 //! the exact same macro-op boundaries (no fake intermediate QDQ nodes inside fused ops).
 
 use crate::frontend::onnx::proto;
-use crate::frontend::onnx_ir::{OnnxGraph, OpId, ValueId};
+use crate::ir::onnx::{OnnxGraph, OpId, ValueId};
 
 use super::OnnxPass;
 

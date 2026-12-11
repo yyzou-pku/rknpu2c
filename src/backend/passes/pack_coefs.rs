@@ -8,7 +8,7 @@ use crate::ir::graph::QuantParam;
 use crate::ir::schedule::{
     tensor_scale_zp, ConvDesc, ScheduledOpKind, ScheduledProgram, TensorIoMeta,
 };
-use crate::pass::SchedulePass;
+use crate::backend::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::{Context, Result};
 

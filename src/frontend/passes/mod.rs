@@ -17,7 +17,7 @@ pub mod layout;
 pub mod pad_fusion;
 
 use crate::frontend::onnx::proto;
-use crate::frontend::onnx_ir::OnnxGraph;
+use crate::ir::onnx::OnnxGraph;
 use anyhow::{anyhow, Result};
 
 pub use cleanup::CleanupPass;

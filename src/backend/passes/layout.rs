@@ -3,7 +3,7 @@
 
 use crate::ir::engine::{EngineGraph, MemoryDomain, SurfaceLayout};
 use crate::ir::graph::DType;
-use crate::pass::EnginePass;
+use crate::backend::passes::EnginePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 

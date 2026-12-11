@@ -1,12 +1,12 @@
 //! Elementwise algebraic simplification, activation collapse, Concat flattening, and parallel Conv merge.
 
-use crate::frontend::onnx_ir::{OnnxGraph, ValueId};
+use crate::ir::onnx::{OnnxGraph, ValueId};
 use super::OnnxPass;
 
 // ---------------------------------------------------------------------------
 // Pass 3: ElemwiseSimplifyPass (algebraic identities, Relu/Clip, Concat, parallel Conv)
 // ---------------------------------------------------------------------------
-fn conv_merge_key(g: &OnnxGraph, oid: crate::frontend::onnx_ir::OpId) -> Option<(ValueId, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, String)> {
+fn conv_merge_key(g: &OnnxGraph, oid: crate::ir::onnx::OpId) -> Option<(ValueId, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, String)> {
     let op = g.op(oid);
     if op.dead || op.op_type != "Conv" || op.inputs.len() < 2 {
         return None;

@@ -1,7 +1,7 @@
 //! Conv/MatMul affine folding (`ConvAffineFoldPass`) and standalone BN lowering (`StandaloneBnLowerPass`).
 
 use crate::frontend::onnx::proto;
-use crate::frontend::onnx_ir::{OnnxGraph, ValueId};
+use crate::ir::onnx::{OnnxGraph, ValueId};
 use super::OnnxPass;
 
 // ---------------------------------------------------------------------------
