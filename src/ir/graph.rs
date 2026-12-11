@@ -71,6 +71,9 @@ impl ValueRange {
 pub struct QuantMeta {
     pub calib_range: Option<ValueRange>,
     pub observed_range: Option<ValueRange>,
+    /// Pre-activation value range for fused `Conv/ConvTranspose + Act` outputs (used by LUT lowering
+    /// to derive input table bounds without hardcoding `x_max` inside `ActKind`).
+    pub pre_act_range: Option<ValueRange>,
     pub symmetric: bool,
     pub locked: bool,
 }
@@ -115,20 +118,23 @@ pub enum ActKind {
     LeakyRelu { alpha_bits: u32 },
     /// Exponential for Softmax: exp(min(x, 0)) over [-12, 0] -> [0, 1].
     Exp,
-    /// Reciprocal for Softmax normalization: 1 / max(x * factor, 1) over [0, x_max] -> [0, 1].
-    Recip { x_max_bits: u32, factor_bits: u32 },
-    /// Inverse square root for LayerNorm: 1 / sqrt(max(x, 0) + eps) over [0, x_max] -> [0, y_max].
-    Rsqrt { x_max_bits: u32, y_max_bits: u32, eps_bits: u32 },
-    /// High-range square excess `max(x^2 - thresh, 0)` LUT for split-range LayerNorm variance.
-    SquareExcess { x_max_bits: u32, thresh_bits: u32, y_max_bits: u32 },
+    /// Reciprocal for Softmax normalization: 1 / max(x * factor, 1).
+    /// Input/output LUT bounds are derived from `GraphTensor.qmeta`.
+    Recip { factor_bits: u32 },
+    /// Inverse square root for LayerNorm: 1 / sqrt(max(x, 0) + eps).
+    /// Input/output LUT bounds are derived from `GraphTensor.qmeta`.
+    Rsqrt { eps_bits: u32 },
+    /// High-range square excess `max(x^2 - thresh, 0)` for split-range LayerNorm variance.
+    /// Input/output LUT bounds are derived from `GraphTensor.qmeta`.
+    SquareExcess { thresh_bits: u32 },
     /// Hyperbolic tangent over [-5, 5] -> [-1, 1].
     Tanh,
-    /// General positive reciprocal: min(1 / max(x, 1/y_max), y_max) over [0, x_max] -> [0, y_max].
-    Inv { x_max_bits: u32, y_max_bits: u32 },
-    /// Square root: sqrt(max(x, 0)) over [0, x_max] -> [0, y_max].
-    Sqrt { x_max_bits: u32, y_max_bits: u32 },
-    /// Natural logarithm: ln(max(x, 1e-4)) clamped to [-y_max, +y_max] over [0, x_max].
-    Log { x_max_bits: u32, y_max_bits: u32 },
+    /// General positive reciprocal: 1 / x (clamped by output tensor range at LUT lowering).
+    Inv,
+    /// Square root: sqrt(max(x, 0)).
+    Sqrt,
+    /// Natural logarithm: ln(max(x, 1e-4)).
+    Log,
 }
 
 fn erf_approx(x: f64) -> f64 {
@@ -169,56 +175,28 @@ impl ActKind {
     }
 
     #[inline]
-    pub fn recip(x_max: f32, factor: f32) -> Self {
+    pub fn recip(factor: f32) -> Self {
         Self::Recip {
-            x_max_bits: x_max.to_bits(),
             factor_bits: factor.to_bits(),
         }
     }
 
     #[inline]
-    pub fn rsqrt(x_max: f32, y_max: f32, eps: f32) -> Self {
+    pub fn rsqrt(eps: f32) -> Self {
         Self::Rsqrt {
-            x_max_bits: x_max.to_bits(),
-            y_max_bits: y_max.to_bits(),
             eps_bits: eps.to_bits(),
         }
     }
 
     #[inline]
-    pub fn square_excess(x_max: f32, thresh: f32, y_max: f32) -> Self {
+    pub fn square_excess(thresh: f32) -> Self {
         Self::SquareExcess {
-            x_max_bits: x_max.to_bits(),
             thresh_bits: thresh.to_bits(),
-            y_max_bits: y_max.to_bits(),
         }
     }
 
-    #[inline]
-    pub fn inv(x_max: f32, y_max: f32) -> Self {
-        Self::Inv {
-            x_max_bits: x_max.to_bits(),
-            y_max_bits: y_max.to_bits(),
-        }
-    }
-
-    #[inline]
-    pub fn sqrt(x_max: f32, y_max: f32) -> Self {
-        Self::Sqrt {
-            x_max_bits: x_max.to_bits(),
-            y_max_bits: y_max.to_bits(),
-        }
-    }
-
-    #[inline]
-    pub fn log(x_max: f32, y_max: f32) -> Self {
-        Self::Log {
-            x_max_bits: x_max.to_bits(),
-            y_max_bits: y_max.to_bits(),
-        }
-    }
-
-    pub fn eval(self, x: f64) -> f64 {
+    pub fn eval_clamped(self, x: f64, y_max: f64) -> f64 {
+        let ym = y_max.max(1e-6);
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
             ActKind::Gelu => 0.5 * x * (1.0 + erf_approx(x / std::f64::consts::SQRT_2)),
@@ -245,52 +223,42 @@ impl ActKind {
                     x.exp()
                 }
             }
-            ActKind::Recip {
-                x_max_bits: _,
-                factor_bits,
-            } => {
+            ActKind::Recip { factor_bits } => {
                 let f = f32::from_bits(factor_bits) as f64;
                 1.0 / (x * f).max(1.0)
             }
-            ActKind::Rsqrt {
-                y_max_bits,
-                eps_bits,
-                ..
-            } => {
-                let ym = f32::from_bits(y_max_bits) as f64;
+            ActKind::Rsqrt { eps_bits } => {
                 let eps = (f32::from_bits(eps_bits) as f64).max(1e-12);
                 (1.0 / (x.max(0.0) + eps).sqrt()).min(ym)
             }
-            ActKind::SquareExcess {
-                thresh_bits,
-                y_max_bits,
-                ..
-            } => {
+            ActKind::SquareExcess { thresh_bits } => {
                 let th = f32::from_bits(thresh_bits) as f64;
-                let ym = f32::from_bits(y_max_bits) as f64;
                 (x * x - th).max(0.0).min(ym)
             }
             ActKind::Tanh => x.tanh(),
-            ActKind::Inv { y_max_bits, .. } => {
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
-                (1.0 / x.max(1.0 / ym)).min(ym)
-            }
-            ActKind::Sqrt { y_max_bits, .. } => {
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
-                x.max(0.0).sqrt().min(ym)
-            }
-            ActKind::Log { y_max_bits, .. } => {
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
-                x.max(1e-4).ln().clamp(-ym, ym)
-            }
+            ActKind::Inv => (1.0 / x.max(1.0 / ym)).min(ym),
+            ActKind::Sqrt => x.max(0.0).sqrt().min(ym),
+            ActKind::Log => x.max(1e-4).ln().clamp(-ym, ym),
             ActKind::Relu => x.max(0.0),
             ActKind::None => x,
         }
     }
 
+    pub fn eval(self, x: f64) -> f64 {
+        self.eval_clamped(x, 1e6)
+    }
+
     /// Returns `(x_max, y_max, slope_pos, slope_neg)` for activations lowered to DPU EW LUT.
-    /// `slope_pos` / `slope_neg` are asymptotic real-valued slopes f'(+x_max) / f'(-x_max).
-    pub fn lut_domain(self) -> Option<(f64, f64, f64, f64)> {
+    /// Bounded/asymptotic ops (`Silu`/`Gelu`/`Sigmoid`/`Tanh`/`Exp`/...) use canonical domains so
+    /// all layers share a single hardware `LutInit`; unbounded math ops (`Recip`/`Rsqrt`/
+    /// `SquareExcess`/`Inv`/`Sqrt`/`Log`) derive `(x_max, y_max)` from tensor `ValueRange`s.
+    pub fn lut_domain_for(
+        self,
+        in_range: Option<ValueRange>,
+        out_range: Option<ValueRange>,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let in_abs = in_range.map(|r| r.abs_max() as f64).unwrap_or(1.0).max(1e-6);
+        let out_abs = out_range.map(|r| r.abs_max() as f64).unwrap_or(1.0).max(1e-6);
         match self {
             ActKind::Silu => Some((5.80, self.eval(5.80), 1.0, 0.0)),
             ActKind::Gelu => Some((3.50, self.eval(3.50), 1.0, 0.0)),
@@ -315,45 +283,11 @@ impl ActKind {
                 Some((8.0, 8.0, 1.0, a))
             }
             ActKind::Exp => Some((12.0, 1.0, 0.0, 0.0)),
-            ActKind::Recip { x_max_bits, .. } => {
-                let xm = (f32::from_bits(x_max_bits) as f64).max(1.0);
-                Some((xm, 1.0, 0.0, 0.0))
-            }
-            ActKind::Rsqrt {
-                x_max_bits,
-                y_max_bits,
-                ..
-            } => {
-                let xm = (f32::from_bits(x_max_bits) as f64).max(1e-6);
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
-                Some((xm, ym, 0.0, 0.0))
-            }
-            ActKind::SquareExcess {
-                x_max_bits,
-                y_max_bits,
-                ..
-            } => {
-                let xm = (f32::from_bits(x_max_bits) as f64).max(1e-6);
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
-                Some((xm, ym, 0.0, 0.0))
-            }
+            ActKind::Recip { .. } => Some((in_abs.max(1.0), 1.0, 0.0, 0.0)),
+            ActKind::Rsqrt { .. } => Some((in_abs, out_abs, 0.0, 0.0)),
+            ActKind::SquareExcess { .. } => Some((in_abs, out_abs, 0.0, 0.0)),
             ActKind::Tanh => Some((5.0, 1.0, 0.0, 0.0)),
-            ActKind::Inv {
-                x_max_bits,
-                y_max_bits,
-            }
-            | ActKind::Sqrt {
-                x_max_bits,
-                y_max_bits,
-            }
-            | ActKind::Log {
-                x_max_bits,
-                y_max_bits,
-            } => {
-                let xm = (f32::from_bits(x_max_bits) as f64).max(1e-6);
-                let ym = (f32::from_bits(y_max_bits) as f64).max(1e-6);
-                Some((xm, ym, 0.0, 0.0))
-            }
+            ActKind::Inv | ActKind::Sqrt | ActKind::Log => Some((in_abs, out_abs, 0.0, 0.0)),
             ActKind::None | ActKind::Relu => None,
         }
     }

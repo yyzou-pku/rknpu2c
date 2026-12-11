@@ -1391,6 +1391,10 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     None,
                 )
             };
+            graph.tensors[valid_out.0].qmeta.pre_act_range =
+                Some(ValueRange::new(0.0, mel_max));
+            graph.tensors[valid_out.0].qmeta.calib_range =
+                Some(ValueRange::new(-log_y_max, log_y_max));
             graph.add_node(
                 "stft_mel_log".to_string(),
                 GraphOp::Conv {
@@ -1398,7 +1402,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     pads: [0, 0, 0, 0],
                     group: 1,
                     dilation: [1, 1],
-                    act: ActKind::log(mel_max, log_y_max),
+                    act: ActKind::Log,
                 },
                 vec![mag_tid, mel_w, mel_b],
                 vec![valid_out],
@@ -1550,6 +1554,10 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 TensorRole::Intermediate,
                 None,
             );
+            graph.tensors[inv_tid.0].qmeta.pre_act_range =
+                Some(ValueRange::new(0.0, sum_max));
+            graph.tensors[inv_tid.0].qmeta.calib_range =
+                Some(ValueRange::new(0.0, inv_max));
             graph.add_node(
                 format!("{node_name}_rsqrt"),
                 GraphOp::Conv {
@@ -1557,7 +1565,7 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                     pads: [0, 0, 0, 0],
                     group: 1,
                     dilation: [1, 1],
-                    act: ActKind::rsqrt(sum_max, inv_max, 1e-12),
+                    act: ActKind::rsqrt(1e-12),
                 },
                 vec![sq_tid, w_tid, b_tid],
                 vec![inv_tid],

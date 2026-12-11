@@ -271,6 +271,10 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Intermediate,
                                 None,
                             );
+                            graph.tensors[sq_hi_tid.0].qmeta.pre_act_range =
+                                Some(crate::ir::graph::ValueRange::new(-xc_max, xc_max));
+                            graph.tensors[sq_hi_tid.0].qmeta.calib_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, sq_max));
                             new_nodes.push(GraphNode {
                                 id: NodeId(new_nodes.len()),
                                 name: format!("{}_ln_sq_hi", n.name),
@@ -279,7 +283,7 @@ impl GraphPass for CanonicalizePass {
                                     pads: [0, 0, 0, 0],
                                     group: c_dim as u32,
                                     dilation: [1, 1],
-                                    act: ActKind::square_excess(xc_max, thresh, sq_max),
+                                    act: ActKind::square_excess(thresh),
                                 },
                                 inputs: vec![xc_tid, hi_w_tid, hi_b_tid],
                                 outputs: vec![sq_hi_tid],
@@ -381,6 +385,10 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Constant,
                                 Some(vec![0u8; 4]),
                             );
+                            graph.tensors[inv_tid.0].qmeta.pre_act_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, rsqrt_x_max));
+                            graph.tensors[inv_tid.0].qmeta.calib_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, rsqrt_y_max));
                             new_nodes.push(GraphNode {
                                 id: NodeId(new_nodes.len()),
                                 name: format!("{}_ln_inv", n.name),
@@ -389,7 +397,7 @@ impl GraphPass for CanonicalizePass {
                                     pads: [0, 0, 0, 0],
                                     group: 1,
                                     dilation: [1, 1],
-                                    act: ActKind::rsqrt(rsqrt_x_max, rsqrt_y_max, eps),
+                                    act: ActKind::rsqrt(eps),
                                 },
                                 inputs: vec![var_tid, rs_w_tid, rs_b_tid],
                                 outputs: vec![inv_tid],
@@ -438,6 +446,10 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Constant,
                                 Some(vec![0u8; 4]),
                             );
+                            graph.tensors[inv_tid.0].qmeta.pre_act_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, rsqrt_x_max));
+                            graph.tensors[inv_tid.0].qmeta.calib_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, rsqrt_y_max));
                             new_nodes.push(GraphNode {
                                 id: NodeId(new_nodes.len()),
                                 name: format!("{}_ln_inv", n.name),
@@ -446,7 +458,7 @@ impl GraphPass for CanonicalizePass {
                                     pads: [0, 0, 0, 0],
                                     group: 1,
                                     dilation: [1, 1],
-                                    act: ActKind::rsqrt(rsqrt_x_max, rsqrt_y_max, eps),
+                                    act: ActKind::rsqrt(eps),
                                 },
                                 inputs: vec![sq_tid, vw_tid, vb_tid],
                                 outputs: vec![inv_tid],
@@ -851,6 +863,10 @@ impl GraphPass for CanonicalizePass {
                                 TensorRole::Intermediate,
                                 None,
                             );
+                            graph.tensors[inv_tid.0].qmeta.pre_act_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, c_dim as f32));
+                            graph.tensors[inv_tid.0].qmeta.calib_range =
+                                Some(crate::ir::graph::ValueRange::new(0.0, 1.0));
                             sm_inv.push(GraphNode {
                                 id: NodeId(0),
                                 name: format!("{}_sm_inv", n.name),
@@ -859,7 +875,7 @@ impl GraphPass for CanonicalizePass {
                                     pads: [0, 0, 0, 0],
                                     group: 1,
                                     dilation: [1, 1],
-                                    act: ActKind::recip(c_dim as f32, 1.0),
+                                    act: ActKind::recip(1.0),
                                 },
                                 inputs: vec![e_tid, sw_tid, sb_tid],
                                 outputs: vec![inv_tid],
@@ -1036,6 +1052,10 @@ impl GraphPass for CanonicalizePass {
                                         TensorRole::Constant,
                                         Some(vec![0u8; c_dim * 4]),
                                     );
+                                    graph.tensors[next_s.0].qmeta.pre_act_range =
+                                        Some(crate::ir::graph::ValueRange::new(0.0, 1.0));
+                                    graph.tensors[next_s.0].qmeta.calib_range =
+                                        Some(crate::ir::graph::ValueRange::new(0.0, 1.0));
                                     new_nodes.push(GraphNode {
                                         id: NodeId(new_nodes.len()),
                                         name: format!("{}_sm_inv", n.name),
@@ -1044,7 +1064,7 @@ impl GraphPass for CanonicalizePass {
                                             pads: [0, 0, 0, 0],
                                             group: c_dim as u32,
                                             dilation: [1, 1],
-                                            act: ActKind::recip(1.0, s_tot as f32),
+                                            act: ActKind::recip(s_tot as f32),
                                         },
                                         inputs: vec![cur_s, aw_tid, ab_tid],
                                         outputs: vec![next_s],
@@ -2757,6 +2777,10 @@ impl GraphPass for CanonicalizePass {
                         TensorRole::Intermediate,
                         None,
                     );
+                    graph.tensors[inv_tid.0].qmeta.pre_act_range =
+                        Some(crate::ir::graph::ValueRange::new(0.0, b_max));
+                    graph.tensors[inv_tid.0].qmeta.calib_range =
+                        Some(crate::ir::graph::ValueRange::new(0.0, y_max));
                     new_nodes.push(GraphNode {
                         id: NodeId(new_nodes.len()),
                         name: format!("{}_inv", n.name),
@@ -2765,7 +2789,7 @@ impl GraphPass for CanonicalizePass {
                             pads: [0, 0, 0, 0],
                             group: c_b as u32,
                             dilation: [1, 1],
-                            act: ActKind::inv(b_max, y_max),
+                            act: ActKind::Inv,
                         },
                         inputs: vec![b_tid, w_tid, b_zero],
                         outputs: vec![inv_tid],

@@ -319,7 +319,12 @@ impl GraphPass for ActivationFusionPass {
                 };
 
                 if let Some(new_act) = fused_act {
+                    let mid_tid = graph.node(nid).outputs[0];
+                    let mid_range = graph.tensors[mid_tid.0].effective_range();
                     let act_out = graph.node(uid).outputs[0];
+                    if graph.tensors[act_out.0].qmeta.pre_act_range.is_none() {
+                        graph.tensors[act_out.0].qmeta.pre_act_range = mid_range;
+                    }
                     match &mut graph.node_mut(nid).op {
                         GraphOp::Conv { act, .. } | GraphOp::ConvTranspose { act, .. } => {
                             *act = new_act;

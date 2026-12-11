@@ -234,7 +234,12 @@ pub fn lower_graph_to_engine(
                 } else {
                     *act
                 };
-                let conv_lut_id = LutSpec::from_act(final_act).map(|spec| {
+                let x_range = graph.tensors[y_tid.0]
+                    .qmeta
+                    .pre_act_range
+                    .or_else(|| graph.tensors[n.inputs[0].0].effective_range());
+                let y_range = graph.tensors[y_tid.0].effective_range();
+                let conv_lut_id = LutSpec::from_act_with_ranges(final_act, x_range, y_range).map(|spec| {
                     let lid = eg.intern_lut(spec);
                     let lut_eid = EngineNodeId(eg.nodes.len());
                     eg.nodes.push(EngineNode {
@@ -620,7 +625,12 @@ pub fn lower_graph_to_engine(
                 let w_sid = tid_to_sid[&n.inputs[1]];
                 let b_sid = tid_to_sid[&n.inputs[2]];
                 let y_sid = tid_to_sid[&n.outputs[0]];
-                let deconv_lut_id = LutSpec::from_act(*act).map(|spec| {
+                let x_range = graph.tensors[n.outputs[0].0]
+                    .qmeta
+                    .pre_act_range
+                    .or_else(|| graph.tensors[n.inputs[0].0].effective_range());
+                let y_range = graph.tensors[n.outputs[0].0].effective_range();
+                let deconv_lut_id = LutSpec::from_act_with_ranges(*act, x_range, y_range).map(|spec| {
                     let lid = eg.intern_lut(spec);
                     let lut_eid = EngineNodeId(eg.nodes.len());
                     eg.nodes.push(EngineNode {

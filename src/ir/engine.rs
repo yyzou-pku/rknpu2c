@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Level 2 IR (Mid-Level Engine IR): Hardware-aware NPU execution graph.
 
-use crate::ir::graph::{ActKind, DType, QuantParam};
+use crate::ir::graph::{ActKind, DType, QuantParam, ValueRange};
 use crate::target::TargetSpec;
 use anyhow::{bail, Result};
 use std::fmt::Write;
@@ -42,20 +42,28 @@ impl LutSpec {
     }
 
     /// Derive complete RV1126B/RK3576 DPU EW LUT tables and overflow/underflow extrapolation
-    /// parameters analytically from an ActKind's mathematical definition.
+    /// parameters analytically from an ActKind's mathematical definition and tensor ranges.
     pub fn from_act(act: ActKind) -> Option<Self> {
-        let (x_max, y_max, slope_pos, slope_neg) = act.lut_domain()?;
+        Self::from_act_with_ranges(act, None, None)
+    }
+
+    pub fn from_act_with_ranges(
+        act: ActKind,
+        in_range: Option<ValueRange>,
+        out_range: Option<ValueRange>,
+    ) -> Option<Self> {
+        let (x_max, y_max, slope_pos, slope_neg) = act.lut_domain_for(in_range, out_range)?;
         let s_in = 16384.0f64 / x_max;
         let s_out = 32767.0f64 / y_max;
         let mut le_table = [0i16; 513];
         let mut lo_table = [0i16; 513];
         for i in 0..=512 {
             let xr_le = (-16384.0 + (i as f64) * 32.0) / s_in;
-            let v_le = (s_out * act.eval(xr_le)).round() as i32;
+            let v_le = (s_out * act.eval_clamped(xr_le, y_max)).round() as i32;
             le_table[i] = v_le.clamp(-32768, 32767) as i16;
 
             let xr_lo = ((i as f64) * 32.0) / s_in;
-            let v_lo = (s_out * act.eval(xr_lo)).round() as i32;
+            let v_lo = (s_out * act.eval_clamped(xr_lo, y_max)).round() as i32;
             lo_table[i] = v_lo.clamp(-32768, 32767) as i16;
         }
 
