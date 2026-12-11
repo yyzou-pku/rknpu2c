@@ -34,6 +34,47 @@ impl DType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueRange {
+    pub min: f32,
+    pub max: f32,
+}
+
+impl ValueRange {
+    #[inline]
+    pub const fn new(min: f32, max: f32) -> Self {
+        Self { min, max }
+    }
+
+    #[inline]
+    pub fn abs_max(self) -> f32 {
+        self.min.abs().max(self.max.abs())
+    }
+
+    #[inline]
+    pub fn span(self) -> f32 {
+        (self.max - self.min).max(0.0)
+    }
+
+    #[inline]
+    pub fn may_overflow_fp16(self) -> bool {
+        self.abs_max() > 65_504.0
+    }
+}
+
+/// First-class quantization metadata attached to a `GraphTensor`:
+/// - `calib_range`: calibrated (potentially tail-clipped) activation value range
+/// - `observed_range`: exact observed FP32 min/max (used for overflow & outlier detection)
+/// - `symmetric`: hardware requires zero-point == 0 (e.g. dynamic MatMul / Einsum inputs)
+/// - `locked`: quantization parameters are pinned (e.g. graph I/O, QAT, sparse Sigmoid [0, 1])
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct QuantMeta {
+    pub calib_range: Option<ValueRange>,
+    pub observed_range: Option<ValueRange>,
+    pub symmetric: bool,
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuantParam {
     None,
@@ -326,10 +367,42 @@ pub struct GraphTensor {
     pub shape: Vec<usize>,
     pub dtype: DType,
     pub quant: QuantParam,
+    pub qmeta: QuantMeta,
     pub role: TensorRole,
     pub const_data: Option<Vec<u8>>,
     pub producer: Option<NodeId>,
     pub users: Vec<NodeId>,
+}
+
+impl GraphTensor {
+    /// Returns the calibrated range if available, otherwise derives `[qmin, qmax]` from `PerTensor`.
+    pub fn effective_range(&self) -> Option<ValueRange> {
+        if let Some(r) = self.qmeta.calib_range {
+            return Some(r);
+        }
+        match self.quant {
+            QuantParam::PerTensor { scale, zp } => {
+                let (qmin, qmax) = match self.dtype {
+                    DType::Int8 => (-128.0f32, 127.0f32),
+                    DType::UInt8 => (0.0f32, 255.0f32),
+                    DType::Int16 => (-32768.0f32, 32767.0f32),
+                    _ => return None,
+                };
+                Some(ValueRange::new(
+                    (qmin - zp as f32) * scale,
+                    (qmax - zp as f32) * scale,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn may_overflow_fp16(&self) -> bool {
+        self.qmeta
+            .observed_range
+            .or(self.qmeta.calib_range)
+            .map_or(false, ValueRange::may_overflow_fp16)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -519,6 +592,7 @@ impl Graph {
             shape,
             dtype,
             quant,
+            qmeta: QuantMeta::default(),
             role,
             const_data,
             producer: None,

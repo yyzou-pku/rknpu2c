@@ -46,6 +46,14 @@ struct Cli {
     /// Dump IR after each pass to stderr
     #[arg(long)]
     dump_ir: bool,
+
+    /// Run offline per-layer FP32 vs QDQ quantization sensitivity diagnostic
+    #[arg(long)]
+    diag_quant: bool,
+
+    /// Apply pre-quantization CLE + SmoothQuant channel equalization
+    #[arg(long)]
+    equalize: bool,
 }
 
 fn main() -> Result<()> {
@@ -68,6 +76,8 @@ fn main() -> Result<()> {
         cli.cal_method,
         cli.save_qdq.as_deref(),
         in_shape.as_deref(),
+        cli.diag_quant,
+        cli.equalize,
     )?;
 
     if cli.dump_ir {

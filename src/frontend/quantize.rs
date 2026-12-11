@@ -209,9 +209,14 @@ fn load_calibration_samples(cal_npy: Option<&Path>, in_shape: &[usize]) -> Resul
 // ---------------------------------------------------------------------------
 // Step 3: tract-onnx full-operator calibration & static shape inference
 // ---------------------------------------------------------------------------
-struct CalibResult {
-    ranges: HashMap<String, (f32, f32)>,
-    shapes: HashMap<String, Vec<usize>>,
+pub struct CalibResult {
+    pub ranges: HashMap<String, (f32, f32)>,
+    pub observed_ranges: HashMap<String, (f32, f32)>,
+    pub ch_abs_max: HashMap<String, Vec<f32>>,
+    pub ch_mean: HashMap<String, Vec<f32>>,
+    pub shapes: HashMap<String, Vec<usize>>,
+    pub symmetric_tensors: HashSet<String>,
+    pub locked_tensors: HashSet<String>,
 }
 
 fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
@@ -536,6 +541,10 @@ fn calibrate_with_tract(
     let n_taps = tap_names.len();
     let mut mins = vec![f32::INFINITY; n_taps];
     let mut maxs = vec![f32::NEG_INFINITY; n_taps];
+    // Per-channel stats (abs_max & mean) collected in pass 1 for SmoothQuant / IBC.
+    let mut ch_amax: Vec<Vec<f32>> = vec![Vec::new(); n_taps];
+    let mut ch_sum: Vec<Vec<f64>> = vec![Vec::new(); n_taps];
+    let mut ch_cnt: Vec<u64> = vec![0; n_taps];
 
     let build_run_inputs = |sample_idx: usize, sample0: &[f32]| -> Result<TVec<TValue>> {
         let mut tvs: TVec<TValue> = tvec!();
@@ -585,7 +594,7 @@ fn calibrate_with_tract(
         Ok(tvs)
     };
 
-    // Pass 1: exact global min/max per activation tensor across all calibration samples
+    // Pass 1: exact global min/max + per-channel abs_max/mean per activation tensor
     for (si, sample) in samples.iter().enumerate() {
         let tvs = build_run_inputs(si, sample)?;
         let outs = runnable
@@ -593,10 +602,68 @@ fn calibrate_with_tract(
             .context("tract-onnx calibration pass 1 failed")?;
         for (i, tv) in outs.iter().enumerate() {
             if let Ok(view) = tv.to_plain_array_view::<f32>() {
-                for &v in view.iter() {
-                    if v.is_finite() {
-                        if v < mins[i] { mins[i] = v; }
-                        if v > maxs[i] { maxs[i] = v; }
+                let sh = view.shape();
+                if let Some(slice) = view.as_slice() {
+                    for &v in slice {
+                        if v.is_finite() {
+                            if v < mins[i] { mins[i] = v; }
+                            if v > maxs[i] { maxs[i] = v; }
+                        }
+                    }
+                    // Accumulate per-channel abs_max & mean for NCHW (4D) or [..., C] (2D/3D).
+                    if sh.len() == 4 && sh[1] > 0 && sh[1] <= 8192 {
+                        let (n_b, c, hw) = (sh[0], sh[1], sh[2] * sh[3]);
+                        if ch_amax[i].is_empty() {
+                            ch_amax[i] = vec![0.0f32; c];
+                            ch_sum[i] = vec![0.0f64; c];
+                        }
+                        if ch_amax[i].len() == c && slice.len() == n_b * c * hw {
+                            for b in 0..n_b {
+                                for ch in 0..c {
+                                    let base = (b * c + ch) * hw;
+                                    let mut mx = ch_amax[i][ch];
+                                    let mut sm = 0.0f64;
+                                    for &v in &slice[base..base + hw] {
+                                        if v.is_finite() {
+                                            let a = v.abs();
+                                            if a > mx { mx = a; }
+                                            sm += v as f64;
+                                        }
+                                    }
+                                    ch_amax[i][ch] = mx;
+                                    ch_sum[i][ch] += sm;
+                                }
+                            }
+                            ch_cnt[i] += (n_b * hw) as u64;
+                        }
+                    } else if (sh.len() == 2 || sh.len() == 3) && *sh.last().unwrap() > 0 && *sh.last().unwrap() <= 8192 {
+                        let c = *sh.last().unwrap();
+                        let rows = slice.len() / c;
+                        if ch_amax[i].is_empty() {
+                            ch_amax[i] = vec![0.0f32; c];
+                            ch_sum[i] = vec![0.0f64; c];
+                        }
+                        if ch_amax[i].len() == c && rows * c == slice.len() {
+                            for r in 0..rows {
+                                let row = &slice[r * c..(r + 1) * c];
+                                for ch in 0..c {
+                                    let v = row[ch];
+                                    if v.is_finite() {
+                                        let a = v.abs();
+                                        if a > ch_amax[i][ch] { ch_amax[i][ch] = a; }
+                                        ch_sum[i][ch] += v as f64;
+                                    }
+                                }
+                            }
+                            ch_cnt[i] += rows as u64;
+                        }
+                    }
+                } else {
+                    for &v in view.iter() {
+                        if v.is_finite() {
+                            if v < mins[i] { mins[i] = v; }
+                            if v > maxs[i] { maxs[i] = v; }
+                        }
                     }
                 }
             }
@@ -638,8 +705,12 @@ fn calibrate_with_tract(
     }
 
     let mut ranges = HashMap::with_capacity(n_taps);
+    let mut observed_ranges = HashMap::with_capacity(n_taps);
+    let mut ch_abs_max = HashMap::new();
+    let mut ch_mean = HashMap::new();
     for i in 0..n_taps {
         if mins[i].is_finite() && maxs[i].is_finite() {
+            observed_ranges.insert(tap_names[i].clone(), (mins[i], maxs[i]));
             let (rmin, rmax) = match method {
                 CalibMethod::Minmax => (mins[i], maxs[i]),
                 CalibMethod::Percentile => {
@@ -650,9 +721,23 @@ fn calibrate_with_tract(
             };
             ranges.insert(tap_names[i].clone(), (rmin, rmax));
         }
+        if !ch_amax[i].is_empty() && ch_cnt[i] > 0 {
+            let denom = ch_cnt[i] as f64;
+            let means: Vec<f32> = ch_sum[i].iter().map(|&s| (s / denom) as f32).collect();
+            ch_abs_max.insert(tap_names[i].clone(), std::mem::take(&mut ch_amax[i]));
+            ch_mean.insert(tap_names[i].clone(), means);
+        }
     }
 
-    Ok(CalibResult { ranges, shapes })
+    Ok(CalibResult {
+        ranges,
+        observed_ranges,
+        ch_abs_max,
+        ch_mean,
+        shapes,
+        symmetric_tensors: HashSet::new(),
+        locked_tensors: HashSet::new(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -769,12 +854,14 @@ fn propagate_passthrough_qparams(
 ///    fixed-point loop so multi-stage FPN/PAN/UNet chains unlock zero-copy `BufferAliasPass`.
 /// 4. Enforces symmetric quantization (`zp = 0`) on both operands of dynamic `MatMul`/`Einsum`
 ///    and re-propagates downstream passthrough ops.
-fn optimize_quant_params(
+fn optimize_quant_params_with_meta(
     g: &proto::GraphProto,
     init_map: &HashMap<String, proto::TensorProto>,
     raw_ranges: &HashMap<String, (f32, f32)>,
-) -> HashMap<String, (f32, i8)> {
+) -> (HashMap<String, (f32, i8)>, HashSet<String>, HashSet<String>) {
     let mut ranges = raw_ranges.clone();
+    let mut symmetric_tensors: HashSet<String> = HashSet::new();
+    let mut locked_tensors: HashSet<String> = HashSet::new();
 
     // 1. Tighten mathematically bounded activation ranges.
     for node in &g.node {
@@ -817,6 +904,12 @@ fn optimize_quant_params(
         }
     }
 
+    for v in g.input.iter().chain(g.output.iter()) {
+        if !v.name().is_empty() {
+            locked_tensors.insert(v.name().to_string());
+        }
+    }
+
     // 2. Probability-map `Sigmoid` outputs directly feeding a graph output (or `ReduceSum` ->
     // graph output, e.g. YOLOv10/YOLO11/YOLO-World/PP-OCR Det class & mask heads) are bounded
     // in [0, 1] and extremely sparse (99.995% background ~0, a handful of positive peaks ~0.8).
@@ -830,6 +923,7 @@ fn optimize_quant_params(
                         .map_or(false, |u| u.iter().any(|&op| op == "ReduceSum"));
                 if is_prob_out {
                     act_qparams.insert(out.clone(), calc_asym_i8(0.0, 1.0));
+                    locked_tensors.insert(out.clone());
                 }
             }
         }
@@ -962,16 +1056,26 @@ fn optimize_quant_params(
     if !sym_roots.is_empty() {
         for tname in sym_roots {
             if let Some(&(rmin, rmax)) = ranges.get(&tname) {
-                act_qparams.insert(tname, calc_sym_i8(rmin, rmax));
+                act_qparams.insert(tname.clone(), calc_sym_i8(rmin, rmax));
+                symmetric_tensors.insert(tname);
             }
         }
         propagate_passthrough_qparams(g, &mut act_qparams);
     }
 
-    act_qparams
+    (act_qparams, symmetric_tensors, locked_tensors)
 }
 
-fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<proto::ModelProto> {
+#[cfg(test)]
+fn optimize_quant_params(
+    g: &proto::GraphProto,
+    init_map: &HashMap<String, proto::TensorProto>,
+    raw_ranges: &HashMap<String, (f32, f32)>,
+) -> HashMap<String, (f32, i8)> {
+    optimize_quant_params_with_meta(g, init_map, raw_ranges).0
+}
+
+fn build_qdq_model(mut model: proto::ModelProto, calib: &mut CalibResult) -> Result<proto::ModelProto> {
     let g = model
         .graph
         .as_mut()
@@ -984,7 +1088,10 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         .collect();
 
     let mut extra_inits: Vec<proto::TensorProto> = Vec::new();
-    let act_qparams = optimize_quant_params(g, &init_map, &calib.ranges);
+    let (act_qparams, sym_set, lock_set) =
+        optimize_quant_params_with_meta(g, &init_map, &calib.ranges);
+    calib.symmetric_tensors = sym_set;
+    calib.locked_tensors = lock_set;
 
     // Track which activation tensors already have Q->DQ inserted (tensor_name -> dq_name)
     let mut act_dq_name: HashMap<String, String> = HashMap::new();
@@ -1510,7 +1617,27 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
         }
     }
 
-    // Upgrade opset to >= 13 for emitted QDQ nodes (QuantizeLinear/DequantizeLinear axis attr)
+    // Upgrade opset to >= 13 for emitted QDQ nodes (QuantizeLinear/DequantizeLinear axis attr),
+    // and migrate any opset <= 12 `Unsqueeze`/`Squeeze` `axes` attribute to input[1] so the
+    // emitted QDQ ONNX stays 100% valid opset-13 for ORT / tract-onnx evaluation.
+    let mut upgraded_axes_idx = 0usize;
+    for node in &mut g.node {
+        if matches!(node.op_type(), "Unsqueeze" | "Squeeze") && node.input.len() == 1 {
+            if let Some(pos) = node.attribute.iter().position(|a| a.name() == "axes") {
+                let axes = node.attribute.remove(pos).ints;
+                let ax_name = format!("__opset13_axes_{upgraded_axes_idx}");
+                upgraded_axes_idx += 1;
+                g.initializer.push(proto::TensorProto {
+                    dims: vec![axes.len() as i64],
+                    data_type: Some(7), // INT64
+                    name: Some(ax_name.clone()),
+                    int64_data: axes,
+                    ..Default::default()
+                });
+                node.input.push(ax_name);
+            }
+        }
+    }
     for op in &mut model.opset_import {
         let dom = op.domain();
         if (dom.is_empty() || dom == "ai.onnx") && op.version() < 13 {
@@ -1521,8 +1648,262 @@ fn build_qdq_model(mut model: proto::ModelProto, calib: CalibResult) -> Result<p
     Ok(model)
 }
 
+#[derive(Debug, Clone)]
+pub struct LayerQuantDiag {
+    pub tensor_name: String,
+    pub op_type: String,
+    pub cos: f64,
+    pub sqnr_db: f64,
+    pub mae: f64,
+    pub obs_range: (f32, f32),
+    pub cal_range: (f32, f32),
+    pub ch_outlier_ratio: f32,
+    pub is_graph_output: bool,
+}
+
+fn eval_model_taps(
+    model_proto: &proto::ModelProto,
+    in_shape: &[usize],
+    sample0: &[f32],
+    target_names: &HashSet<String>,
+) -> Result<HashMap<String, Vec<f32>>> {
+    let bytes = model_proto.encode_to_vec();
+    let mut inf_model = tract_onnx::onnx()
+        .model_for_read(&mut Cursor::new(&bytes))
+        .context("tract-onnx failed to parse model for diagnostic")?;
+    let g = model_proto.graph.as_ref().unwrap();
+    let mut input_specs: Vec<(String, Vec<usize>, i32)> = Vec::with_capacity(g.input.len());
+    for (idx, vi) in g.input.iter().enumerate() {
+        let mut elem_type = 1i32;
+        let mut dims = Vec::new();
+        if let Some(ty) = &vi.r#type {
+            if let Some(proto::type_proto::Value::TensorType(tt)) = &ty.value {
+                elem_type = tt.elem_type.unwrap_or(1);
+                if let Some(sh) = &tt.shape {
+                    for d in &sh.dim {
+                        match &d.value {
+                            Some(proto::tensor_shape_proto::dimension::Value::DimValue(v)) if *v > 0 => {
+                                dims.push(*v as usize);
+                            }
+                            _ => dims.push(1),
+                        }
+                    }
+                }
+            }
+        }
+        if idx == 0 {
+            dims = in_shape.to_vec();
+        }
+        let dt = match elem_type {
+            7 => DatumType::I64,
+            6 => DatumType::I32,
+            9 => DatumType::Bool,
+            _ => DatumType::F32,
+        };
+        let fact = InferenceFact::dt_shape(dt, dims.clone());
+        if idx < inf_model.inputs.len() {
+            inf_model.set_input_fact(idx, fact)?;
+        }
+        input_specs.push((vi.name().to_string(), dims, elem_type));
+    }
+
+    let mut typed = inf_model
+        .into_typed()
+        .context("tract-onnx failed type inference for diagnostic")?;
+    let mut tap_names = Vec::new();
+    let mut tap_outlets = Vec::new();
+    let mut seen = HashSet::new();
+    for node in typed.nodes() {
+        for slot in 0..node.outputs.len() {
+            let outlet = OutletId::new(node.id, slot);
+            if typed.outlet_fact(outlet).map_or(true, |f| f.datum_type != f32::datum_type()) {
+                continue;
+            }
+            let label = typed
+                .outlet_label(outlet)
+                .map(str::to_string)
+                .unwrap_or_else(|| node.name.clone());
+            if target_names.contains(&label) && seen.insert(label.clone()) {
+                tap_names.push(label);
+                tap_outlets.push(outlet);
+            }
+        }
+    }
+    typed.select_output_outlets(&tap_outlets)?;
+    let runnable = typed.into_runnable()?;
+
+    let mut tvs: TVec<TValue> = tvec!();
+    for (idx, (name, dims, et)) in input_specs.iter().enumerate() {
+        let numel: usize = dims.iter().product::<usize>().max(1);
+        if idx == 0 && *et == 1 {
+            tvs.push(Tensor::from_shape(dims, sample0)?.into());
+        } else {
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15u64
+                .wrapping_add((idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                .wrapping_add(0x94d0_49bb_1331_11eb);
+            let mut next_u64 = || -> u64 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            match *et {
+                7 => tvs.push(Tensor::from_shape(dims, &(0..numel).map(|_| (next_u64() % 16) as i64).collect::<Vec<_>>())?.into()),
+                6 => tvs.push(Tensor::from_shape(dims, &(0..numel).map(|_| (next_u64() % 16) as i32).collect::<Vec<_>>())?.into()),
+                9 => tvs.push(Tensor::from_shape(dims, &vec![false; numel])?.into()),
+                _ => {
+                    let data: Vec<f32> = if name.to_ascii_lowercase().contains("mask") {
+                        vec![0.0; numel]
+                    } else {
+                        (0..numel).map(|_| ((next_u64() & 0xffff) as f32 / 32767.5) - 1.0).collect()
+                    };
+                    tvs.push(Tensor::from_shape(dims, &data)?.into());
+                }
+            }
+        }
+    }
+    let outs = runnable.run(tvs)?;
+    let mut map = HashMap::with_capacity(tap_names.len());
+    for (name, tv) in tap_names.into_iter().zip(outs.into_iter()) {
+        if let Ok(view) = tv.to_plain_array_view::<f32>() {
+            map.insert(name, view.iter().copied().collect());
+        }
+    }
+    Ok(map)
+}
+
+/// Offline per-layer FP32 vs QDQ sensitivity diagnostic using `tract-onnx`.
+pub fn diagnose_quant_sensitivity(
+    fp32_model: &proto::ModelProto,
+    qdq_model: &proto::ModelProto,
+    calib: &CalibResult,
+    in_shape: &[usize],
+    sample0: &[f32],
+) -> Result<Vec<LayerQuantDiag>> {
+    let fg = fp32_model.graph.as_ref().ok_or_else(|| anyhow!("No FP32 graph"))?;
+    let g_outs: HashSet<&str> = fg.output.iter().map(|v| v.name()).collect();
+    let mut prod_op: HashMap<&str, &str> = HashMap::new();
+    let mut fp_targets: HashSet<String> = HashSet::new();
+    let mut qdq_targets: HashSet<String> = HashSet::new();
+    for n in &fg.node {
+        for o in &n.output {
+            if !o.is_empty() {
+                prod_op.insert(o.as_str(), n.op_type());
+                fp_targets.insert(o.clone());
+                qdq_targets.insert(o.clone());
+                qdq_targets.insert(format!("{o}_DequantizeLinear_Output"));
+            }
+        }
+    }
+
+    let fp_vals = eval_model_taps(fp32_model, in_shape, sample0, &fp_targets)?;
+    let qdq_vals = eval_model_taps(qdq_model, in_shape, sample0, &qdq_targets)?;
+
+    let mut diags = Vec::new();
+    for n in &fg.node {
+        for o in &n.output {
+            let Some(fv) = fp_vals.get(o.as_str()) else { continue };
+            let qv_opt = qdq_vals
+                .get(&format!("{o}_DequantizeLinear_Output"))
+                .or_else(|| qdq_vals.get(o.as_str()));
+            let Some(qv) = qv_opt else { continue };
+            if fv.len() != qv.len() || fv.is_empty() {
+                continue;
+            }
+            let (mut dot, mut nf, mut nq, mut sq_err, mut abs_err) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for (&a, &b) in fv.iter().zip(qv.iter()) {
+                let (af, bf) = (a as f64, b as f64);
+                dot += af * bf;
+                nf += af * af;
+                nq += bf * bf;
+                let d = af - bf;
+                sq_err += d * d;
+                abs_err += d.abs();
+            }
+            let cos = if nf > 1e-18 && nq > 1e-18 {
+                dot / (nf.sqrt() * nq.sqrt())
+            } else if sq_err < 1e-12 {
+                1.0
+            } else {
+                0.0
+            };
+            let sqnr_db = if sq_err > 1e-18 && nf > 1e-18 {
+                10.0 * (nf / sq_err).log10()
+            } else {
+                99.9
+            };
+            let mae = abs_err / (fv.len() as f64);
+            let ch_outlier_ratio = calib
+                .ch_abs_max
+                .get(o.as_str())
+                .map(|v| {
+                    let mut s: Vec<f32> = v.iter().copied().filter(|&x| x > 1e-7).collect();
+                    if s.len() < 2 {
+                        return 1.0;
+                    }
+                    s.sort_by(|a, b| a.total_cmp(b));
+                    let med = s[s.len() / 2].max(1e-7);
+                    s[s.len() - 1] / med
+                })
+                .unwrap_or(1.0);
+            diags.push(LayerQuantDiag {
+                tensor_name: o.clone(),
+                op_type: prod_op.get(o.as_str()).copied().unwrap_or("?").to_string(),
+                cos,
+                sqnr_db,
+                mae,
+                obs_range: calib.observed_ranges.get(o.as_str()).copied().unwrap_or((0.0, 0.0)),
+                cal_range: calib.ranges.get(o.as_str()).copied().unwrap_or((0.0, 0.0)),
+                ch_outlier_ratio,
+                is_graph_output: g_outs.contains(o.as_str()),
+            });
+        }
+    }
+    Ok(diags)
+}
+
+pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
+    eprintln!("\n=== Offline Quantization Sensitivity Report ({} layers) ===", diags.len());
+    let mut worst: Vec<&LayerQuantDiag> = diags.iter().collect();
+    worst.sort_by(|a, b| a.cos.total_cmp(&b.cos));
+    eprintln!(
+        "{:<14} {:>8} {:>8} {:>9} {:>21} {:>7}  {}",
+        "Op", "Cos", "SQNR(dB)", "MAE", "ObsRange", "ChOutl", "Tensor"
+    );
+    for d in worst.iter().take(15) {
+        let ovf = if d.obs_range.0.abs().max(d.obs_range.1.abs()) > 65_504.0 {
+            " [FP16_OVF]"
+        } else {
+            ""
+        };
+        let out_tag = if d.is_graph_output { " [OUT]" } else { "" };
+        eprintln!(
+            "{:<14} {:>8.5} {:>8.2} {:>9.5} [{:>8.2}, {:>8.2}] {:>6.1}x  {}{}{}",
+            d.op_type,
+            d.cos,
+            d.sqnr_db,
+            d.mae,
+            d.obs_range.0,
+            d.obs_range.1,
+            d.ch_outlier_ratio,
+            d.tensor_name,
+            out_tag,
+            ovf
+        );
+    }
+    eprintln!("--- Graph Outputs ---");
+    for d in diags.iter().filter(|d| d.is_graph_output) {
+        eprintln!(
+            "  OUT {:<12} cos={:.6}  sqnr={:.2}dB  mae={:.6}  obs=[{:.3}, {:.3}]  {}",
+            d.op_type, d.cos, d.sqnr_db, d.mae, d.obs_range.0, d.obs_range.1, d.tensor_name
+        );
+    }
+    eprintln!("=============================================================\n");
+}
+
 /// Pure-Rust static PTQ quantization entry point: takes a float ONNX `ModelProto`,
-/// calibrates via `tract-onnx`, and returns a standard QDQ `ModelProto` (optionally saving it).
+/// calibrates via `tract-onnx`, and returns a standard QDQ `ModelProto` plus `CalibResult`
+/// (optionally saving the QDQ ONNX to disk and/or running per-layer sensitivity diagnostics).
 pub fn quantize_float_onnx(
     mut model: proto::ModelProto,
     cal_npy: Option<&Path>,
@@ -1530,18 +1911,40 @@ pub fn quantize_float_onnx(
     in_shape: &[usize],
     override_shape: Option<&[usize]>,
     save_qdq: Option<&Path>,
-) -> Result<proto::ModelProto> {
+    diag_quant: bool,
+    equalize: bool,
+) -> Result<(proto::ModelProto, CalibResult)> {
     prepare_static_onnx(&mut model, override_shape)?;
     let samples = load_calibration_samples(cal_npy, in_shape)?;
-    let calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
-    let qdq_model = build_qdq_model(model, calib)?;
+    let mut calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
+    if equalize {
+        let (cle_n, sq_n) =
+            crate::frontend::equalize::equalize_float_model(&mut model, Some(&calib.ch_abs_max));
+        if cle_n > 0 || sq_n > 0 {
+            eprintln!(
+                "[equalize] applied CLE ({cle_n} updates) + SmoothQuant ({sq_n} sites); re-calibrating..."
+            );
+            calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
+        }
+    }
+    let fp32_ref = if diag_quant { Some(model.clone()) } else { None };
+    let qdq_model = build_qdq_model(model, &mut calib)?;
+
+    if let Some(fp32_m) = fp32_ref {
+        if let Some(s0) = samples.first() {
+            match diagnose_quant_sensitivity(&fp32_m, &qdq_model, &calib, in_shape, s0) {
+                Ok(diags) => print_quant_diag_report(&diags),
+                Err(e) => eprintln!("[diag-quant] warning: diagnostic failed: {e:#}"),
+            }
+        }
+    }
 
     if let Some(p) = save_qdq {
         let encoded = qdq_model.encode_to_vec();
         std::fs::write(p, encoded)
             .with_context(|| format!("Failed to save QDQ ONNX to {}", p.display()))?;
     }
-    Ok(qdq_model)
+    Ok((qdq_model, calib))
 }
 
 #[cfg(test)]

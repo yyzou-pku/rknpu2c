@@ -1,7 +1,7 @@
 //! Pure Rust QDQ ONNX loader using `prost`-generated protobuf types.
 
-use crate::frontend::quantize::{quantize_float_onnx, CalibMethod};
-use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
+use crate::frontend::quantize::{quantize_float_onnx, CalibMethod, CalibResult};
+use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole, ValueRange};
 use anyhow::{anyhow, bail, Context, Result};
 use prost::Message;
 use std::collections::{HashMap, HashSet};
@@ -138,9 +138,12 @@ pub fn load_onnx_to_graph(
     cal_method: CalibMethod,
     save_qdq: Option<&Path>,
     override_shape: Option<&[usize]>,
+    diag_quant: bool,
+    equalize: bool,
 ) -> Result<Graph> {
     let mut model = decode_model(in_path)?;
 
+    let mut calib_opt: Option<CalibResult> = None;
     if !is_qdq_model(&model) {
         let g = model.graph.as_ref().ok_or_else(|| anyhow!("ONNX model has no graph"))?;
         let in_vi = g.input.first().ok_or_else(|| anyhow!("ONNX graph has no inputs"))?;
@@ -148,10 +151,46 @@ pub fn load_onnx_to_graph(
             .map(|s| s.to_vec())
             .or_else(|| vi_shape(in_vi).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| vec![1, 1, 128, 128]);
-        model = quantize_float_onnx(model, cal_npy, cal_method, &in_shape, override_shape, save_qdq)?;
+        let (qdq_model, calib) = quantize_float_onnx(
+            model,
+            cal_npy,
+            cal_method,
+            &in_shape,
+            override_shape,
+            save_qdq,
+            diag_quant,
+            equalize,
+        )?;
+        model = qdq_model;
+        calib_opt = Some(calib);
     }
 
-    load_qdq_proto_to_graph(&model)
+    let mut graph = load_qdq_proto_to_graph(&model)?;
+    if let Some(calib) = calib_opt {
+        for t in &mut graph.tensors {
+            if let Some(&(lo, hi)) = calib.ranges.get(&t.name) {
+                t.qmeta.calib_range = Some(ValueRange::new(lo, hi));
+            }
+            if let Some(&(lo, hi)) = calib.observed_ranges.get(&t.name) {
+                t.qmeta.observed_range = Some(ValueRange::new(lo, hi));
+            }
+            if calib.symmetric_tensors.contains(&t.name) {
+                t.qmeta.symmetric = true;
+            }
+            if calib.locked_tensors.contains(&t.name)
+                || matches!(t.role, TensorRole::Input | TensorRole::Output)
+            {
+                t.qmeta.locked = true;
+            }
+        }
+    } else {
+        for t in &mut graph.tensors {
+            if matches!(t.role, TensorRole::Input | TensorRole::Output) {
+                t.qmeta.locked = true;
+            }
+        }
+    }
+    Ok(graph)
 }
 
 pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
