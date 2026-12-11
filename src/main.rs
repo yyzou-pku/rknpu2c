@@ -70,6 +70,14 @@ struct Cli {
     /// Comma-separated list of node or output tensor names to run in FP16 mixed precision
     #[arg(long)]
     fp16_layers: Option<String>,
+
+    /// Automatically promote the most quantization-sensitive layers to FP16 (`Auto_Hybrid`)
+    #[arg(long)]
+    auto_hybrid: bool,
+
+    /// Fraction of eligible layers promoted by `--auto-hybrid` (default: 0.25)
+    #[arg(long, default_value_t = 0.25)]
+    hybrid_ratio: f32,
 }
 
 fn main() -> Result<()> {
@@ -92,7 +100,7 @@ fn main() -> Result<()> {
         cli.cal_method,
         cli.save_qdq.as_deref(),
         in_shape.as_deref(),
-        cli.diag_quant,
+        cli.diag_quant || cli.auto_hybrid,
         cli.diag_out.as_deref(),
         cli.dump_taps.as_deref(),
         cli.equalize,
@@ -121,6 +129,8 @@ fn main() -> Result<()> {
         cli.fp16_io,
         cli.dump_ir,
         &fp16_layers,
+        cli.auto_hybrid,
+        cli.hybrid_ratio,
     )?;
     Ok(())
 }

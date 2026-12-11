@@ -74,6 +74,13 @@ pub struct QuantMeta {
     /// Pre-activation value range for fused `Conv/ConvTranspose + Act` outputs (used by LUT lowering
     /// to derive input table bounds without hardcoding `x_max` inside `ActKind`).
     pub pre_act_range: Option<ValueRange>,
+    /// Cumulative FP32 vs QDQ cosine similarity at this tensor (`1.0` = lossless).
+    pub cum_cos: Option<f32>,
+    /// Isolated per-layer activation quantization cosine similarity (`1.0` = lossless),
+    /// populated when sensitivity diagnostics or `--auto-hybrid` is enabled.
+    pub self_cos: Option<f32>,
+    /// Per-layer FP32 vs QDQ Euclidean distance, populated alongside `self_cos`.
+    pub euc_dist: Option<f32>,
     pub symmetric: bool,
     pub locked: bool,
 }

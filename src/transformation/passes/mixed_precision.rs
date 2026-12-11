@@ -10,37 +10,67 @@ use crate::target::TargetSpec;
 use crate::transformation::passes::GraphPass;
 
 pub struct MixedPrecisionPass {
-    /// Node names or output tensor names to promote to FP16.
+    /// Explicit node names or output tensor names to promote to FP16.
     pub fp16_layers: HashSet<String>,
+    /// Automatically select the most quantization-sensitive eligible layers for FP16.
+    pub auto_hybrid: bool,
+    /// Maximum fraction of eligible ops promoted by `auto_hybrid` (default `0.25`).
+    pub hybrid_ratio: f32,
+    /// Minimum `self_cos` drop threshold: layers with `self_cos >= min_drop_cos` stay INT8.
+    pub min_drop_cos: f32,
     /// If true, keep promoted graph outputs in FP16 rather than converting back to INT8.
     pub fp16_io: bool,
 }
 
 impl MixedPrecisionPass {
-    pub fn new(fp16_layers: impl IntoIterator<Item = String>, fp16_io: bool) -> Self {
+    pub fn new(
+        fp16_layers: impl IntoIterator<Item = String>,
+        auto_hybrid: bool,
+        hybrid_ratio: f32,
+        fp16_io: bool,
+    ) -> Self {
         Self {
             fp16_layers: fp16_layers.into_iter().collect(),
+            auto_hybrid,
+            hybrid_ratio: hybrid_ratio.clamp(0.0, 1.0),
+            min_drop_cos: 0.996,
             fp16_io,
         }
     }
 
     fn op_supports_fp16(op: &GraphOp, graph: &Graph, inputs: &[TensorId]) -> bool {
         match op {
-            GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => true,
+            GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => {
+                // Require canonical 4D per-pixel activation inputs (matching verified F3 FP16 EW mode).
+                inputs.len() >= 2
+                    && graph.tensors[inputs[0].0].shape.len() == 4
+                    && graph.tensors[inputs[0].0].shape == graph.tensors[inputs[1].0].shape
+                    && graph.tensors[inputs[0].0].role != TensorRole::Constant
+                    && graph.tensors[inputs[1].0].role != TensorRole::Constant
+            }
             GraphOp::Conv { act, group, .. } => {
-                // Support FP16 Conv/DWConv with None or Relu activation (and non-RGB-first-conv).
-                let ok_act = matches!(act, crate::ir::graph::ActKind::None | crate::ir::graph::ActKind::Relu);
+                // Support static-weight FP16 Conv/DWConv with None or Relu activation,
+                // excluding tight <=4ch first-conv paths.
+                let ok_act = matches!(
+                    act,
+                    crate::ir::graph::ActKind::None | crate::ir::graph::ActKind::Relu
+                );
                 let in_c = inputs
                     .first()
                     .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
                     .unwrap_or(0);
                 let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0);
-                // Avoid promoting 3ch RGB first-conv (which uses tight NHWC RGB hardware path).
-                let is_rgb_in = inputs
-                    .first()
-                    .map(|t| graph.tensors[t.0].role == TensorRole::Input && in_c == 3)
+                let static_wt = inputs
+                    .get(1)
+                    .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
                     .unwrap_or(false);
-                ok_act && ok_grp && !is_rgb_in && inputs.len() >= 3
+                let in_w = inputs
+                    .first()
+                    .and_then(|t| graph.tensors[t.0].shape.get(3).copied())
+                    .unwrap_or(1) as u32;
+                let eps_fp16 = crate::backend::task_split::entries_per_slice(in_w, (in_c as u32) * 2);
+                let fits_cbuf = eps_fp16 <= 6 * 512;
+                ok_act && ok_grp && in_c > 4 && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             _ => false,
         }
@@ -53,13 +83,14 @@ impl GraphPass for MixedPrecisionPass {
     }
 
     fn run(&self, graph: &mut Graph, _target: &TargetSpec) -> Result<bool> {
-        if self.fp16_layers.is_empty() {
+        if self.fp16_layers.is_empty() && !self.auto_hybrid {
             return Ok(false);
         }
 
-        // 1. Identify nodes to promote to FP16 (skipping any whose output may overflow FP16).
+        // 1. Identify nodes to promote to FP16 (explicit list + optional Auto_Hybrid sensitivity solver).
         let mut fp16_nodes: HashSet<NodeId> = HashSet::new();
         let mut orig_quant: HashMap<TensorId, (DType, QuantParam)> = HashMap::new();
+        let mut eligible_nodes: Vec<(NodeId, TensorId)> = Vec::new();
 
         for node in &graph.nodes {
             if node.dead || !Self::op_supports_fp16(&node.op, graph, &node.inputs) {
@@ -69,30 +100,141 @@ impl GraphPass for MixedPrecisionPass {
                 Some(&t) => t,
                 None => continue,
             };
-            let out_name = &graph.tensors[out_tid.0].name;
-            let selected =
-                self.fp16_layers.contains(&node.name) || self.fp16_layers.contains(out_name);
-            if !selected {
-                continue;
-            }
             if graph.tensors[out_tid.0].may_overflow_fp16() {
-                eprintln!(
-                    "[mixed_precision] Skipping '{}' (output '{}' may overflow FP16)",
-                    node.name, out_name
-                );
+                if self.fp16_layers.contains(&node.name)
+                    || self.fp16_layers.contains(&graph.tensors[out_tid.0].name)
+                {
+                    eprintln!(
+                        "[mixed_precision] Skipping '{}' (output '{}' may overflow FP16)",
+                        node.name, graph.tensors[out_tid.0].name
+                    );
+                }
                 continue;
             }
-            fp16_nodes.insert(node.id);
-            let t = &mut graph.tensors[out_tid.0];
-            if t.dtype != DType::Fp16 {
-                orig_quant.insert(out_tid, (t.dtype, t.quant.clone()));
-                t.dtype = DType::Fp16;
-                t.quant = QuantParam::None;
+            eligible_nodes.push((node.id, out_tid));
+            let out_name = &graph.tensors[out_tid.0].name;
+            if self.fp16_layers.contains(&node.name) || self.fp16_layers.contains(out_name) {
+                fp16_nodes.insert(node.id);
+            }
+        }
+
+        // Auto_Hybrid solver: rank eligible layers by quantization sensitivity
+        // (combining isolated `1 - self_cos` and cumulative `1 - cum_cos`, weighted by `euc_dist`)
+        // and promote top `ceil(eligible * hybrid_ratio)` layers that show measurable drop.
+        if self.auto_hybrid && !eligible_nodes.is_empty() && self.hybrid_ratio > 0.0 {
+            let mut scored: Vec<(f32, NodeId, TensorId, f32, f32, f32)> = Vec::new();
+            for &(nid, out_tid) in &eligible_nodes {
+                if fp16_nodes.contains(&nid) {
+                    continue;
+                }
+                let qm = graph.tensors[out_tid.0].qmeta;
+                let sc = qm.self_cos.unwrap_or(1.0);
+                let cc = qm.cum_cos.unwrap_or(1.0);
+                let ed = qm.euc_dist.unwrap_or(0.0);
+                if sc < self.min_drop_cos || cc < 0.96 {
+                    let drop = (1.0 - sc).max(0.0) * 4.0 + (1.0 - cc).max(0.0);
+                    let score = drop * (1.0 + ed.min(10.0));
+                    scored.push((score, nid, out_tid, cc, sc, ed));
+                }
+            }
+            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let budget = ((eligible_nodes.len() as f32) * self.hybrid_ratio).ceil() as usize;
+            let take_n = budget.min(scored.len());
+            for &(score, nid, out_tid, cc, sc, ed) in scored.iter().take(take_n) {
+                fp16_nodes.insert(nid);
+                eprintln!(
+                    "[auto_hybrid] Promoting '{}' (out='{}', cos={:.4}, self_cos={:.4}, euc={:.3}, score={:.4}) -> FP16",
+                    graph.nodes[nid.0].name, graph.tensors[out_tid.0].name, cc, sc, ed, score
+                );
+            }
+        }
+
+        // Conv+Add atomic pairing: never split a fusible `Conv -> Add` pair across INT8/FP16
+        // (splitting forces an extra intermediate INT8 quantization of the Conv output).
+        if !fp16_nodes.is_empty() {
+            let eligible_set: HashSet<NodeId> = eligible_nodes.iter().map(|&(n, _)| n).collect();
+            let mut paired = 0usize;
+            let snapshot: Vec<NodeId> = fp16_nodes.iter().copied().collect();
+            for nid in snapshot {
+                match &graph.nodes[nid.0].op {
+                    GraphOp::Conv { .. } => {
+                        if let Some(&out_tid) = graph.nodes[nid.0].outputs.first() {
+                            let users = &graph.tensors[out_tid.0].users;
+                            if users.len() == 1 {
+                                let u = users[0];
+                                if matches!(graph.nodes[u.0].op, GraphOp::Add)
+                                    && eligible_set.contains(&u)
+                                    && fp16_nodes.insert(u)
+                                {
+                                    paired += 1;
+                                }
+                            }
+                        }
+                    }
+                    GraphOp::Add => {
+                        for &in_tid in &graph.nodes[nid.0].inputs {
+                            if let Some(p) = graph.tensors[in_tid.0].producer {
+                                if matches!(graph.nodes[p.0].op, GraphOp::Conv { .. })
+                                    && graph.tensors[in_tid.0].users.len() == 1
+                                    && eligible_set.contains(&p)
+                                    && fp16_nodes.insert(p)
+                                {
+                                    paired += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if paired > 0 {
+                eprintln!("[auto_hybrid] Co-promoted {paired} Conv+Add partner node(s) to preserve fusion");
+            }
+        }
+
+        // Sandwich-merging: if an eligible INT8 node sits directly between two FP16 nodes
+        // (its primary activation input is produced by an FP16 node AND all its consumers are FP16),
+        // promote it too to eliminate 2 unnecessary DataConvert round-trips.
+        if !fp16_nodes.is_empty() {
+            let mut merged = 0usize;
+            for &(nid, _) in &eligible_nodes {
+                if fp16_nodes.contains(&nid) {
+                    continue;
+                }
+                let node = &graph.nodes[nid.0];
+                let in0 = node.inputs[0];
+                let prod_fp16 = graph.tensors[in0.0]
+                    .producer
+                    .map(|p| fp16_nodes.contains(&p))
+                    .unwrap_or(false);
+                if !prod_fp16 {
+                    continue;
+                }
+                let out_tid = node.outputs[0];
+                let users = &graph.tensors[out_tid.0].users;
+                if !users.is_empty() && users.iter().all(|u| fp16_nodes.contains(u)) {
+                    fp16_nodes.insert(nid);
+                    merged += 1;
+                }
+            }
+            if merged > 0 {
+                eprintln!("[auto_hybrid] Merged {merged} isolated INT8 sandwich node(s) into FP16");
             }
         }
 
         if fp16_nodes.is_empty() {
             return Ok(false);
+        }
+
+        for &nid in &fp16_nodes {
+            if let Some(&out_tid) = graph.nodes[nid.0].outputs.first() {
+                let t = &mut graph.tensors[out_tid.0];
+                if t.dtype != DType::Fp16 {
+                    orig_quant.insert(out_tid, (t.dtype, t.quant.clone()));
+                    t.dtype = DType::Fp16;
+                    t.quant = QuantParam::None;
+                }
+            }
         }
 
         // 2. Rebuild node list in topological order, inserting deduplicated DataConvert nodes
@@ -312,5 +454,58 @@ impl GraphPass for MixedPrecisionPass {
             fp16_to_i8_cache.len()
         );
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::{QuantParam, ValueRange};
+    use crate::target::TargetSpec;
+
+    #[test]
+    fn auto_hybrid_selects_sensitive_skips_overflow_and_merges_sandwich() {
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor { scale: 0.02, zp: 0 };
+        let x = g.add_tensor("x".into(), vec![1, 16, 4, 4], DType::Int8, q.clone(), TensorRole::Input, None);
+        let a = g.add_tensor("a".into(), vec![1, 16, 4, 4], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let b = g.add_tensor("b".into(), vec![1, 16, 4, 4], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let c = g.add_tensor("c".into(), vec![1, 16, 4, 4], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let y = g.add_tensor("y".into(), vec![1, 16, 4, 4], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+
+        // a: very sensitive -> promoted
+        g.tensors[a.0].qmeta.self_cos = Some(0.92);
+        // b: accurate INT8, sandwiched between a and c -> merged into FP16
+        g.tensors[b.0].qmeta.self_cos = Some(0.999);
+        // c: sensitive -> promoted
+        g.tensors[c.0].qmeta.self_cos = Some(0.94);
+        // y: sensitive BUT overflows FP16 -> MUST stay INT8
+        g.tensors[y.0].qmeta.self_cos = Some(0.85);
+        g.tensors[y.0].qmeta.observed_range = Some(ValueRange::new(-100_000.0, 100_000.0));
+
+        g.emit_add("n0", x, x, a);
+        g.emit_mul("n1", a, a, b);
+        g.emit_add("n2", b, b, c);
+        g.emit_add("n3", c, c, y);
+        g.rebuild_use_def();
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let pass = MixedPrecisionPass::new([], true, 0.75, false);
+        assert!(pass.run(&mut g, &target).unwrap());
+        g.rebuild_use_def();
+        g.verify().unwrap();
+
+        // a, b (sandwich), c are FP16; y stayed INT8 due to FP16 overflow guard.
+        assert_eq!(g.tensors[a.0].dtype, DType::Fp16);
+        assert_eq!(g.tensors[b.0].dtype, DType::Fp16);
+        assert_eq!(g.tensors[c.0].dtype, DType::Fp16);
+        assert_eq!(g.tensors[y.0].dtype, DType::Int8);
+        // Exactly 1 I8->FP16 (deduplicated for x) and 1 FP16->I8 (for c -> n3).
+        let cvt_to_fp16 = g.nodes.iter().filter(|n| matches!(n.op, GraphOp::DataConvert { dst_dtype: DType::Fp16 })).count();
+        let cvt_to_i8 = g.nodes.iter().filter(|n| matches!(n.op, GraphOp::DataConvert { dst_dtype: DType::Int8 })).count();
+        assert_eq!(cvt_to_fp16, 1);
+        assert_eq!(cvt_to_i8, 1);
     }
 }

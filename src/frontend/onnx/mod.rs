@@ -103,6 +103,11 @@ pub fn load_onnx_to_graph_with_diag(
             {
                 t.qmeta.locked = true;
             }
+            if let Some(&(cc, sc, ed)) = calib.layer_sensitivity.get(&t.name) {
+                t.qmeta.cum_cos = Some(cc);
+                t.qmeta.self_cos = Some(sc);
+                t.qmeta.euc_dist = Some(ed);
+            }
         }
         // Propagate calibrated LayerNormalization per-token `var_max` into `GraphOp::LayerNorm`.
         if !calib.ln_var_max.is_empty() {

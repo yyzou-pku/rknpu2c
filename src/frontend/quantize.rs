@@ -220,6 +220,8 @@ pub struct CalibResult {
     pub shapes: HashMap<String, Vec<usize>>,
     pub symmetric_tensors: HashSet<String>,
     pub locked_tensors: HashSet<String>,
+    /// Per-tensor `(cum_cos, self_cos, euc_dist)` from offline FP32 vs QDQ sensitivity analysis.
+    pub layer_sensitivity: HashMap<String, (f32, f32, f32)>,
 }
 
 fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
@@ -783,6 +785,7 @@ fn calibrate_with_tract(
         shapes,
         symmetric_tensors: HashSet::new(),
         locked_tensors: HashSet::new(),
+        layer_sensitivity: HashMap::new(),
     })
 }
 
@@ -2434,6 +2437,11 @@ pub fn quantize_float_onnx_with_diag(
         if let (Some(fp32_m), Some(s0)) = (&fp32_ref, samples.first()) {
             match diagnose_quant_sensitivity(fp32_m, &qdq_model, &calib, in_shape, s0, dump_taps) {
                 Ok(diags) => {
+                    for d in &diags {
+                        calib
+                            .layer_sensitivity
+                            .insert(d.tensor_name.clone(), (d.cos as f32, d.self_cos as f32, d.euc_dist as f32));
+                    }
                     if diag_quant {
                         print_quant_diag_report(&diags);
                     }
@@ -2667,6 +2675,7 @@ mod tests {
             shapes: HashMap::from([("x".into(), vec![1, 2, 4, 4]), ("y".into(), vec![1, 1, 4, 4])]),
             symmetric_tensors: HashSet::new(),
             locked_tensors: HashSet::new(),
+            layer_sensitivity: HashMap::new(),
         };
         let qdq = build_qdq_model(model, &mut calib, CalibMethod::Kl, true).unwrap();
         let qg = qdq.graph.as_ref().unwrap();

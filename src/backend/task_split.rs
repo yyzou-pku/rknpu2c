@@ -325,6 +325,9 @@ pub fn split_tasks_f3(
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;
+            if eps > total_e {
+                continue;
+            }
             let usable_e = if eps * io.input_height <= total_e {
                 total_e
             } else {
