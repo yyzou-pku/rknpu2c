@@ -575,6 +575,26 @@ fn lower_engine_node(
                     // NC1HWC2 memory layout is identical, so match CNA input H/W to output H/W.
                     io.input_height = io.output_height;
                     io.input_width = io.output_width;
+                } else if !cna.is_deconv
+                    && cna.in_view_override.is_none()
+                    && io.input_width == 1
+                    && kw == 1
+                    && cna.stride[1] == 1
+                    && cna.pads[1] == 0
+                    && cna.pads[3] == 0
+                    && io.output_width > 1
+                {
+                    // 1D Conv along H whose 3D output [1, C, L] was folded to 2D [1, C, oh, ow]
+                    // (e.g. Whisper Conv2 [1, 512, 2000, 1] -> [1, 512, 40, 25]):
+                    // NC1HWC2 [1, C, L, 1] is byte-identical to [1, C, oh, ow], so emit 1D (L, 1).
+                    let expected_oh =
+                        (io.input_height + cna.pads[0] + cna.pads[2]).saturating_sub(kh)
+                            / cna.stride[0].max(1)
+                            + 1;
+                    if io.output_height * io.output_width == expected_oh {
+                        io.output_height = expected_oh;
+                        io.output_width = 1;
+                    }
                 }
                 if !cna.is_deconv && cna.in_view_override.is_none() && kw == 1 && kh == 1 {
                     if let Some(prod) = prior_ops.iter().find(|op| {

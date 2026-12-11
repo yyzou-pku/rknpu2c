@@ -296,16 +296,18 @@ pub fn split_tasks_f3(
         let mut best_cost = u64::MAX;
         for d in 4u32..=6u32 {
             let wb = cbuf_banks.saturating_sub(d);
-            let wb_bytes = wb * 64 * 1024;
-            if grp_bytes > wb_bytes {
+            // RV1126B F3 CNA weight ring-buffer requires 1 spare bank of wrap-around headroom:
+            // `grp_bytes <= (wb - 1) * 64 KB` (silicon verified: 73.7 KB with wb=2 or 200.7 KB
+            // with wb=4 hangs with raw_status=0x20000000).
+            let usable_wb_bytes = wb.saturating_sub(1) * 64 * 1024;
+            if grp_bytes > usable_wb_bytes {
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;
-            let overlap_e = kh.saturating_sub(1) * eps;
             let usable_e = if eps * io.input_height <= total_e {
                 total_e
             } else {
-                total_e.saturating_sub(overlap_e).max(eps.min(total_e))
+                d.saturating_sub(1).max(1) * cbuf_entries_per_bank
             };
             let rows_per_tile = (usable_e / eps.max(1)).max(1);
             let n_tiles = if eps * io.input_height <= total_e {
@@ -420,15 +422,13 @@ pub fn split_tasks_f3(
         10
     };
     let usable_entries = if target.soc == SocKind::Rv1126b {
-        // Reserve only the actual vertical overlap rows `(kh - 1) * eps` for CBUF reuse when
-        // tiling (0 for 1x1 convolutions); if the whole tensor fits in total_data_banks, run
-        // as a single task without splitting.
+        // When tiling on RV1126B F3, reserve 1 data bank for CBUF ring-buffer wrap-around
+        // headroom; if the whole tensor fits in total_data_banks, run as a single task.
         let total_e = total_data_banks * cbuf_entries_per_bank;
         if eps * io.input_height <= total_e {
             total_e
         } else {
-            let overlap_e = kh.saturating_sub(1) * eps;
-            total_e.saturating_sub(overlap_e).max(eps.min(total_e))
+            total_data_banks.saturating_sub(1).max(1) * cbuf_entries_per_bank
         }
     } else {
         5 * cbuf_entries_per_bank

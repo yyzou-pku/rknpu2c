@@ -314,8 +314,9 @@ fn emit_case(
         .with_context(|| format!("[{name}] FP32 golden eval failed"))?;
 
     // 2. Quantize float ONNX -> QDQ ModelProto
-    let qdq_model = quantize_float_onnx(float_model, cal_npy, cal_method, in_shape, None, None)
-        .with_context(|| format!("[{name}] PTQ failed"))?;
+    let (qdq_model, _calib) =
+        quantize_float_onnx(float_model, cal_npy, cal_method, in_shape, None, None, false, false, false)
+            .with_context(|| format!("[{name}] PTQ failed"))?;
 
     // 3. Evaluate QDQ golden
     let (_, qdq_out) = eval_model_tract(&qdq_model, in_shape, &test_in)

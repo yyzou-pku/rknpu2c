@@ -1279,11 +1279,13 @@ fn emit_conv_normal(
         r_cna(regs, 0x1090, in_units);
         r_cna(regs, 0x1094, surf_atoms);
         r_cna(regs, 0x1098, surf_atoms);
+        r_cna(regs, 0x109c, 0);
         r_cna(regs, 0x1100, 0);
         r_cna(regs, 0x1104, 0);
         r_cna(regs, 0x1110, weight_addr);
         r_cna(regs, 0x1140, 0);
         r_cna(regs, 0x1144, 0);
+        r_cna(regs, 0x118c, ((in_units - 1) << 16) | (in_units - 1));
 
         r_core(regs, 0x3018, CORE_MISC_CFG_FP16_1CH);
         r_core(regs, 0x301c, ((win_orows - 1) << 16) | (ow - 1));
@@ -1385,11 +1387,13 @@ fn emit_conv_normal(
             r_cna(regs, 0x1090, fc_units);
             r_cna(regs, 0x1094, fc_surf_atoms);
             r_cna(regs, 0x1098, fc_surf_atoms);
+            r_cna(regs, 0x109c, 0);
             r_cna(regs, 0x1100, 0);
             r_cna(regs, 0x1104, 0);
             r_cna(regs, 0x1110, weight_addr);
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
+            r_cna(regs, 0x118c, (((inw / 16) - 1) << 16) | ((inw / 16) - 1));
         } else if fc_3x3 {
             // Tight 3-channel RGB 3x3 stride-2 first-conv.
             let oc_pad = align_up(oc as usize, 32) as u32;
@@ -1444,11 +1448,13 @@ fn emit_conv_normal(
             r_cna(regs, 0x1090, fc_units);
             r_cna(regs, 0x1094, fc_surf_atoms);
             r_cna(regs, 0x1098, fc_surf_atoms);
+            r_cna(regs, 0x109c, 0);
             r_cna(regs, 0x1100, 0);
             r_cna(regs, 0x1104, 0);
             r_cna(regs, 0x1110, weight_addr);
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
+            r_cna(regs, 0x118c, ((inw / 16) << 16) | ((inw / 16) - 1));
         } else {
             let oc_pad = align_up(oc as usize, 2) as u32;
             let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
@@ -1503,11 +1509,13 @@ fn emit_conv_normal(
             r_cna(regs, 0x1090, inw * 4);
             r_cna(regs, 0x1094, inw * full_inh);
             r_cna(regs, 0x1098, (inw * stg_irows + 3) & !3);
+            r_cna(regs, 0x109c, 0);
             r_cna(regs, 0x1100, 0);
             r_cna(regs, 0x1104, 0);
             r_cna(regs, 0x1110, weight_addr);
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
+            r_cna(regs, 0x118c, ((inw - 1) << 16) | (full_inh - 1));
         }
 
         let core_cfg = if fc_4x4 || fc_3x3 {
