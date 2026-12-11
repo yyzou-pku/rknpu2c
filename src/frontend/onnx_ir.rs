@@ -462,6 +462,83 @@ impl OnnxGraph {
         vid
     }
 
+    pub fn set_const_f32(&mut self, vid: ValueId, dims: Vec<i64>, data: &[f32]) {
+        let name = self.values[vid.0].name.clone();
+        let mut raw = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.values[vid.0].constant = Some(proto::TensorProto {
+            dims,
+            data_type: Some(1), // FLOAT
+            name: Some(name),
+            raw_data: Some(raw),
+            ..Default::default()
+        });
+    }
+
+    pub fn set_const_i64(&mut self, vid: ValueId, dims: Vec<i64>, data: &[i64]) {
+        let name = self.values[vid.0].name.clone();
+        self.values[vid.0].constant = Some(proto::TensorProto {
+            dims,
+            data_type: Some(7), // INT64
+            name: Some(name),
+            int64_data: data.to_vec(),
+            ..Default::default()
+        });
+    }
+
+    pub fn const_bool(&self, v: ValueId) -> Option<(Vec<i64>, Vec<bool>)> {
+        let tp = self.values[v.0].constant.as_ref()?;
+        if tp.data_type() != 9 {
+            return None;
+        }
+        let data = if !tp.int32_data.is_empty() {
+            tp.int32_data.iter().map(|&x| x != 0).collect()
+        } else {
+            tp.raw_data().iter().map(|&b| b != 0).collect()
+        };
+        Some((tp.dims.clone(), data))
+    }
+
+    pub fn set_const_bool(&mut self, vid: ValueId, dims: Vec<i64>, data: &[bool]) {
+        let name = self.values[vid.0].name.clone();
+        let raw: Vec<u8> = data.iter().map(|&b| u8::from(b)).collect();
+        self.values[vid.0].constant = Some(proto::TensorProto {
+            dims,
+            data_type: Some(9), // BOOL
+            name: Some(name),
+            raw_data: Some(raw),
+            ..Default::default()
+        });
+    }
+
+    /// Return known static positive dimensions for `v` (from its constant tensor or `value_info`).
+    pub fn static_shape(&self, v: ValueId) -> Option<Vec<i64>> {
+        if v.is_none() {
+            return None;
+        }
+        if let Some(tp) = &self.values[v.0].constant {
+            return Some(tp.dims.clone());
+        }
+        let vi = self.values[v.0].value_info.as_ref()?;
+        let t = match vi.r#type.as_ref()?.value.as_ref()? {
+            proto::type_proto::Value::TensorType(tt) => tt,
+            _ => return None,
+        };
+        let shape = t.shape.as_ref()?;
+        let mut dims = Vec::with_capacity(shape.dim.len());
+        for d in &shape.dim {
+            match d.value.as_ref()? {
+                proto::tensor_shape_proto::dimension::Value::DimValue(val) if *val > 0 => {
+                    dims.push(*val);
+                }
+                _ => return None,
+            }
+        }
+        Some(dims)
+    }
+
     /// Replace every use of `old` across all live ops and `self.outputs` with `new`.
     pub fn replace_all_uses(&mut self, old: ValueId, new: ValueId) {
         if old == new || old.is_none() {
@@ -523,6 +600,20 @@ impl OnnxGraph {
             .iter()
             .find(|a| a.name() == name)
             .map(|a| a.ints.clone())
+    }
+
+    pub fn set_attr_i(&mut self, id: OpId, name: &str, val: i64) {
+        if let Some(a) = self.ops[id.0].attrs.iter_mut().find(|a| a.name() == name) {
+            a.i = Some(val);
+            a.r#type = Some(2); // INT
+            return;
+        }
+        self.ops[id.0].attrs.push(proto::AttributeProto {
+            name: Some(name.to_string()),
+            i: Some(val),
+            r#type: Some(2),
+            ..Default::default()
+        });
     }
 
     pub fn set_attr_ints(&mut self, id: OpId, name: &str, vals: Vec<i64>) {
