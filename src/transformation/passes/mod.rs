@@ -12,6 +12,7 @@ pub mod layout;
 pub mod lut_canonicalize;
 pub mod nd_to_4d;
 pub mod pack_coefs;
+pub mod pattern;
 pub mod task_split;
 
 use crate::ir::engine::EngineGraph;
