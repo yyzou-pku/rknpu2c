@@ -1558,45 +1558,123 @@ fn build_qdq_model(
                 node.input[1] = w_dq_name;
 
                 // Analytical Bias Correction (IBC): compensate per-channel output mean drift
-                // caused by weight quantization: delta_b[oc] = sum_{ic,kh,kw} (W - W_hat) * E[x_ic].
+                // caused by weight quantization: delta_b[oc] = sum_{ic,kh,kw} (W - W_hat) * E[x_ic] * overlap(kh,kw).
                 // Purely local per layer (zero downstream double-counting) and O(weights) fast.
+                // Only applied when the input has >= 16 spatial/batch elements so E[x_ic] is a
+                // genuine statistical mean (not a single 1x1 vector after GlobalAveragePool).
                 let mut ibc_delta = vec![0.0f32; oc];
                 let mut has_ibc_delta = false;
                 if ibc && matches!(op.as_str(), "Conv" | "Gemm") && ch_axis == 0 {
-                    if let Some(in_mean) = calib.ch_mean.get(&in_orig) {
-                        let group = if op == "Conv" {
-                            node.attribute
-                                .iter()
-                                .find(|a| a.name() == "group")
-                                .map_or(1usize, |a| a.i().max(1) as usize)
-                        } else {
-                            1usize
-                        };
-                        let ic_per_g = w_dims.get(1).copied().unwrap_or(0) as usize;
-                        let spatial: usize = w_dims
-                            .get(2..)
-                            .map(|s| s.iter().map(|&d| d as usize).product::<usize>())
-                            .unwrap_or(1)
-                            .max(1);
-                        let oc_per_g = oc / group.max(1);
-                        if ic_per_g > 0 && oc_per_g > 0 && ic_per_g * group == in_mean.len() {
-                            for c in 0..oc {
-                                let g_idx = c / oc_per_g;
-                                let sc = w_scales[c];
-                                let mut corr = 0.0f64;
-                                for i in 0..ic_per_g {
-                                    let mu = in_mean[g_idx * ic_per_g + i] as f64;
-                                    let base = (c * ic_per_g + i) * spatial;
-                                    for k in 0..spatial {
-                                        let w_orig = w_f32[base + k] as f64;
-                                        let w_dq = (w_q[base + k] as f64) * (sc as f64);
-                                        corr += (w_orig - w_dq) * mu;
+                    let in_stat_elems = calib
+                        .shapes
+                        .get(&in_orig)
+                        .map(|sh| match sh.len() {
+                            4 => sh[0] * sh[2] * sh[3],
+                            2 => sh[0],
+                            _ => 0,
+                        })
+                        .unwrap_or(0);
+                    if in_stat_elems >= 16 {
+                        if let Some(in_mean) = calib.ch_mean.get(&in_orig) {
+                            let group = if op == "Conv" {
+                                node.attribute
+                                    .iter()
+                                    .find(|a| a.name() == "group")
+                                    .map_or(1usize, |a| a.i().max(1) as usize)
+                            } else {
+                                1usize
+                            };
+                            let ic_per_g = w_dims.get(1).copied().unwrap_or(0) as usize;
+                            let kh = w_dims.get(2).copied().unwrap_or(1).max(1) as usize;
+                            let kw = w_dims.get(3).copied().unwrap_or(1).max(1) as usize;
+                            let spatial = kh * kw;
+                            let oc_per_g = oc / group.max(1);
+
+                            // Exact per-tap valid (non-zero-padded) fraction for padded 2D Conv.
+                            let tap_frac: Vec<f64> = if op == "Conv" && spatial > 1 {
+                                let pads = node
+                                    .attribute
+                                    .iter()
+                                    .find(|a| a.name() == "pads")
+                                    .map(|a| a.ints.clone())
+                                    .unwrap_or_else(|| vec![0, 0, 0, 0]);
+                                let strides = node
+                                    .attribute
+                                    .iter()
+                                    .find(|a| a.name() == "strides")
+                                    .map(|a| a.ints.clone())
+                                    .unwrap_or_else(|| vec![1, 1]);
+                                let dilations = node
+                                    .attribute
+                                    .iter()
+                                    .find(|a| a.name() == "dilations")
+                                    .map(|a| a.ints.clone())
+                                    .unwrap_or_else(|| vec![1, 1]);
+                                let (in_h, in_w) = calib
+                                    .shapes
+                                    .get(&in_orig)
+                                    .filter(|s| s.len() == 4)
+                                    .map(|s| (s[2] as i64, s[3] as i64))
+                                    .unwrap_or((1, 1));
+                                let (pt, pl, pb, pr) = if pads.len() == 4 {
+                                    (pads[0], pads[1], pads[2], pads[3])
+                                } else {
+                                    (0, 0, 0, 0)
+                                };
+                                let (sh, sw) = (
+                                    strides.first().copied().unwrap_or(1).max(1),
+                                    strides.get(1).copied().unwrap_or(1).max(1),
+                                );
+                                let (dh, dw) = (
+                                    dilations.first().copied().unwrap_or(1).max(1),
+                                    dilations.get(1).copied().unwrap_or(1).max(1),
+                                );
+                                let out_h = ((in_h + pt + pb - dh * (kh as i64 - 1) - 1) / sh + 1).max(1);
+                                let out_w = ((in_w + pl + pr - dw * (kw as i64 - 1) - 1) / sw + 1).max(1);
+                                let mut fracs = Vec::with_capacity(spatial);
+                                for r in 0..kh as i64 {
+                                    let valid_y = (0..out_h)
+                                        .filter(|&oy| {
+                                            let iy = oy * sh - pt + r * dh;
+                                            iy >= 0 && iy < in_h
+                                        })
+                                        .count() as f64
+                                        / (out_h as f64);
+                                    for c_k in 0..kw as i64 {
+                                        let valid_x = (0..out_w)
+                                            .filter(|&ox| {
+                                                let ix = ox * sw - pl + c_k * dw;
+                                                ix >= 0 && ix < in_w
+                                            })
+                                            .count() as f64
+                                            / (out_w as f64);
+                                        fracs.push(valid_y * valid_x);
                                     }
                                 }
-                                if corr.is_finite() {
-                                    ibc_delta[c] = corr as f32;
-                                    if corr.abs() > 1e-6 {
-                                        has_ibc_delta = true;
+                                fracs
+                            } else {
+                                vec![1.0; spatial]
+                            };
+
+                            if ic_per_g > 0 && oc_per_g > 0 && ic_per_g * group == in_mean.len() {
+                                for c in 0..oc {
+                                    let g_idx = c / oc_per_g;
+                                    let sc = w_scales[c];
+                                    let mut corr = 0.0f64;
+                                    for i in 0..ic_per_g {
+                                        let mu = in_mean[g_idx * ic_per_g + i] as f64;
+                                        let base = (c * ic_per_g + i) * spatial;
+                                        for k in 0..spatial {
+                                            let w_orig = w_f32[base + k] as f64;
+                                            let w_dq = (w_q[base + k] as f64) * (sc as f64);
+                                            corr += (w_orig - w_dq) * mu * tap_frac[k];
+                                        }
+                                    }
+                                    if corr.is_finite() {
+                                        ibc_delta[c] = corr as f32;
+                                        if corr.abs() > 1e-6 {
+                                            has_ibc_delta = true;
+                                        }
                                     }
                                 }
                             }
@@ -2248,8 +2326,8 @@ mod tests {
         // under INT8 scale 1/127), input channel means = [0.0, 100.0].
         // Weight rounding error on ch 1 is +0.004 * 100.0 = +0.4 -> IBC should add +0.4 to bias!
         let mut g = proto::GraphProto::default();
-        g.input.push(make_value_info("x".into(), &[1, 2, 2, 2], 1));
-        g.output.push(make_value_info("y".into(), &[1, 1, 2, 2], 1));
+        g.input.push(make_value_info("x".into(), &[1, 2, 4, 4], 1));
+        g.output.push(make_value_info("y".into(), &[1, 1, 4, 4], 1));
         g.initializer
             .push(make_f32_tensor("w".into(), vec![1, 2, 1, 1], &[1.0, 0.003]));
         g.initializer.push(make_f32_tensor("b".into(), vec![1], &[0.0]));
@@ -2268,7 +2346,7 @@ mod tests {
             observed_ranges: HashMap::from([("x".into(), (-1.0, 100.0)), ("y".into(), (-1.0, 100.0))]),
             ch_abs_max: HashMap::new(),
             ch_mean: HashMap::from([("x".into(), vec![0.0, 100.0])]),
-            shapes: HashMap::from([("x".into(), vec![1, 2, 2, 2]), ("y".into(), vec![1, 1, 2, 2])]),
+            shapes: HashMap::from([("x".into(), vec![1, 2, 4, 4]), ("y".into(), vec![1, 1, 4, 4])]),
             symmetric_tensors: HashSet::new(),
             locked_tensors: HashSet::new(),
         };
