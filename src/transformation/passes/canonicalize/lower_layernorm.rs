@@ -4,10 +4,35 @@
 //! For high-dynamic-range Transformer streams (`sq_max > 64`), splits `xc^2` into low-range
 //! (`Mul` saturated at threshold `T`) and high-range (`SquareExcess` LUT) to preserve INT8 variance accuracy.
 
-use crate::ir::graph::{ActKind, GraphOp, NodeId, QuantParam, ValueRange};
-use crate::target::TargetSpec;
+use crate::ir::graph::{ActKind, DType, GraphOp, NodeId, QuantParam, TensorRole, ValueRange};
+use crate::target::{SocKind, TargetSpec};
 use crate::transformation::passes::pattern::{MatchScope, PatternRewriter, RewritePattern};
 use anyhow::Result;
+
+fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn add_const_f32(
+    rewriter: &mut PatternRewriter<'_>,
+    name: String,
+    shape: Vec<usize>,
+    vals: &[f32],
+) -> crate::ir::graph::TensorId {
+    let tid = rewriter.graph.add_tensor(
+        name,
+        shape,
+        DType::Fp32,
+        QuantParam::None,
+        TensorRole::Constant,
+        Some(f32_bytes(vals)),
+    );
+    tid
+}
 
 pub struct LowerLayerNormPattern;
 
@@ -24,7 +49,7 @@ impl RewritePattern for LowerLayerNormPattern {
         &self,
         node_id: NodeId,
         rewriter: &mut PatternRewriter<'_>,
-        _target: &TargetSpec,
+        target: &TargetSpec,
     ) -> Result<bool> {
         let n = rewriter.graph.node(node_id).clone();
         let GraphOp::LayerNorm { eps, var_max } = n.op else {
@@ -37,6 +62,267 @@ impl RewritePattern for LowerLayerNormPattern {
         let c_dim = x_sh[1];
         let mut one_sh = x_sh.clone();
         one_sh[1] = 1;
+
+        let conv1x1 = |group: u32, act: ActKind| GraphOp::Conv {
+            stride: [1, 1],
+            pads: [0, 0, 0, 0],
+            group,
+            dilation: [1, 1],
+            act,
+        };
+
+        // Native RV1126B (F3) all-FP16 LayerNorm lowering:
+        // Avoids INT8 mean truncation, xc^2 underflow, and norm_max crushing.
+        if target.soc == SocKind::Rv1126b && c_dim >= 16 && c_dim % 16 == 0 {
+            let mut sh16 = x_sh.clone();
+            sh16[1] = 16;
+
+            // 0. Ensure FP16 input
+            let x_fp16 = if x_dtype == DType::Fp16 {
+                x_tid
+            } else {
+                let t = rewriter.graph.add_intermediate(
+                    format!("{}_ln_x_fp16", n.name),
+                    x_sh.clone(),
+                    DType::Fp16,
+                    QuantParam::None,
+                );
+                rewriter.emit(
+                    format!("{}_ln_to_fp16", n.name),
+                    GraphOp::DataConvert { dst_dtype: DType::Fp16 },
+                    vec![x_tid],
+                    vec![t],
+                );
+                t
+            };
+
+            // 1. mu_neg = Conv1x1(x_fp16, w = -1/C, oc = 16) -> [1, 16, H, W]
+            let inv_c = 1.0f32 / (c_dim as f32);
+            let mu_w = add_const_f32(
+                rewriter,
+                format!("{}_ln_mu_w", n.name),
+                vec![16, c_dim, 1, 1],
+                &vec![-inv_c; 16 * c_dim],
+            );
+            let mu_b = add_const_f32(
+                rewriter,
+                format!("{}_ln_mu_b", n.name),
+                vec![16],
+                &vec![0.0f32; 16],
+            );
+            let mu_neg = rewriter.graph.add_intermediate(
+                format!("{}_ln_mu_neg", n.name),
+                sh16.clone(),
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.emit(
+                format!("{}_ln_mu_neg", n.name),
+                conv1x1(1, ActKind::None),
+                vec![x_fp16, mu_w, mu_b],
+                vec![mu_neg],
+            );
+
+            // 2. mu_neg_bcast = Conv1x1(mu_neg, w[oc, 0] = 1.0, oc = C) -> [1, C, H, W]
+            let mut bcast_mu_vals = vec![0.0f32; c_dim * 16];
+            for oc in 0..c_dim {
+                bcast_mu_vals[oc * 16] = 1.0;
+            }
+            let mu_bw = add_const_f32(
+                rewriter,
+                format!("{}_ln_mu_bw", n.name),
+                vec![c_dim, 16, 1, 1],
+                &bcast_mu_vals,
+            );
+            let zero_c = add_const_f32(
+                rewriter,
+                format!("{}_ln_zero_c", n.name),
+                vec![c_dim],
+                &vec![0.0f32; c_dim],
+            );
+            let mu_bcast = rewriter.graph.add_intermediate(
+                format!("{}_ln_mu_bcast", n.name),
+                x_sh.clone(),
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.emit(
+                format!("{}_ln_mu_bcast", n.name),
+                conv1x1(1, ActKind::None),
+                vec![mu_neg, mu_bw, zero_c],
+                vec![mu_bcast],
+            );
+
+            // 3. xc = Add(x_fp16, mu_neg_bcast)
+            let xc = rewriter.graph.add_intermediate(
+                format!("{}_ln_xc", n.name),
+                x_sh.clone(),
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.emit(
+                format!("{}_ln_xc", n.name),
+                GraphOp::Add,
+                vec![x_fp16, mu_bcast],
+                vec![xc],
+            );
+
+            // 4. sq = Mul(xc, xc)
+            let sq = rewriter.graph.add_intermediate(
+                format!("{}_ln_sq", n.name),
+                x_sh.clone(),
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.emit(
+                format!("{}_ln_sq", n.name),
+                GraphOp::Mul,
+                vec![xc, xc],
+                vec![sq],
+            );
+
+            // 5. inv_scaled = Conv1x1(sq, w = scale_v / C, oc = 16, act = Rsqrt(eps * scale_v))
+            // Scale small variances up so rsqrt_x_max >= 1.0 and f16(16384 / x_max) never overflows.
+            let vm = var_max.unwrap_or(16.0).max(1e-4);
+            let scale_v = (1.0 / vm).max(1.0);
+            let rsqrt_x_max = (vm * scale_v * 1.25).max(1.0);
+            let eps_s = (eps * scale_v).max(1e-12);
+            let rsqrt_y_max = (1.0 / eps_s.sqrt()).clamp(1.0, 256.0);
+
+            let inv_w = add_const_f32(
+                rewriter,
+                format!("{}_ln_inv_w", n.name),
+                vec![16, c_dim, 1, 1],
+                &vec![scale_v * inv_c; 16 * c_dim],
+            );
+            let inv_b = add_const_f32(
+                rewriter,
+                format!("{}_ln_inv_b", n.name),
+                vec![16],
+                &vec![0.0f32; 16],
+            );
+            let inv_tid = rewriter.graph.add_intermediate(
+                format!("{}_ln_inv", n.name),
+                sh16,
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.graph.tensors[inv_tid.0].qmeta.pre_act_range =
+                Some(ValueRange::new(0.0, rsqrt_x_max));
+            rewriter.graph.tensors[inv_tid.0].qmeta.calib_range =
+                Some(ValueRange::new(0.0, rsqrt_y_max));
+            rewriter.emit(
+                format!("{}_ln_inv", n.name),
+                conv1x1(1, ActKind::rsqrt(eps_s)),
+                vec![sq, inv_w, inv_b],
+                vec![inv_tid],
+            );
+
+            // 6. inv_bcast = Conv1x1(inv_scaled, w[oc, 0] = sqrt(scale_v), oc = C)
+            let sqrt_sv = scale_v.sqrt();
+            let mut bcast_inv_vals = vec![0.0f32; c_dim * 16];
+            for oc in 0..c_dim {
+                bcast_inv_vals[oc * 16] = sqrt_sv;
+            }
+            let inv_bw = add_const_f32(
+                rewriter,
+                format!("{}_ln_inv_bw", n.name),
+                vec![c_dim, 16, 1, 1],
+                &bcast_inv_vals,
+            );
+            let zero_c2 = add_const_f32(
+                rewriter,
+                format!("{}_ln_zero_c2", n.name),
+                vec![c_dim],
+                &vec![0.0f32; c_dim],
+            );
+            let inv_bcast = rewriter.graph.add_intermediate(
+                format!("{}_ln_inv_bcast", n.name),
+                x_sh.clone(),
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.emit(
+                format!("{}_ln_inv_bcast", n.name),
+                conv1x1(1, ActKind::None),
+                vec![inv_tid, inv_bw, zero_c2],
+                vec![inv_bcast],
+            );
+
+            // 7. norm = Mul(xc, inv_bcast)
+            let norm = rewriter.graph.add_intermediate(
+                format!("{}_ln_norm", n.name),
+                x_sh.clone(),
+                DType::Fp16,
+                QuantParam::None,
+            );
+            rewriter.emit(
+                format!("{}_ln_norm", n.name),
+                GraphOp::Mul,
+                vec![xc, inv_bcast],
+                vec![norm],
+            );
+
+            // 8. y_fp16 = DWConv1x1(norm, gamma_fp32, beta_fp32)
+            let gamma_f: Vec<f32> = rewriter.graph.tensors[g_tid.0]
+                .const_data
+                .as_deref()
+                .unwrap_or(&[])
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let beta_f: Vec<f32> = rewriter.graph.tensors[b_tid.0]
+                .const_data
+                .as_deref()
+                .unwrap_or(&[])
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let g_vals: Vec<f32> = (0..c_dim).map(|c| *gamma_f.get(c).unwrap_or(&1.0)).collect();
+            let b_vals: Vec<f32> = (0..c_dim).map(|c| *beta_f.get(c).unwrap_or(&0.0)).collect();
+            let dw_w = add_const_f32(
+                rewriter,
+                format!("{}_ln_dw_w", n.name),
+                vec![c_dim, 1, 1, 1],
+                &g_vals,
+            );
+            let dw_b = add_const_f32(
+                rewriter,
+                format!("{}_ln_dw_b", n.name),
+                vec![c_dim],
+                &b_vals,
+            );
+
+            let out_dtype = rewriter.graph.tensors[final_out.0].dtype;
+            if out_dtype == DType::Fp16 {
+                rewriter.emit(
+                    format!("{}_ln_affine", n.name),
+                    conv1x1(c_dim as u32, ActKind::None),
+                    vec![norm, dw_w, dw_b],
+                    vec![final_out],
+                );
+            } else {
+                let y_fp16 = rewriter.graph.add_intermediate(
+                    format!("{}_ln_y_fp16", n.name),
+                    x_sh,
+                    DType::Fp16,
+                    QuantParam::None,
+                );
+                rewriter.emit(
+                    format!("{}_ln_affine", n.name),
+                    conv1x1(c_dim as u32, ActKind::None),
+                    vec![norm, dw_w, dw_b],
+                    vec![y_fp16],
+                );
+                rewriter.emit(
+                    format!("{}_ln_to_i8", n.name),
+                    GraphOp::DataConvert { dst_dtype: out_dtype },
+                    vec![y_fp16],
+                    vec![final_out],
+                );
+            }
+            return Ok(true);
+        }
 
         let x_sc = match x_quant {
             QuantParam::PerTensor { scale, .. } => scale.max(1e-6),
@@ -224,10 +510,16 @@ impl RewritePattern for LowerLayerNormPattern {
             gb_bytes.extend_from_slice(&bi.to_le_bytes());
         }
         let dw_w = rewriter.graph.add_weight_i8(format!("{}_ln_dw_w", n.name), vec![c_dim, 1, 1, 1], gw_sc.clone(), gw_q);
+        rewriter.graph.tensors[dw_w.0].fp32_const = Some(
+            (0..c_dim).map(|c| *gamma_f.get(c).unwrap_or(&1.0)).collect(),
+        );
         let dw_b = rewriter.graph.add_bias_i32(
             format!("{}_ln_dw_b", n.name),
             gw_sc.iter().map(|&s| norm_sc * s).collect(),
             gb_bytes,
+        );
+        rewriter.graph.tensors[dw_b.0].fp32_const = Some(
+            (0..c_dim).map(|c| *beta_f.get(c).unwrap_or(&0.0)).collect(),
         );
         rewriter.emit(format!("{}_ln_affine", n.name), conv1x1(c_dim as u32, ActKind::None), vec![norm_tid, dw_w, dw_b], vec![final_out]);
         Ok(true)

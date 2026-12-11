@@ -38,6 +38,23 @@ impl MixedPrecisionPass {
         }
     }
 
+    fn matches_pattern(&self, name: &str) -> bool {
+        if self.fp16_layers.contains(name) {
+            return true;
+        }
+        self.fp16_layers.iter().any(|pat| {
+            if let Some(sub) = pat.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+                name.contains(sub)
+            } else if let Some(suf) = pat.strip_prefix('*') {
+                name.ends_with(suf)
+            } else if let Some(pre) = pat.strip_suffix('*') {
+                name.starts_with(pre)
+            } else {
+                false
+            }
+        })
+    }
+
     fn op_supports_fp16(op: &GraphOp, graph: &Graph, inputs: &[TensorId], outputs: &[TensorId]) -> bool {
         // Require > 8 output channels (>= 2 FP16 surfaces) so dual-surface FP16->I8 and
         // 2-surface DPU WDMA paths are always valid on RV1126B F3.
@@ -105,9 +122,13 @@ impl GraphPass for MixedPrecisionPass {
                 Some(&t) => t,
                 None => continue,
             };
+            // Skip nodes already lowered natively to FP16 (e.g. FP16 LayerNorm).
+            if graph.tensors[out_tid.0].dtype == DType::Fp16 {
+                continue;
+            }
             if graph.tensors[out_tid.0].may_overflow_fp16() {
-                if self.fp16_layers.contains(&node.name)
-                    || self.fp16_layers.contains(&graph.tensors[out_tid.0].name)
+                if self.matches_pattern(&node.name)
+                    || self.matches_pattern(&graph.tensors[out_tid.0].name)
                 {
                     eprintln!(
                         "[mixed_precision] Skipping '{}' (output '{}' may overflow FP16)",
@@ -118,7 +139,7 @@ impl GraphPass for MixedPrecisionPass {
             }
             eligible_nodes.push((node.id, out_tid));
             let out_name = &graph.tensors[out_tid.0].name;
-            if self.fp16_layers.contains(&node.name) || self.fp16_layers.contains(out_name) {
+            if self.matches_pattern(&node.name) || self.matches_pattern(out_name) {
                 fp16_nodes.insert(node.id);
             }
         }
@@ -246,6 +267,7 @@ impl GraphPass for MixedPrecisionPass {
         //    at every Int8 -> Fp16 and Fp16 -> Int8 boundary.
         let mut i8_to_fp16_cache: HashMap<TensorId, TensorId> = HashMap::new();
         let mut fp16_to_i8_cache: HashMap<TensorId, TensorId> = HashMap::new();
+        let mut alias: HashMap<TensorId, TensorId> = HashMap::new();
         let old_nodes = std::mem::take(&mut graph.nodes);
         let mut new_nodes: Vec<GraphNode> = Vec::with_capacity(old_nodes.len() + fp16_nodes.len() * 2);
 
@@ -253,7 +275,24 @@ impl GraphPass for MixedPrecisionPass {
             if node.dead {
                 continue;
             }
-            let node_is_fp16 = fp16_nodes.contains(&node.id);
+            for inp in &mut node.inputs {
+                while let Some(&mapped) = alias.get(inp) {
+                    *inp = mapped;
+                }
+            }
+            if let GraphOp::DataConvert { dst_dtype } = node.op {
+                if let (Some(&src), Some(&dst)) = (node.inputs.first(), node.outputs.first()) {
+                    if graph.tensors[src.0].dtype == dst_dtype && !graph.outputs.contains(&dst) {
+                        alias.insert(dst, src);
+                        continue;
+                    }
+                }
+            }
+            let node_is_fp16 = fp16_nodes.contains(&node.id)
+                || node
+                    .outputs
+                    .first()
+                    .is_some_and(|&t| graph.tensors[t.0].dtype == DType::Fp16);
             let is_cvt = matches!(node.op, GraphOp::DataConvert { .. });
 
             // If a Conv node is promoted to FP16, convert its INT8 weights & INT32 biases to F32
