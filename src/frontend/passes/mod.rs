@@ -1,0 +1,518 @@
+//! Pre-quantization FP32 ONNX graph optimization pipeline (`OnnxPassManager` over `OnnxGraph`).
+//!
+//! Each pass lives in its own module under `frontend/passes/` and implements `OnnxPass`:
+//! - `cleanup`: Identity/Dropout removal, Constant->Initializer, +/-inf clamping, opset-9 upgrade.
+//! - `const_fold`: General compile-time constant folding (`Shape`, `ConstantOfShape`, `Equal`, `Where`, ...).
+//! - `conv_affine`: Conv+BN, Conv/ConvTranspose+Add, Conv/MatMul+Mul/Div, and standalone BN lowering.
+//! - `elemwise`: Algebraic identities, Relu/Clip collapse, scalar Mul/Add, Concat flatten, parallel Conv merge.
+//! - `pad_fusion`: Absorb constant-zero 4D `Pad` into `Conv` / `-inf Pad` into `MaxPool`.
+//! - `layout`: `TransposeMeshPass`, `LayoutSimplifyPass` (`Transpose`/`Reshape`), and DCE.
+
+pub mod cleanup;
+pub mod const_fold;
+pub mod conv_affine;
+pub mod elemwise;
+pub mod layout;
+pub mod pad_fusion;
+
+use crate::frontend::onnx::proto;
+use crate::frontend::onnx_ir::OnnxGraph;
+use anyhow::{anyhow, Result};
+
+pub use cleanup::CleanupPass;
+pub use const_fold::ConstantFoldPass;
+pub use conv_affine::{ConvAffineFoldPass, StandaloneBnLowerPass};
+pub use elemwise::ElemwiseSimplifyPass;
+pub use layout::{LayoutSimplifyPass, TransposeMeshPass};
+pub use pad_fusion::PadFusionPass;
+
+pub trait OnnxPass {
+    fn name(&self) -> &'static str;
+    fn run(&self, graph: &mut OnnxGraph) -> bool;
+}
+
+pub struct OnnxPassManager {
+    passes: Vec<Box<dyn OnnxPass>>,
+    max_rounds: usize,
+}
+
+impl OnnxPassManager {
+    pub fn new() -> Self {
+        Self {
+            passes: Vec::new(),
+            max_rounds: 6,
+        }
+    }
+
+    pub fn add<P: OnnxPass + 'static>(&mut self, pass: P) {
+        self.passes.push(Box::new(pass));
+    }
+
+    pub fn run(&self, graph: &mut OnnxGraph) -> bool {
+        let mut any_changed = false;
+        for _ in 0..self.max_rounds {
+            let mut round_changed = false;
+            for p in &self.passes {
+                if p.run(graph) {
+                    graph.rebuild_use_def();
+                    round_changed = true;
+                    any_changed = true;
+                }
+            }
+            if !round_changed {
+                break;
+            }
+        }
+        any_changed
+    }
+}
+
+
+/// Top-level pre-quantization ONNX optimization pipeline over `ModelProto`.
+pub fn optimize_float_model(
+    model: &mut proto::ModelProto,
+    override_shape: Option<&[usize]>,
+) -> Result<()> {
+    let has_upsample = model
+        .graph
+        .as_ref()
+        .map(|g| g.node.iter().any(|n| n.op_type() == "Upsample"))
+        .unwrap_or(false);
+    if has_upsample {
+        for op in &mut model.opset_import {
+            let dom = op.domain();
+            if (dom.is_empty() || dom == "ai.onnx") && op.version() < 11 {
+                op.version = Some(11);
+            }
+        }
+    }
+
+    let gp = model
+        .graph
+        .as_mut()
+        .ok_or_else(|| anyhow!("ONNX model has no graph"))?;
+
+    let mut og = OnnxGraph::from_graph_proto(gp);
+
+    if let Some(shape) = override_shape {
+        if let Some(&in0) = og.inputs.first() {
+            let name = og.val(in0).name.clone();
+            og.values[in0.0].value_info =
+                Some(crate::frontend::quantize::make_value_info(name, shape, 1));
+        }
+        // Clear stale dynamic shapes so static shape inference runs cleanly.
+        for v in og.values.iter_mut().skip(1) {
+            if !og.inputs.contains(&v.id) {
+                v.value_info = None;
+            }
+        }
+    }
+
+    let mut pm = OnnxPassManager::new();
+    pm.add(CleanupPass {
+        upgrade_opset9_slice: has_upsample,
+    });
+    pm.add(ConstantFoldPass);
+    pm.add(ConvAffineFoldPass);
+    pm.add(ElemwiseSimplifyPass);
+    pm.add(PadFusionPass);
+    pm.add(TransposeMeshPass);
+    pm.add(LayoutSimplifyPass);
+    pm.run(&mut og);
+
+    // Lower any remaining standalone BatchNormalization after Conv+BN folding has converged.
+    if StandaloneBnLowerPass.run(&mut og) {
+        og.rebuild_use_def();
+    }
+
+    *gp = og.to_graph_proto();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_fusion_and_transpose_cancellation() {
+        let mut gp = proto::GraphProto {
+            name: Some("opt_test".to_string()),
+            ..Default::default()
+        };
+        gp.input.push(proto::ValueInfoProto {
+            name: Some("x".to_string()),
+            ..Default::default()
+        });
+        gp.output.push(proto::ValueInfoProto {
+            name: Some("y".to_string()),
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("pads".to_string()),
+            dims: vec![8],
+            data_type: Some(7),
+            int64_data: vec![0, 0, 1, 2, 0, 0, 1, 2],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w".to_string()),
+            dims: vec![4, 3, 3, 3],
+            data_type: Some(1),
+            float_data: vec![1.0; 4 * 3 * 3 * 3],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            name: Some("pad0".to_string()),
+            op_type: Some("Pad".to_string()),
+            input: vec!["x".to_string(), "pads".to_string()],
+            output: vec!["x_pad".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            name: Some("conv0".to_string()),
+            op_type: Some("Conv".to_string()),
+            input: vec!["x_pad".to_string(), "w".to_string()],
+            output: vec!["c0".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("pads".to_string()),
+                r#type: Some(7),
+                ints: vec![1, 1, 1, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            name: Some("tp1".to_string()),
+            op_type: Some("Transpose".to_string()),
+            input: vec!["c0".to_string()],
+            output: vec!["t1".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("perm".to_string()),
+                r#type: Some(7),
+                ints: vec![0, 2, 3, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            name: Some("tp2".to_string()),
+            op_type: Some("Transpose".to_string()),
+            input: vec!["t1".to_string()],
+            output: vec!["y".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("perm".to_string()),
+                r#type: Some(7),
+                ints: vec![0, 3, 1, 2],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(gp),
+            ..Default::default()
+        };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        assert_eq!(g.node.len(), 1);
+        assert_eq!(g.node[0].op_type(), "Conv");
+        assert_eq!(g.node[0].input[0], "x");
+        let pads = g.node[0]
+            .attribute
+            .iter()
+            .find(|a| a.name() == "pads")
+            .unwrap()
+            .ints
+            .clone();
+        assert_eq!(pads, vec![2, 3, 2, 3]);
+    }
+
+    #[test]
+    fn constant_fold_shape_chain_and_arithmetic() {
+        let mut gp = proto::GraphProto {
+            name: Some("cf_test".to_string()),
+            ..Default::default()
+        };
+        gp.input.push(crate::frontend::quantize::make_value_info(
+            "x".to_string(),
+            &[1, 8, 4, 4],
+            1,
+        ));
+        gp.output.push(proto::ValueInfoProto {
+            name: Some("y".to_string()),
+            ..Default::default()
+        });
+        // Shape(x) -> Gather(idx=0) -> Unsqueeze(0) -> Concat([batch, -1]) -> Reshape(x, shape)
+        gp.initializer.push(proto::TensorProto {
+            name: Some("idx0".to_string()),
+            dims: vec![],
+            data_type: Some(7),
+            int64_data: vec![0],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("neg1".to_string()),
+            dims: vec![1],
+            data_type: Some(7),
+            int64_data: vec![-1],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("ax0".to_string()),
+            dims: vec![1],
+            data_type: Some(7),
+            int64_data: vec![0],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Shape".to_string()),
+            input: vec!["x".to_string()],
+            output: vec!["sh".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Gather".to_string()),
+            input: vec!["sh".to_string(), "idx0".to_string()],
+            output: vec!["b0".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Unsqueeze".to_string()),
+            input: vec!["b0".to_string(), "ax0".to_string()],
+            output: vec!["b1".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Concat".to_string()),
+            input: vec!["b1".to_string(), "neg1".to_string()],
+            output: vec!["new_shape".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("axis".to_string()),
+                r#type: Some(2),
+                i: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Reshape".to_string()),
+            input: vec!["x".to_string(), "new_shape".to_string()],
+            output: vec!["y".to_string()],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(gp),
+            ..Default::default()
+        };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        // Entire Shape -> Gather -> Unsqueeze -> Concat folded into a single constant!
+        assert_eq!(g.node.len(), 1);
+        assert_eq!(g.node[0].op_type(), "Reshape");
+        let sh_init = g
+            .initializer
+            .iter()
+            .find(|t| t.name() == "new_shape")
+            .expect("new_shape should be folded into initializer");
+        assert_eq!(sh_init.int64_data, vec![1, -1]);
+    }
+
+    #[test]
+    fn elemwise_simplify_and_parallel_conv_merge() {
+        let mut gp = proto::GraphProto {
+            name: Some("par_conv_test".to_string()),
+            ..Default::default()
+        };
+        gp.input.push(proto::ValueInfoProto {
+            name: Some("x".to_string()),
+            ..Default::default()
+        });
+        gp.output.push(proto::ValueInfoProto {
+            name: Some("y".to_string()),
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w1".to_string()),
+            dims: vec![2, 3, 1, 1],
+            data_type: Some(1),
+            float_data: vec![1.0; 6],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w2".to_string()),
+            dims: vec![4, 3, 1, 1],
+            data_type: Some(1),
+            float_data: vec![2.0; 12],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("zero".to_string()),
+            dims: vec![],
+            data_type: Some(1),
+            float_data: vec![0.0],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Add".to_string()),
+            input: vec!["x".to_string(), "zero".to_string()],
+            output: vec!["x0".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Conv".to_string()),
+            input: vec!["x0".to_string(), "w1".to_string()],
+            output: vec!["c1".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Conv".to_string()),
+            input: vec!["x0".to_string(), "w2".to_string()],
+            output: vec!["c2".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Concat".to_string()),
+            input: vec!["c1".to_string(), "c2".to_string()],
+            output: vec!["cat".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("axis".to_string()),
+                r#type: Some(2),
+                i: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Relu".to_string()),
+            input: vec!["cat".to_string()],
+            output: vec!["r1".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Relu".to_string()),
+            input: vec!["r1".to_string()],
+            output: vec!["y".to_string()],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(gp),
+            ..Default::default()
+        };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        // Add(0), second Conv, Concat, and second Relu all eliminated -> Conv(oc=6) -> Relu!
+        assert_eq!(g.node.len(), 2);
+        assert_eq!(g.node[0].op_type(), "Conv");
+        assert_eq!(g.node[0].input[0], "x");
+        assert_eq!(g.node[1].op_type(), "Relu");
+        let w_name = &g.node[0].input[1];
+        let w_init = g.initializer.iter().find(|t| t.name() == w_name).unwrap();
+        assert_eq!(w_init.dims, vec![6, 3, 1, 1]);
+    }
+
+    #[test]
+    fn transpose_mesh_cancels_across_activation_and_concat() {
+        let mut gp = proto::GraphProto {
+            name: Some("tp_mesh_test".to_string()),
+            ..Default::default()
+        };
+        gp.input.push(proto::ValueInfoProto {
+            name: Some("a".to_string()),
+            ..Default::default()
+        });
+        gp.input.push(proto::ValueInfoProto {
+            name: Some("b".to_string()),
+            ..Default::default()
+        });
+        gp.output.push(proto::ValueInfoProto {
+            name: Some("y".to_string()),
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("sc".to_string()),
+            dims: vec![],
+            data_type: Some(1),
+            float_data: vec![0.5],
+            ..Default::default()
+        });
+        // Transpose(a, [0,2,3,1]) + Transpose(b, [0,2,3,1]) -> Concat(axis=3) -> Relu -> Mul(0.5) -> Transpose([0,3,1,2])
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Transpose".to_string()),
+            input: vec!["a".to_string()],
+            output: vec!["at".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("perm".to_string()),
+                r#type: Some(7),
+                ints: vec![0, 2, 3, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Transpose".to_string()),
+            input: vec!["b".to_string()],
+            output: vec!["bt".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("perm".to_string()),
+                r#type: Some(7),
+                ints: vec![0, 2, 3, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Concat".to_string()),
+            input: vec!["at".to_string(), "bt".to_string()],
+            output: vec!["cat".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("axis".to_string()),
+                r#type: Some(2),
+                i: Some(3),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Relu".to_string()),
+            input: vec!["cat".to_string()],
+            output: vec!["r".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Mul".to_string()),
+            input: vec!["r".to_string(), "sc".to_string()],
+            output: vec!["m".to_string()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Transpose".to_string()),
+            input: vec!["m".to_string()],
+            output: vec!["y".to_string()],
+            attribute: vec![proto::AttributeProto {
+                name: Some("perm".to_string()),
+                r#type: Some(7),
+                ints: vec![0, 3, 1, 2],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(gp),
+            ..Default::default()
+        };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        // All 3 Transposes completely cancelled -> Concat(axis=1) -> Relu -> Mul(0.5)!
+        assert_eq!(g.node.len(), 3);
+        assert_eq!(g.node[0].op_type(), "Concat");
+        assert_eq!(
+            g.node[0].attribute.iter().find(|a| a.name() == "axis").unwrap().i(),
+            1
+        );
+        assert_eq!(g.node[1].op_type(), "Relu");
+        assert_eq!(g.node[2].op_type(), "Mul");
+    }
+}

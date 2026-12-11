@@ -1,0 +1,394 @@
+//! Conv/MatMul affine folding (`ConvAffineFoldPass`) and standalone BN lowering (`StandaloneBnLowerPass`).
+
+use crate::frontend::onnx::proto;
+use crate::frontend::onnx_ir::{OnnxGraph, ValueId};
+use super::OnnxPass;
+
+// ---------------------------------------------------------------------------
+// Pass 2: ConvAffineFoldPass (Conv+BN, Conv/ConvTranspose+Add, Conv+Mul/Div)
+// ---------------------------------------------------------------------------
+pub struct ConvAffineFoldPass;
+
+impl OnnxPass for ConvAffineFoldPass {
+    fn name(&self) -> &'static str {
+        "ConvAffineFold"
+    }
+
+    fn run(&self, g: &mut OnnxGraph) -> bool {
+        let mut changed = false;
+
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead {
+                continue;
+            }
+            let op_type = g.op(oid).op_type.clone();
+            if op_type != "Conv" && op_type != "ConvTranspose" {
+                continue;
+            }
+            let Some(&out_vid) = g.op(oid).outputs.first() else {
+                continue;
+            };
+            let Some(u_id) = g.single_user(out_vid) else {
+                continue;
+            };
+            let u_type = g.op(u_id).op_type.clone();
+
+            // Pattern 1: Conv + BatchNormalization
+            if op_type == "Conv" && u_type == "BatchNormalization" {
+                let bn_ins = g.op(u_id).inputs.clone();
+                let conv_ins = g.op(oid).inputs.clone();
+                if bn_ins.len() >= 5
+                    && bn_ins[0] == out_vid
+                    && bn_ins[1..5].iter().all(|&v| g.is_const(v))
+                    && conv_ins.len() >= 2
+                {
+                    if let (
+                        Some((w_dims, w)),
+                        Some((_, gamma)),
+                        Some((_, beta)),
+                        Some((_, mean)),
+                        Some((_, var)),
+                    ) = (
+                        g.const_f32(conv_ins[1]),
+                        g.const_f32(bn_ins[1]),
+                        g.const_f32(bn_ins[2]),
+                        g.const_f32(bn_ins[3]),
+                        g.const_f32(bn_ins[4]),
+                    ) {
+                        let oc = w_dims[0] as usize;
+                        if oc > 0
+                            && gamma.len() == oc
+                            && beta.len() == oc
+                            && mean.len() == oc
+                            && var.len() == oc
+                        {
+                            let b = if conv_ins.len() > 2 && !conv_ins[2].is_none() {
+                                g.const_f32(conv_ins[2])
+                                    .map(|(_, d)| d)
+                                    .unwrap_or_else(|| vec![0.0; oc])
+                            } else {
+                                vec![0.0; oc]
+                            };
+                            let eps = g.attr_f(u_id, "epsilon").unwrap_or(1e-5);
+                            let stride_c = w.len() / oc;
+                            let mut w_new = vec![0.0f32; w.len()];
+                            let mut b_new = vec![0.0f32; oc];
+                            for c in 0..oc {
+                                let scale = gamma[c] / (var[c] + eps).sqrt();
+                                b_new[c] = (b[c] - mean[c]) * scale + beta[c];
+                                let base = c * stride_c;
+                                for k in 0..stride_c {
+                                    w_new[base + k] = w[base + k] * scale;
+                                }
+                            }
+                            let w_prefix = format!("{}_bnf", g.val(conv_ins[1]).name);
+                            let b_prefix = format!("{}_bnf_b", g.op(oid).name);
+                            let new_w = g.add_const_f32(&w_prefix, w_dims, &w_new);
+                            let new_b = g.add_const_f32(&b_prefix, vec![oc as i64], &b_new);
+                            let bn_out = g.op(u_id).outputs[0];
+
+                            let conv_op = g.op_mut(oid);
+                            conv_op.inputs[1] = new_w;
+                            if conv_op.inputs.len() > 2 {
+                                conv_op.inputs[2] = new_b;
+                            } else {
+                                conv_op.inputs.push(new_b);
+                            }
+                            conv_op.outputs[0] = bn_out;
+                            g.erase_op(u_id);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Pattern 2: Conv / ConvTranspose + Add(const)
+            if u_type == "Add" && g.op(u_id).inputs.len() == 2 {
+                let u_ins = g.op(u_id).inputs.clone();
+                let other = if u_ins[0] == out_vid { u_ins[1] } else { u_ins[0] };
+                let conv_ins = g.op(oid).inputs.clone();
+                if let (Some((_, b_arr)), Some((w_dims, _))) =
+                    (g.const_f32(other), g.const_f32(conv_ins[1]))
+                {
+                    let oc = if op_type == "ConvTranspose" && w_dims.len() >= 2 {
+                        w_dims[1] as usize
+                    } else {
+                        w_dims[0] as usize
+                    };
+                    if oc > 0 && (b_arr.len() == oc || b_arr.len() == 1) {
+                        let mut b_new = if conv_ins.len() > 2 && !conv_ins[2].is_none() {
+                            g.const_f32(conv_ins[2])
+                                .map(|(_, d)| d)
+                                .unwrap_or_else(|| vec![0.0; oc])
+                        } else {
+                            vec![0.0; oc]
+                        };
+                        for c in 0..oc {
+                            b_new[c] += if b_arr.len() == 1 { b_arr[0] } else { b_arr[c] };
+                        }
+                        let b_prefix = format!("{}_folded_b", g.op(oid).name);
+                        let new_b = g.add_const_f32(&b_prefix, vec![oc as i64], &b_new);
+                        let add_out = g.op(u_id).outputs[0];
+
+                        let conv_op = g.op_mut(oid);
+                        if conv_op.inputs.len() > 2 {
+                            conv_op.inputs[2] = new_b;
+                        } else {
+                            conv_op.inputs.push(new_b);
+                        }
+                        conv_op.outputs[0] = add_out;
+                        g.erase_op(u_id);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern 3: Conv + Mul(const) or Conv + Div(const), or
+            // Conv -> [single-use Reshape/Transpose]* -> Mul/Div(scalar) (Attention 1/sqrt(d)).
+            if op_type == "Conv" {
+                let mut cur_vid = out_vid;
+                let mut cur_uid = u_id;
+                let mut hops = 0usize;
+                while hops < 4
+                    && matches!(g.op(cur_uid).op_type.as_str(), "Reshape" | "Transpose")
+                {
+                    let Some(&next_v) = g.op(cur_uid).outputs.first() else {
+                        break;
+                    };
+                    let Some(next_u) = g.single_user(next_v) else {
+                        break;
+                    };
+                    cur_vid = next_v;
+                    cur_uid = next_u;
+                    hops += 1;
+                }
+                let cu_type = g.op(cur_uid).op_type.clone();
+                if (cu_type == "Mul" || cu_type == "Div") && g.op(cur_uid).inputs.len() == 2 {
+                    let u_ins = g.op(cur_uid).inputs.clone();
+                    let other = if cu_type == "Div" {
+                        if u_ins[0] != cur_vid {
+                            ValueId::NONE
+                        } else {
+                            u_ins[1]
+                        }
+                    } else if u_ins[0] == cur_vid {
+                        u_ins[1]
+                    } else {
+                        u_ins[0]
+                    };
+                    let conv_ins = g.op(oid).inputs.clone();
+                    if !other.is_none() {
+                        if let (Some((_, c_arr)), Some((w_dims, mut w_new))) =
+                            (g.const_f32(other), g.const_f32(conv_ins[1]))
+                        {
+                            let oc = w_dims[0] as usize;
+                            // When hopping across Reshape/Transpose, only scalar multipliers are
+                            // channel-permutation invariant; direct Conv->Mul allows per-channel too.
+                            let shape_ok = oc > 0
+                                && (c_arr.len() == 1 || (hops == 0 && c_arr.len() == oc));
+                            if shape_ok {
+                                let scales: Vec<f32> = (0..oc)
+                                    .map(|c| {
+                                        let v = if c_arr.len() == 1 { c_arr[0] } else { c_arr[c] };
+                                        if cu_type == "Div" { 1.0 / v } else { v }
+                                    })
+                                    .collect();
+                                if scales.iter().all(|s| s.is_finite()) {
+                                    let stride_c = w_new.len() / oc;
+                                    for c in 0..oc {
+                                        let s = scales[c];
+                                        let base = c * stride_c;
+                                        for k in 0..stride_c {
+                                            w_new[base + k] *= s;
+                                        }
+                                    }
+                                    let w_prefix = format!("{}_mulf", g.val(conv_ins[1]).name);
+                                    let new_w = g.add_const_f32(&w_prefix, w_dims, &w_new);
+                                    let new_b_opt = if conv_ins.len() > 2 && !conv_ins[2].is_none() {
+                                        g.const_f32(conv_ins[2]).map(|(_, mut b)| {
+                                            for c in 0..oc.min(b.len()) {
+                                                b[c] *= scales[c];
+                                            }
+                                            let b_prefix = format!("{}_mulf_b", g.op(oid).name);
+                                            g.add_const_f32(&b_prefix, vec![b.len() as i64], &b)
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let mul_out = g.op(cur_uid).outputs[0];
+
+                                    let conv_op = g.op_mut(oid);
+                                    conv_op.inputs[1] = new_w;
+                                    if let Some(nb) = new_b_opt {
+                                        conv_op.inputs[2] = nb;
+                                    }
+                                    if hops == 0 {
+                                        conv_op.outputs[0] = mul_out;
+                                    } else {
+                                        g.replace_all_uses(mul_out, cur_vid);
+                                    }
+                                    g.erase_op(cur_uid);
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pattern 4: Static-weight MatMul(x, W_const) -> [single-use Reshape/Transpose]* -> Mul/Div(scalar)
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "MatMul" || g.op(oid).inputs.len() != 2 {
+                continue;
+            }
+            let w_vid = g.op(oid).inputs[1];
+            if !g.is_const(w_vid) {
+                continue;
+            }
+            let Some(&out_vid) = g.op(oid).outputs.first() else {
+                continue;
+            };
+            let Some(mut cur_uid) = g.single_user(out_vid) else {
+                continue;
+            };
+            let mut cur_vid = out_vid;
+            let mut hops = 0usize;
+            while hops < 4
+                && matches!(g.op(cur_uid).op_type.as_str(), "Reshape" | "Transpose")
+            {
+                let Some(&next_v) = g.op(cur_uid).outputs.first() else {
+                    break;
+                };
+                let Some(next_u) = g.single_user(next_v) else {
+                    break;
+                };
+                cur_vid = next_v;
+                cur_uid = next_u;
+                hops += 1;
+            }
+            let cu_type = g.op(cur_uid).op_type.clone();
+            if (cu_type != "Mul" && cu_type != "Div") || g.op(cur_uid).inputs.len() != 2 {
+                continue;
+            }
+            let u_ins = g.op(cur_uid).inputs.clone();
+            let other = if cu_type == "Div" {
+                if u_ins[0] != cur_vid {
+                    continue;
+                }
+                u_ins[1]
+            } else if u_ins[0] == cur_vid {
+                u_ins[1]
+            } else {
+                u_ins[0]
+            };
+            if let (Some((_, c_arr)), Some((w_dims, mut w_new))) =
+                (g.const_f32(other), g.const_f32(w_vid))
+            {
+                if c_arr.len() == 1 {
+                    let s = if cu_type == "Div" { 1.0 / c_arr[0] } else { c_arr[0] };
+                    if s.is_finite() {
+                        for x in &mut w_new {
+                            *x *= s;
+                        }
+                        let w_prefix = format!("{}_mulf", g.val(w_vid).name);
+                        let new_w = g.add_const_f32(&w_prefix, w_dims, &w_new);
+                        let mul_out = g.op(cur_uid).outputs[0];
+                        g.op_mut(oid).inputs[1] = new_w;
+                        if hops == 0 {
+                            g.op_mut(oid).outputs[0] = mul_out;
+                        } else {
+                            g.replace_all_uses(mul_out, cur_vid);
+                        }
+                        g.erase_op(cur_uid);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Pass 5: StandaloneBnLowerPass (remaining standalone BN -> 1x1 DWConv)
+// ---------------------------------------------------------------------------
+pub struct StandaloneBnLowerPass;
+
+impl OnnxPass for StandaloneBnLowerPass {
+    fn name(&self) -> &'static str {
+        "StandaloneBnLower"
+    }
+
+    fn run(&self, g: &mut OnnxGraph) -> bool {
+        let mut changed = false;
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "BatchNormalization" {
+                continue;
+            }
+            let ins = g.op(oid).inputs.clone();
+            if ins.len() < 5 || !ins[1..5].iter().all(|&v| g.is_const(v)) {
+                continue;
+            }
+            let (Some((_, gamma)), Some((_, beta)), Some((_, mean)), Some((_, var))) = (
+                g.const_f32(ins[1]),
+                g.const_f32(ins[2]),
+                g.const_f32(ins[3]),
+                g.const_f32(ins[4]),
+            ) else {
+                continue;
+            };
+            let oc = gamma.len();
+            if oc == 0 || beta.len() != oc || mean.len() != oc || var.len() != oc {
+                continue;
+            }
+            let eps = g.attr_f(oid, "epsilon").unwrap_or(1e-5);
+            let mut w_new = vec![0.0f32; oc];
+            let mut b_new = vec![0.0f32; oc];
+            for c in 0..oc {
+                let sc = gamma[c] / (var[c] + eps).sqrt();
+                w_new[c] = sc;
+                b_new[c] = beta[c] - mean[c] * sc;
+            }
+            let w_id = g.add_const_f32("bn_dw_w", vec![oc as i64, 1, 1, 1], &w_new);
+            let b_id = g.add_const_f32("bn_dw_b", vec![oc as i64], &b_new);
+
+            let op = g.op_mut(oid);
+            op.op_type = "Conv".to_string();
+            op.inputs = vec![ins[0], w_id, b_id];
+            op.attrs = vec![
+                proto::AttributeProto {
+                    name: Some("group".to_string()),
+                    i: Some(oc as i64),
+                    r#type: Some(2), // INT
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("kernel_shape".to_string()),
+                    ints: vec![1, 1],
+                    r#type: Some(7), // INTS
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("strides".to_string()),
+                    ints: vec![1, 1],
+                    r#type: Some(7), // INTS
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("pads".to_string()),
+                    ints: vec![0, 0, 0, 0],
+                    r#type: Some(7), // INTS
+                    ..Default::default()
+                },
+            ];
+            changed = true;
+        }
+        changed
+    }
+}

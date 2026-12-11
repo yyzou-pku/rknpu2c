@@ -113,7 +113,7 @@ pub fn make_value_info(name: String, shape: &[usize], elem_type: i32) -> proto::
 // Step 1: Pre-quantization ONNX graph optimization (`OnnxGraph` + `OnnxPassManager`)
 // ---------------------------------------------------------------------------
 pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option<&[usize]>) -> Result<()> {
-    crate::frontend::opt::optimize_float_model(model, override_shape)
+    crate::frontend::passes::optimize_float_model(model, override_shape)
 }
 
 // ---------------------------------------------------------------------------
