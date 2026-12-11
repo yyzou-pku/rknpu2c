@@ -1,0 +1,365 @@
+//! Pre-quantization macro-operator pattern recognition (`MacroOpFusePass`):
+//! Fuses decomposed subgraphs into standard ONNX ops (`HardSwish`, `Gelu`, `LayerNormalization`)
+//! BEFORE calibration/quantization so the calibrator, QDQ simulation, and NPU Graph IR operate on
+//! the exact same macro-op boundaries (no fake intermediate QDQ nodes inside fused ops).
+
+use crate::frontend::onnx::proto;
+use crate::frontend::onnx_ir::{OnnxGraph, OpId, ValueId};
+
+use super::OnnxPass;
+
+fn is_scalar_near(g: &OnnxGraph, v: ValueId, target: f32, tol: f32) -> bool {
+    g.const_f32(v)
+        .map_or(false, |(_, d)| d.len() == 1 && (d[0] - target).abs() <= tol)
+}
+
+fn scalar_val(g: &OnnxGraph, v: ValueId) -> Option<f32> {
+    let (_, d) = g.const_f32(v)?;
+    if d.len() == 1 && d[0].is_finite() {
+        Some(d[0])
+    } else {
+        None
+    }
+}
+
+fn is_single_last_axis(g: &OnnxGraph, oid: OpId) -> Option<i64> {
+    let axes = if g.op(oid).inputs.len() >= 2 && !g.op(oid).inputs[1].is_none() {
+        g.const_i64(g.op(oid).inputs[1]).map(|(_, v)| v)?
+    } else {
+        g.attr_ints(oid, "axes")?
+    };
+    if axes.len() == 1 && axes[0] == -1 {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+pub struct MacroOpFusePass;
+
+impl OnnxPass for MacroOpFusePass {
+    fn name(&self) -> &'static str {
+        "MacroOpFuse"
+    }
+
+    fn run(&self, g: &mut OnnxGraph) -> bool {
+        let mut changed = false;
+
+        // 1. Fuse HardSwish:
+        //    (a) Mul(x, HardSigmoid(x, alpha~=1/6, beta~=0.5)) -> HardSwish(x)
+        //    (b) Mul(x, Div(Clip(Add(x, 3), 0, 6), 6)) or Div(Mul(x, Clip(Add(x, 3), 0, 6)), 6)
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "Mul" || g.op(oid).inputs.len() != 2 {
+                continue;
+            }
+            let ins = g.op(oid).inputs.clone();
+            let mut matched_x: Option<(ValueId, OpId)> = None;
+            for &(a, b) in &[(ins[0], ins[1]), (ins[1], ins[0])] {
+                if let Some(pid) = g.val(b).producer {
+                    if !g.op(pid).dead
+                        && g.op(pid).op_type == "HardSigmoid"
+                        && g.op(pid).inputs.first() == Some(&a)
+                        && g.single_user(b) == Some(oid)
+                    {
+                        let alpha = g.attr_f(pid, "alpha").unwrap_or(0.2);
+                        let beta = g.attr_f(pid, "beta").unwrap_or(0.5);
+                        if (alpha - (1.0 / 6.0)).abs() < 1e-3 && (beta - 0.5).abs() < 1e-3 {
+                            matched_x = Some((a, pid));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((x_vid, hs_id)) = matched_x {
+                let op = g.op_mut(oid);
+                op.op_type = "HardSwish".to_string();
+                op.inputs = vec![x_vid];
+                op.attrs.clear();
+                g.erase_op(hs_id);
+                changed = true;
+            }
+        }
+
+        // 2. Fuse exact Erf-based GELU:
+        //    (a) Mul(Mul(x, 0.5), Add(Erf(Div(x, sqrt(2))), 1.0)) -> Gelu(x)
+        //    (b) Mul(x, Mul(0.5, Add(Erf(Div(x, sqrt(2))), 1.0))) -> Gelu(x)
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "Erf" || g.op(oid).inputs.len() != 1 {
+                continue;
+            }
+            let div_out = g.op(oid).inputs[0];
+            let Some(div_id) = g.val(div_out).producer else {
+                continue;
+            };
+            if g.op(div_id).dead || g.op(div_id).inputs.len() != 2 {
+                continue;
+            }
+            let x_vid = if g.op(div_id).op_type == "Div"
+                && is_scalar_near(g, g.op(div_id).inputs[1], std::f32::consts::SQRT_2, 1e-3)
+            {
+                g.op(div_id).inputs[0]
+            } else if g.op(div_id).op_type == "Mul" {
+                let d_ins = &g.op(div_id).inputs;
+                if is_scalar_near(g, d_ins[1], std::f32::consts::FRAC_1_SQRT_2, 1e-3) {
+                    d_ins[0]
+                } else if is_scalar_near(g, d_ins[0], std::f32::consts::FRAC_1_SQRT_2, 1e-3) {
+                    d_ins[1]
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            if g.single_user(div_out) != Some(oid) {
+                continue;
+            }
+            let erf_out = g.op(oid).outputs[0];
+            let Some(add_id) = g.single_user(erf_out) else {
+                continue;
+            };
+            if g.op(add_id).op_type != "Add" || g.op(add_id).inputs.len() != 2 {
+                continue;
+            }
+            let add_ins = &g.op(add_id).inputs;
+            let add_other = if add_ins[0] == erf_out { add_ins[1] } else { add_ins[0] };
+            if !is_scalar_near(g, add_other, 1.0, 1e-4) {
+                continue;
+            }
+            let add_out = g.op(add_id).outputs[0];
+            let Some(m1_id) = g.single_user(add_out) else {
+                continue;
+            };
+            if g.op(m1_id).op_type != "Mul" || g.op(m1_id).inputs.len() != 2 {
+                continue;
+            }
+            let m1_ins = g.op(m1_id).inputs.clone();
+            let m1_other = if m1_ins[0] == add_out { m1_ins[1] } else { m1_ins[0] };
+
+            // Case (a): m1_other is Mul(x, 0.5)
+            if let Some(half_id) = g.val(m1_other).producer {
+                if !g.op(half_id).dead
+                    && g.op(half_id).op_type == "Mul"
+                    && g.op(half_id).inputs.len() == 2
+                    && g.single_user(m1_other) == Some(m1_id)
+                {
+                    let h_ins = &g.op(half_id).inputs;
+                    let is_half_x = (h_ins[0] == x_vid && is_scalar_near(g, h_ins[1], 0.5, 1e-4))
+                        || (h_ins[1] == x_vid && is_scalar_near(g, h_ins[0], 0.5, 1e-4));
+                    if is_half_x {
+                        let op = g.op_mut(m1_id);
+                        op.op_type = "Gelu".to_string();
+                        op.inputs = vec![x_vid];
+                        op.attrs.clear();
+                        for dead_id in [div_id, oid, add_id, half_id] {
+                            g.erase_op(dead_id);
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            // Case (b): m1_other is scalar 0.5, followed by Mul(x, m1_out)
+            if is_scalar_near(g, m1_other, 0.5, 1e-4) {
+                let m1_out = g.op(m1_id).outputs[0];
+                if let Some(m2_id) = g.single_user(m1_out) {
+                    if g.op(m2_id).op_type == "Mul" && g.op(m2_id).inputs.len() == 2 {
+                        let m2_ins = &g.op(m2_id).inputs;
+                        if (m2_ins[0] == x_vid && m2_ins[1] == m1_out)
+                            || (m2_ins[1] == x_vid && m2_ins[0] == m1_out)
+                        {
+                            let op = g.op_mut(m2_id);
+                            op.op_type = "Gelu".to_string();
+                            op.inputs = vec![x_vid];
+                            op.attrs.clear();
+                            for dead_id in [div_id, oid, add_id, m1_id] {
+                                g.erase_op(dead_id);
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Case (c): m1_other is x, followed by Mul(m1_out, 0.5)
+            if m1_other == x_vid {
+                let m1_out = g.op(m1_id).outputs[0];
+                if let Some(m2_id) = g.single_user(m1_out) {
+                    if g.op(m2_id).op_type == "Mul" && g.op(m2_id).inputs.len() == 2 {
+                        let m2_ins = &g.op(m2_id).inputs;
+                        let m2_other = if m2_ins[0] == m1_out { m2_ins[1] } else { m2_ins[0] };
+                        if is_scalar_near(g, m2_other, 0.5, 1e-4) {
+                            let op = g.op_mut(m2_id);
+                            op.op_type = "Gelu".to_string();
+                            op.inputs = vec![x_vid];
+                            op.attrs.clear();
+                            for dead_id in [div_id, oid, add_id, m1_id] {
+                                g.erase_op(dead_id);
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fuse standard LayerNormalization (axis = -1):
+        //    mean = ReduceMean(x, axis=-1)
+        //    xc   = Sub(x, mean)
+        //    sq   = Pow(xc, 2.0) | Mul(xc, xc)
+        //    var  = ReduceMean(sq, axis=-1)
+        //    ve   = Add(var, eps)
+        //    std  = Sqrt(ve)
+        //    norm = Div(xc, std)
+        //    y    = Add(Mul(norm, gamma), beta)   (beta optional)
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "ReduceMean" {
+                continue;
+            }
+            let Some(axis) = is_single_last_axis(g, oid) else {
+                continue;
+            };
+            let x_vid = g.op(oid).inputs[0];
+            let mean_vid = g.op(oid).outputs[0];
+            let Some(sub_id) = g.single_user(mean_vid) else {
+                continue;
+            };
+            if g.op(sub_id).op_type != "Sub"
+                || g.op(sub_id).inputs.len() != 2
+                || g.op(sub_id).inputs[0] != x_vid
+                || g.op(sub_id).inputs[1] != mean_vid
+            {
+                continue;
+            }
+            let xc_vid = g.op(sub_id).outputs[0];
+            if g.is_graph_output(xc_vid) {
+                continue;
+            }
+            let xc_users: Vec<OpId> = g
+                .val(xc_vid)
+                .users
+                .iter()
+                .copied()
+                .filter(|&u| !g.op(u).dead)
+                .collect();
+            if xc_users.len() != 2 {
+                continue;
+            }
+            let (mut sq_id_opt, mut div_id_opt) = (None, None);
+            for &u in &xc_users {
+                let op = g.op(u);
+                if op.op_type == "Pow"
+                    && op.inputs.len() == 2
+                    && op.inputs[0] == xc_vid
+                    && is_scalar_near(g, op.inputs[1], 2.0, 1e-4)
+                {
+                    sq_id_opt = Some(u);
+                } else if op.op_type == "Mul"
+                    && op.inputs.len() == 2
+                    && op.inputs[0] == xc_vid
+                    && op.inputs[1] == xc_vid
+                {
+                    sq_id_opt = Some(u);
+                } else if op.op_type == "Div" && op.inputs.len() == 2 && op.inputs[0] == xc_vid {
+                    div_id_opt = Some(u);
+                }
+            }
+            let (Some(sq_id), Some(div_id)) = (sq_id_opt, div_id_opt) else {
+                continue;
+            };
+            let sq_vid = g.op(sq_id).outputs[0];
+            let Some(var_id) = g.single_user(sq_vid) else {
+                continue;
+            };
+            if g.op(var_id).op_type != "ReduceMean" || is_single_last_axis(g, var_id) != Some(axis) {
+                continue;
+            }
+            let var_vid = g.op(var_id).outputs[0];
+            let Some(ve_id) = g.single_user(var_vid) else {
+                continue;
+            };
+            if g.op(ve_id).op_type != "Add" || g.op(ve_id).inputs.len() != 2 {
+                continue;
+            }
+            let ve_ins = &g.op(ve_id).inputs;
+            let eps_vid = if ve_ins[0] == var_vid { ve_ins[1] } else { ve_ins[0] };
+            let Some(eps) = scalar_val(g, eps_vid) else {
+                continue;
+            };
+            let ve_vid = g.op(ve_id).outputs[0];
+            let Some(sqrt_id) = g.single_user(ve_vid) else {
+                continue;
+            };
+            if g.op(sqrt_id).op_type != "Sqrt" {
+                continue;
+            }
+            let std_vid = g.op(sqrt_id).outputs[0];
+            if g.single_user(std_vid) != Some(div_id) || g.op(div_id).inputs[1] != std_vid {
+                continue;
+            }
+            let norm_vid = g.op(div_id).outputs[0];
+            let Some(mul_id) = g.single_user(norm_vid) else {
+                continue;
+            };
+            if g.op(mul_id).op_type != "Mul" || g.op(mul_id).inputs.len() != 2 {
+                continue;
+            }
+            let mul_ins = &g.op(mul_id).inputs;
+            let gamma_vid = if mul_ins[0] == norm_vid { mul_ins[1] } else { mul_ins[0] };
+            let Some((g_dims, _)) = g.const_f32(gamma_vid) else {
+                continue;
+            };
+            if g_dims.len() != 1 {
+                continue;
+            }
+            let mul_out = g.op(mul_id).outputs[0];
+            let mut target_id = mul_id;
+            let mut beta_vid_opt: Option<ValueId> = None;
+            let mut extra_dead: Option<OpId> = None;
+            if let Some(add_id) = g.single_user(mul_out) {
+                if g.op(add_id).op_type == "Add" && g.op(add_id).inputs.len() == 2 {
+                    let a_ins = &g.op(add_id).inputs;
+                    let b_cand = if a_ins[0] == mul_out { a_ins[1] } else { a_ins[0] };
+                    if let Some((b_dims, _)) = g.const_f32(b_cand) {
+                        if b_dims == g_dims {
+                            beta_vid_opt = Some(b_cand);
+                            extra_dead = Some(mul_id);
+                            target_id = add_id;
+                        }
+                    }
+                }
+            }
+
+            let op = g.op_mut(target_id);
+            op.op_type = "LayerNormalization".to_string();
+            op.inputs = if let Some(b_vid) = beta_vid_opt {
+                vec![x_vid, gamma_vid, b_vid]
+            } else {
+                vec![x_vid, gamma_vid]
+            };
+            op.attrs = vec![
+                proto::AttributeProto {
+                    name: Some("axis".to_string()),
+                    i: Some(axis),
+                    r#type: Some(2), // INT
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("epsilon".to_string()),
+                    f: Some(eps),
+                    r#type: Some(1), // FLOAT
+                    ..Default::default()
+                },
+            ];
+            for dead_id in [oid, sub_id, sq_id, var_id, ve_id, sqrt_id, div_id] {
+                g.erase_op(dead_id);
+            }
+            if let Some(ed) = extra_dead {
+                g.erase_op(ed);
+            }
+            changed = true;
+        }
+
+        changed
+    }
+}

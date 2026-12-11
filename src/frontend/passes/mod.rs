@@ -12,6 +12,7 @@ pub mod cleanup;
 pub mod const_fold;
 pub mod conv_affine;
 pub mod elemwise;
+pub mod fuse_ops;
 pub mod layout;
 pub mod pad_fusion;
 
@@ -23,6 +24,7 @@ pub use cleanup::CleanupPass;
 pub use const_fold::ConstantFoldPass;
 pub use conv_affine::{ConvAffineFoldPass, StandaloneBnLowerPass};
 pub use elemwise::ElemwiseSimplifyPass;
+pub use fuse_ops::MacroOpFusePass;
 pub use layout::{LayoutSimplifyPass, TransposeMeshPass};
 pub use pad_fusion::PadFusionPass;
 
@@ -115,6 +117,7 @@ pub fn optimize_float_model(
     pm.add(ConstantFoldPass);
     pm.add(ConvAffineFoldPass);
     pm.add(ElemwiseSimplifyPass);
+    pm.add(MacroOpFusePass);
     pm.add(PadFusionPass);
     pm.add(TransposeMeshPass);
     pm.add(LayoutSimplifyPass);
@@ -514,5 +517,60 @@ mod tests {
         );
         assert_eq!(g.node[1].op_type(), "Relu");
         assert_eq!(g.node[2].op_type(), "Mul");
+    }
+
+    #[test]
+    fn macro_op_fuse_hardswish_gelu_and_layernorm() {
+        let mut gp = proto::GraphProto {
+            name: Some("macro_fuse_test".to_string()),
+            ..Default::default()
+        };
+        gp.input.push(proto::ValueInfoProto { name: Some("x".into()), ..Default::default() });
+        gp.output.push(proto::ValueInfoProto { name: Some("y".into()), ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("s2".into()), dims: vec![], data_type: Some(1), float_data: vec![std::f32::consts::SQRT_2], ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("one".into()), dims: vec![], data_type: Some(1), float_data: vec![1.0], ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("half".into()), dims: vec![], data_type: Some(1), float_data: vec![0.5], ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("two".into()), dims: vec![], data_type: Some(1), float_data: vec![2.0], ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("eps".into()), dims: vec![], data_type: Some(1), float_data: vec![1e-5], ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("gamma".into()), dims: vec![4], data_type: Some(1), float_data: vec![1.0; 4], ..Default::default() });
+        gp.initializer.push(proto::TensorProto { name: Some("beta".into()), dims: vec![4], data_type: Some(1), float_data: vec![0.0; 4], ..Default::default() });
+
+        // HardSwish: Mul(x, HardSigmoid(x, 1/6, 0.5)) -> h
+        gp.node.push(proto::NodeProto {
+            op_type: Some("HardSigmoid".into()),
+            input: vec!["x".into()],
+            output: vec!["hs".into()],
+            attribute: vec![
+                proto::AttributeProto { name: Some("alpha".into()), r#type: Some(1), f: Some(1.0 / 6.0), ..Default::default() },
+                proto::AttributeProto { name: Some("beta".into()), r#type: Some(1), f: Some(0.5), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto { op_type: Some("Mul".into()), input: vec!["x".into(), "hs".into()], output: vec!["h".into()], ..Default::default() });
+
+        // GELU: Mul(Mul(h, 0.5), Add(Erf(Div(h, sqrt2)), 1.0)) -> g
+        gp.node.push(proto::NodeProto { op_type: Some("Div".into()), input: vec!["h".into(), "s2".into()], output: vec!["gd".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Erf".into()), input: vec!["gd".into()], output: vec!["ge".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Add".into()), input: vec!["ge".into(), "one".into()], output: vec!["ga".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Mul".into()), input: vec!["h".into(), "half".into()], output: vec!["gh".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Mul".into()), input: vec!["gh".into(), "ga".into()], output: vec!["g".into()], ..Default::default() });
+
+        // LayerNorm(g, gamma, beta, axis=-1, eps=1e-5) -> y
+        let rm_attr = vec![proto::AttributeProto { name: Some("axes".into()), r#type: Some(7), ints: vec![-1], ..Default::default() }];
+        gp.node.push(proto::NodeProto { op_type: Some("ReduceMean".into()), input: vec!["g".into()], output: vec!["m".into()], attribute: rm_attr.clone(), ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Sub".into()), input: vec!["g".into(), "m".into()], output: vec!["xc".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Pow".into()), input: vec!["xc".into(), "two".into()], output: vec!["sq".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("ReduceMean".into()), input: vec!["sq".into()], output: vec!["var".into()], attribute: rm_attr, ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Add".into()), input: vec!["var".into(), "eps".into()], output: vec!["ve".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Sqrt".into()), input: vec!["ve".into()], output: vec!["std".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Div".into()), input: vec!["xc".into(), "std".into()], output: vec!["norm".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Mul".into()), input: vec!["norm".into(), "gamma".into()], output: vec!["sc".into()], ..Default::default() });
+        gp.node.push(proto::NodeProto { op_type: Some("Add".into()), input: vec!["sc".into(), "beta".into()], output: vec!["y".into()], ..Default::default() });
+
+        let mut model = proto::ModelProto { graph: Some(gp), ..Default::default() };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        let ops: Vec<&str> = g.node.iter().map(|n| n.op_type()).collect();
+        assert_eq!(ops, vec!["HardSwish", "Gelu", "LayerNormalization"]);
     }
 }

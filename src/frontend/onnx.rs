@@ -185,6 +185,20 @@ pub fn load_onnx_to_graph(
                 t.qmeta.locked = true;
             }
         }
+        // Propagate calibrated LayerNormalization per-token `var_max` into `GraphOp::LayerNorm`.
+        if !calib.ln_var_max.is_empty() {
+            for n in &mut graph.nodes {
+                if let GraphOp::LayerNorm { var_max, .. } = &mut n.op {
+                    if var_max.is_none() {
+                        if let Some(&out_tid) = n.outputs.first() {
+                            if let Some(&vm) = calib.ln_var_max.get(&graph.tensors[out_tid.0].name) {
+                                *var_max = Some(vm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
         for t in &mut graph.tensors {
             if matches!(t.role, TensorRole::Input | TensorRole::Output) {
@@ -4293,6 +4307,27 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
                 let alpha = attr_float(n, "alpha", 0.2);
                 let beta = attr_float(n, "beta", 0.5);
                 graph.add_node(node_name, GraphOp::HardSigmoid { alpha, beta }, vec![x], vec![y]);
+            }
+            "HardSwish" => {
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                graph.add_node(node_name, GraphOp::HardSwish, vec![x], vec![y]);
+            }
+            "Gelu" => {
+                let in0_cname = canonical_act(&n.input[0]);
+                let out_cname = canonical_act(&n.output[0]);
+                let x_name = resolve_alias(&n.input[0], &alias_map);
+                let x = get_act(&mut graph, &x_name, TensorRole::Intermediate)?;
+                let y = get_act(&mut graph, &n.output[0], TensorRole::Intermediate)?;
+                if transposed_3d.contains(&in0_cname) || transposed_3d.contains(&canonical_act(&x_name)) {
+                    graph.tensors[y.0].shape = graph.tensors[x.0].shape.clone();
+                    transposed_3d.insert(out_cname.clone());
+                    if let Some(&wp) = win_partition.get(&in0_cname) {
+                        win_partition.insert(out_cname, wp);
+                    }
+                }
+                graph.add_node(node_name, GraphOp::Gelu, vec![x], vec![y]);
             }
             "Clip" => {
                 let x_name = resolve_alias(&n.input[0], &alias_map);

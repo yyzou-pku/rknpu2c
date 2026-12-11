@@ -214,6 +214,9 @@ pub struct CalibResult {
     pub observed_ranges: HashMap<String, (f32, f32)>,
     pub ch_abs_max: HashMap<String, Vec<f32>>,
     pub ch_mean: HashMap<String, Vec<f32>>,
+    /// Exact max per-token variance `max(mean((x - mean)^2))` for `LayerNormalization` nodes,
+    /// keyed by the LayerNormalization output tensor name.
+    pub ln_var_max: HashMap<String, f32>,
     pub shapes: HashMap<String, Vec<usize>>,
     pub symmetric_tensors: HashSet<String>,
     pub locked_tensors: HashSet<String>,
@@ -545,6 +548,18 @@ fn calibrate_with_tract(
     let mut ch_amax: Vec<Vec<f32>> = vec![Vec::new(); n_taps];
     let mut ch_sum: Vec<Vec<f64>> = vec![Vec::new(); n_taps];
     let mut ch_cnt: Vec<u64> = vec![0; n_taps];
+    // Map LayerNormalization input tensor name -> list of output tensor names to record exact var_max.
+    let mut ln_in_to_outs: HashMap<String, Vec<String>> = HashMap::new();
+    for n in &g.node {
+        if n.op_type() == "LayerNormalization" {
+            if let (Some(inp), Some(out)) = (n.input.first(), n.output.first()) {
+                if !inp.is_empty() && !out.is_empty() {
+                    ln_in_to_outs.entry(inp.clone()).or_default().push(out.clone());
+                }
+            }
+        }
+    }
+    let mut ln_var_max: HashMap<String, f32> = HashMap::new();
 
     let build_run_inputs = |sample_idx: usize, sample0: &[f32]| -> Result<TVec<TValue>> {
         let mut tvs: TVec<TValue> = tvec!();
@@ -658,6 +673,36 @@ fn calibrate_with_tract(
                             ch_cnt[i] += rows as u64;
                         }
                     }
+                    // Compute exact per-token variance upper bound for LayerNormalization inputs.
+                    if let Some(ln_outs) = ln_in_to_outs.get(&tap_names[i]) {
+                        if let Some(&c) = sh.last().filter(|&&c| c > 0) {
+                            let rows = slice.len() / c;
+                            let mut vmax = 0.0f32;
+                            for r in 0..rows {
+                                let row = &slice[r * c..(r + 1) * c];
+                                let mean = row.iter().map(|&v| v as f64).sum::<f64>() / (c as f64);
+                                let var = row
+                                    .iter()
+                                    .map(|&v| {
+                                        let d = (v as f64) - mean;
+                                        d * d
+                                    })
+                                    .sum::<f64>()
+                                    / (c as f64);
+                                if var.is_finite() && (var as f32) > vmax {
+                                    vmax = var as f32;
+                                }
+                            }
+                            if vmax > 0.0 {
+                                for out_name in ln_outs {
+                                    let entry = ln_var_max.entry(out_name.clone()).or_insert(0.0);
+                                    if vmax > *entry {
+                                        *entry = vmax;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     for &v in view.iter() {
                         if v.is_finite() {
@@ -734,6 +779,7 @@ fn calibrate_with_tract(
         observed_ranges,
         ch_abs_max,
         ch_mean,
+        ln_var_max,
         shapes,
         symmetric_tensors: HashSet::new(),
         locked_tensors: HashSet::new(),
@@ -2346,6 +2392,7 @@ mod tests {
             observed_ranges: HashMap::from([("x".into(), (-1.0, 100.0)), ("y".into(), (-1.0, 100.0))]),
             ch_abs_max: HashMap::new(),
             ch_mean: HashMap::from([("x".into(), vec![0.0, 100.0])]),
+            ln_var_max: HashMap::new(),
             shapes: HashMap::from([("x".into(), vec![1, 2, 4, 4]), ("y".into(), vec![1, 1, 4, 4])]),
             symmetric_tensors: HashSet::new(),
             locked_tensors: HashSet::new(),
