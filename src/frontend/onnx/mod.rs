@@ -159,7 +159,7 @@ impl<'a> ImportCtx<'a> {
     for ovi in &self.og.output {
         let oname = ovi.name();
         let out_cname = self.canonical_act(oname);
-        if let Some((heads, is_t)) = self.multi_head.get(&out_cname).cloned() {
+        if let Some((heads, is_t)) = self.layout.multi_head.get(&out_cname).cloned() {
             let orig_sh = self.shapes.get(oname).cloned().unwrap_or_default();
             if is_t && orig_sh.len() == 4 && orig_sh[0] == 1 && orig_sh[1] == heads.len() {
                 let (h_cnt, t_len, d_dim) = (orig_sh[1], orig_sh[2], orig_sh[3]);
@@ -275,7 +275,7 @@ impl<'a> ImportCtx<'a> {
                 }
             }
         }
-        if let Some(batch_outs) = self.batched_tensors.get(&out_cname).cloned() {
+        if let Some(batch_outs) = self.layout.batched_tensors.get(&out_cname).cloned() {
             let b_cnt = batch_outs.len();
             let b0_sh = self.graph.tensors[batch_outs[0].0].shape.clone();
             let c_dim = b0_sh[1];
@@ -316,8 +316,8 @@ impl<'a> ImportCtx<'a> {
         }
         let resolved = self.resolve_alias(oname);
         let mut out_tid = self.get_act(&resolved, TensorRole::Output)?;
-        if self.transposed_3d.contains(&out_cname)
-            || self.transposed_3d.contains(&self.canonical_act(&resolved))
+        if self.layout.transposed_3d.contains(&out_cname)
+            || self.layout.transposed_3d.contains(&self.canonical_act(&resolved))
         {
             let orig_sh = self.shapes.get(oname).cloned().unwrap_or_default();
             let cur_sh = self.graph.tensors[out_tid.0].shape.clone();

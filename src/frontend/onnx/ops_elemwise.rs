@@ -138,11 +138,11 @@ impl<'a> ImportCtx<'a> {
                 let is_sub = ot == "Sub";
                 let is_max = ot == "Max";
                 let a_is_init = self.inits.contains_key(n.input[0].as_str())
-                    || self.scalar_const_override.contains_key(&self.canonical_act(&n.input[0]))
-                    || self.const_tensor_override.contains_key(&self.canonical_act(&n.input[0]));
+                    || self.layout.scalar_const_override.contains_key(&self.canonical_act(&n.input[0]))
+                    || self.layout.const_tensor_override.contains_key(&self.canonical_act(&n.input[0]));
                 let b_is_init = self.inits.contains_key(n.input[1].as_str())
-                    || self.scalar_const_override.contains_key(&self.canonical_act(&n.input[1]))
-                    || self.const_tensor_override.contains_key(&self.canonical_act(&n.input[1]));
+                    || self.layout.scalar_const_override.contains_key(&self.canonical_act(&n.input[1]))
+                    || self.layout.const_tensor_override.contains_key(&self.canonical_act(&n.input[1]));
                 let make_op = || match ot {
                     "Mul" => GraphOp::Mul,
                     "Sub" => GraphOp::Sub,
@@ -159,7 +159,7 @@ impl<'a> ImportCtx<'a> {
                     // Handle scalar Mul on multi-head attention tensors (e.g. Scores * 1/sqrt(d_k)):
                     // fold the scalar directly into the producing MatMul's `scale_mul` for zero overhead!
                     if is_mul {
-                        if let Some((heads, is_t)) = self.multi_head.get(&act_cname).cloned() {
+                        if let Some((heads, is_t)) = self.layout.multi_head.get(&act_cname).cloned() {
                             let c_tp = self.inits[const_raw.as_str()];
                             let c_vals = extract_floats(c_tp);
                             if c_vals.len() == 1 {
@@ -190,20 +190,20 @@ impl<'a> ImportCtx<'a> {
                                         }
                                         self.graph.tensors[htid.0].quant = out_q.clone();
                                     }
-                                    if let Some(&wm) = self.win_multi_head.get(&act_cname) {
-                                        self.win_multi_head.insert(out_cname.clone(), wm);
+                                    if let Some(&wm) = self.layout.win_multi_head.get(&act_cname) {
+                                        self.layout.win_multi_head.insert(out_cname.clone(), wm);
                                     }
-                                    self.multi_head.insert(out_cname, (heads, is_t));
+                                    self.layout.multi_head.insert(out_cname, (heads, is_t));
                                     return Ok(true);
                                 } else {
                                     // Pre-MatMul scalar scaling (e.g. Q * 1/sqrt(d_k)): defer into
                                     // the downstream MatMul's `scale_mul` for zero overhead.
-                                    let prev_sc = self.multi_head_scale.get(&act_cname).copied().unwrap_or(1.0);
-                                    self.multi_head_scale.insert(out_cname.clone(), prev_sc * cv);
-                                    if let Some(&wm) = self.win_multi_head.get(&act_cname) {
-                                        self.win_multi_head.insert(out_cname.clone(), wm);
+                                    let prev_sc = self.layout.multi_head_scale.get(&act_cname).copied().unwrap_or(1.0);
+                                    self.layout.multi_head_scale.insert(out_cname.clone(), prev_sc * cv);
+                                    if let Some(&wm) = self.layout.win_multi_head.get(&act_cname) {
+                                        self.layout.win_multi_head.insert(out_cname.clone(), wm);
                                     }
-                                    self.multi_head.insert(out_cname, (heads, is_t));
+                                    self.layout.multi_head.insert(out_cname, (heads, is_t));
                                     return Ok(true);
                                 }
                             }
@@ -212,16 +212,16 @@ impl<'a> ImportCtx<'a> {
                     // Per-head relative position bias Add on multi-head / windowed attention scores:
                     // `[B, H, S, S] + [H, S, S]` (shared constant per head across all B windows).
                     if ot == "Add" {
-                        if let Some((heads, is_t)) = self.multi_head.get(&act_cname).cloned() {
+                        if let Some((heads, is_t)) = self.layout.multi_head.get(&act_cname).cloned() {
                             let (c_vals, c_dims): (Vec<f32>, Vec<usize>) =
-                                if let Some(ct) = self.const_tensor_override.get(&self.canonical_act(const_raw)) {
+                                if let Some(ct) = self.layout.const_tensor_override.get(&self.canonical_act(const_raw)) {
                                     ct.clone()
                                 } else if let Some(c_tp) = self.inits.get(const_raw.as_str()) {
                                     (extract_floats(c_tp), c_tp.dims.iter().map(|&d| d as usize).collect())
                                 } else {
                                     (Vec::new(), Vec::new())
                                 };
-                            let h_cnt = self.win_multi_head
+                            let h_cnt = self.layout.win_multi_head
                                 .get(&act_cname)
                                 .map(|wm| wm.4)
                                 .unwrap_or(heads.len());
@@ -283,10 +283,10 @@ impl<'a> ImportCtx<'a> {
                                     );
                                     out_heads.push(oh);
                                 }
-                                if let Some(&wm) = self.win_multi_head.get(&act_cname) {
-                                    self.win_multi_head.insert(out_cname.clone(), wm);
+                                if let Some(&wm) = self.layout.win_multi_head.get(&act_cname) {
+                                    self.layout.win_multi_head.insert(out_cname.clone(), wm);
                                 }
-                                self.multi_head.insert(out_cname, (out_heads, is_t));
+                                self.layout.multi_head.insert(out_cname, (out_heads, is_t));
                                 return Ok(true);
                             }
                         }
@@ -295,22 +295,22 @@ impl<'a> ImportCtx<'a> {
                     let mut x = self.get_act(&x_name, TensorRole::Intermediate)?;
                     let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
                     let out_cname = self.canonical_act(&n.output[0]);
-                    let act_is_t3d = self.transposed_3d.contains(&act_cname)
-                        || self.transposed_3d.contains(&self.canonical_act(&x_name));
-                    if let Some(&p) = self.packed_4d.get(&act_cname) {
+                    let act_is_t3d = self.layout.transposed_3d.contains(&act_cname)
+                        || self.layout.transposed_3d.contains(&self.canonical_act(&x_name));
+                    if let Some(&p) = self.layout.packed_4d.get(&act_cname) {
                         self.graph.tensors[y.0].shape = vec![1, p.0 * p.1, p.2];
-                        self.packed_4d.insert(out_cname.clone(), p);
+                        self.layout.packed_4d.insert(out_cname.clone(), p);
                     } else if act_is_t3d {
                         self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                        self.transposed_3d.insert(out_cname.clone());
-                        if let Some(&wp) = self.win_partition.get(&act_cname) {
-                            self.win_partition.insert(out_cname.clone(), wp);
+                        self.layout.transposed_3d.insert(out_cname.clone());
+                        if let Some(&wp) = self.layout.win_partition.get(&act_cname) {
+                            self.layout.win_partition.insert(out_cname.clone(), wp);
                         }
                     }
                     let (c_vals, c_dims): (Vec<f32>, Vec<usize>) =
-                        if let Some(&sv) = self.scalar_const_override.get(&self.canonical_act(const_raw)) {
+                        if let Some(&sv) = self.layout.scalar_const_override.get(&self.canonical_act(const_raw)) {
                             (vec![sv], vec![])
-                        } else if let Some(ct) = self.const_tensor_override.get(&self.canonical_act(const_raw))
+                        } else if let Some(ct) = self.layout.const_tensor_override.get(&self.canonical_act(const_raw))
                         {
                             ct.clone()
                         } else {
@@ -325,7 +325,7 @@ impl<'a> ImportCtx<'a> {
                         QuantParam::PerTensor { scale, .. } => *scale,
                         _ => 1.0,
                     };
-                    // Constant [T, C] or [1, T, C] (e.g. positional embedding) on self.transposed_3d [1, C, T] or [1, C, T, 1].
+                    // Constant [T, C] or [1, T, C] (e.g. positional embedding) on self.layout.transposed_3d [1, C, T] or [1, C, T, 1].
                     let t_dim_t3d = if x_sh.len() == 4 && x_sh[3] == 1 {
                         x_sh[2]
                     } else if x_sh.len() == 4 && x_sh[2] == 1 {
@@ -380,7 +380,7 @@ impl<'a> ImportCtx<'a> {
                         x = self.ensure_transposed_3d(x, t_len, c_ch);
                         x_sh = self.graph.tensors[x.0].shape.clone();
                         self.graph.tensors[y.0].shape = x_sh.clone();
-                        self.transposed_3d.insert(out_cname.clone());
+                        self.layout.transposed_3d.insert(out_cname.clone());
                     }
                     // Fold `MatMul(const) -> Add(1D bias)` directly into the 1x1 Conv's int32 bias
                     // when single-use, avoiding an extra 1x1 DWConv and preserving int32 accumulation.
@@ -487,7 +487,7 @@ impl<'a> ImportCtx<'a> {
                             vec![x, w_tid, b_tid],
                             vec![y],
                         );
-                    } else if let Some(&(k_dim, m_dim, s_dim)) = self.packed_4d.get(&act_cname) {
+                    } else if let Some(&(k_dim, m_dim, s_dim)) = self.layout.packed_4d.get(&act_cname) {
                         // Spatial broadcast constant (e.g. [2, 8400] or [1, 8400] for yolov8-pose).
                         let c_tot = k_dim * m_dim;
                         let mut bcast = vec![0.0f32; c_tot * s_dim];
@@ -521,9 +521,9 @@ impl<'a> ImportCtx<'a> {
                     let b_cname = self.canonical_act(&n.input[1]);
                     let out_cname = self.canonical_act(&n.output[0]);
                     // Multi-head broadcast mask Add/Mul: `[H, T, T] op [1, T, T]` (e.g. attention mask).
-                    let mh_mask = if let Some((heads, is_t)) = self.multi_head.get(&a_cname).cloned() {
+                    let mh_mask = if let Some((heads, is_t)) = self.layout.multi_head.get(&a_cname).cloned() {
                         Some((heads, is_t, &n.input[1], false))
-                    } else if let Some((heads, is_t)) = self.multi_head.get(&b_cname).cloned() {
+                    } else if let Some((heads, is_t)) = self.layout.multi_head.get(&b_cname).cloned() {
                         Some((heads, is_t, &n.input[0], true))
                     } else {
                         None
@@ -534,7 +534,7 @@ impl<'a> ImportCtx<'a> {
                         let o_sh = self.graph.tensors[o_tid.0].shape.clone();
                         let h_sh = self.graph.tensors[heads[0].0].shape.clone();
                         if is_t && o_sh.len() == 3 && o_sh[1] == h_sh[2] && o_sh[2] == h_sh[1] {
-                            if let Some(&cached) = self.transposed_3d_cache.get(&o_tid) {
+                            if let Some(&cached) = self.layout.transposed_3d_cache.get(&o_tid) {
                                 o_tid = cached;
                             } else {
                                 let ot_tid = self.graph.add_tensor(
@@ -551,7 +551,7 @@ impl<'a> ImportCtx<'a> {
                                     vec![o_tid],
                                     vec![ot_tid],
                                 );
-                                self.transposed_3d_cache.insert(o_tid, ot_tid);
+                                self.layout.transposed_3d_cache.insert(o_tid, ot_tid);
                                 o_tid = ot_tid;
                             }
                         }
@@ -574,13 +574,13 @@ impl<'a> ImportCtx<'a> {
                             self.graph.add_node(format!("{node_name}_h{hi}"), make_op(), pair, vec![oh]);
                             out_heads.push(oh);
                         }
-                        if let Some(&wm) = self.win_multi_head
+                        if let Some(&wm) = self.layout.win_multi_head
                             .get(&a_cname)
-                            .or_else(|| self.win_multi_head.get(&b_cname))
+                            .or_else(|| self.layout.win_multi_head.get(&b_cname))
                         {
-                            self.win_multi_head.insert(out_cname.clone(), wm);
+                            self.layout.win_multi_head.insert(out_cname.clone(), wm);
                         }
-                        self.multi_head.insert(out_cname, (out_heads, is_t));
+                        self.layout.multi_head.insert(out_cname, (out_heads, is_t));
                         return Ok(true);
                     }
                     let a_name = self.resolve_alias(&n.input[0]);
@@ -588,19 +588,19 @@ impl<'a> ImportCtx<'a> {
                     let mut a = self.get_act(&a_name, TensorRole::Intermediate)?;
                     let mut b = self.get_act(&b_name, TensorRole::Intermediate)?;
                     let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                    let a_t3d = self.transposed_3d.contains(&a_cname)
-                        || self.transposed_3d.contains(&self.canonical_act(&a_name));
-                    let b_t3d = self.transposed_3d.contains(&b_cname)
-                        || self.transposed_3d.contains(&self.canonical_act(&b_name));
-                    if let Some(&p) = self.packed_4d
+                    let a_t3d = self.layout.transposed_3d.contains(&a_cname)
+                        || self.layout.transposed_3d.contains(&self.canonical_act(&a_name));
+                    let b_t3d = self.layout.transposed_3d.contains(&b_cname)
+                        || self.layout.transposed_3d.contains(&self.canonical_act(&b_name));
+                    if let Some(&p) = self.layout.packed_4d
                         .get(&a_cname)
-                        .or_else(|| self.packed_4d.get(&b_cname))
+                        .or_else(|| self.layout.packed_4d.get(&b_cname))
                     {
                         self.graph.tensors[y.0].shape = vec![1, p.0 * p.1, p.2];
-                        self.packed_4d.insert(out_cname, p);
+                        self.layout.packed_4d.insert(out_cname, p);
                     } else if a_t3d || b_t3d {
                         if !a_t3d {
-                            if let Some(&cached) = self.transposed_3d_cache.get(&a) {
+                            if let Some(&cached) = self.layout.transposed_3d_cache.get(&a) {
                                 a = cached;
                             } else {
                                 let ash = self.graph.tensors[a.0].shape.clone();
@@ -627,13 +627,13 @@ impl<'a> ImportCtx<'a> {
                                         vec![a],
                                         vec![at],
                                     );
-                                    self.transposed_3d_cache.insert(a, at);
+                                    self.layout.transposed_3d_cache.insert(a, at);
                                     a = at;
                                 }
                             }
                         }
                         if !b_t3d {
-                            if let Some(&cached) = self.transposed_3d_cache.get(&b) {
+                            if let Some(&cached) = self.layout.transposed_3d_cache.get(&b) {
                                 b = cached;
                             } else {
                                 let bsh = self.graph.tensors[b.0].shape.clone();
@@ -660,20 +660,20 @@ impl<'a> ImportCtx<'a> {
                                         vec![b],
                                         vec![bt],
                                     );
-                                    self.transposed_3d_cache.insert(b, bt);
+                                    self.layout.transposed_3d_cache.insert(b, bt);
                                     b = bt;
                                 }
                             }
                         }
                         self.graph.tensors[y.0].shape = self.graph.tensors[a.0].shape.clone();
-                        self.transposed_3d.insert(out_cname);
+                        self.layout.transposed_3d.insert(out_cname);
                     }
                     self.graph.add_node(node_name, make_op(), vec![a, b], vec![y]);
                 }
             }
             "Sigmoid" => {
                 let in0_cname = self.canonical_act(&n.input[0]);
-                if let Some(in_batch) = self.batched_tensors.get(&in0_cname).cloned() {
+                if let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() {
                     let out_cname = self.canonical_act(&n.output[0]);
                     let out_q = self.qparams_of(out_cname.as_str())
                         .ok()
@@ -693,24 +693,24 @@ impl<'a> ImportCtx<'a> {
                         self.graph.add_node(format!("{node_name}_b{bi}"), GraphOp::Sigmoid, vec![x_b], vec![y_b]);
                         out_batch.push(y_b);
                     }
-                    self.batched_tensors.insert(out_cname, out_batch);
+                    self.layout.batched_tensors.insert(out_cname, out_batch);
                     return Ok(true);
                 }
                 let x_name = self.resolve_alias(&n.input[0]);
                 let x = self.get_act(&x_name, TensorRole::Intermediate)?;
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                if let Some(&p) = self.packed_4d.get(&self.canonical_act(&n.input[0])) {
+                if let Some(&p) = self.layout.packed_4d.get(&self.canonical_act(&n.input[0])) {
                     self.graph.tensors[y.0].shape = vec![1, p.0 * p.1, p.2];
-                    self.packed_4d.insert(self.canonical_act(&n.output[0]), p);
-                } else if self.transposed_3d.contains(&self.canonical_act(&n.input[0])) {
+                    self.layout.packed_4d.insert(self.canonical_act(&n.output[0]), p);
+                } else if self.layout.transposed_3d.contains(&self.canonical_act(&n.input[0])) {
                     self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                    self.transposed_3d.insert(self.canonical_act(&n.output[0]));
+                    self.layout.transposed_3d.insert(self.canonical_act(&n.output[0]));
                 }
                 self.graph.add_node(node_name, GraphOp::Sigmoid, vec![x], vec![y]);
             }
             "Relu" => {
                 let in0_cname = self.canonical_act(&n.input[0]);
-                if let Some(in_batch) = self.batched_tensors.get(&in0_cname).cloned() {
+                if let Some(in_batch) = self.layout.batched_tensors.get(&in0_cname).cloned() {
                     let out_cname = self.canonical_act(&n.output[0]);
                     let out_q = self.qparams_of(out_cname.as_str())
                         .ok()
@@ -730,17 +730,17 @@ impl<'a> ImportCtx<'a> {
                         self.graph.add_node(format!("{node_name}_b{bi}"), GraphOp::Relu, vec![x_b], vec![y_b]);
                         out_batch.push(y_b);
                     }
-                    self.batched_tensors.insert(out_cname, out_batch);
+                    self.layout.batched_tensors.insert(out_cname, out_batch);
                     return Ok(true);
                 }
                 let x_name = self.resolve_alias(&n.input[0]);
                 let x = self.get_act(&x_name, TensorRole::Intermediate)?;
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                if self.transposed_3d.contains(&in0_cname)
-                    || self.transposed_3d.contains(&self.canonical_act(&x_name))
+                if self.layout.transposed_3d.contains(&in0_cname)
+                    || self.layout.transposed_3d.contains(&self.canonical_act(&x_name))
                 {
                     self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                    self.transposed_3d.insert(self.canonical_act(&n.output[0]));
+                    self.layout.transposed_3d.insert(self.canonical_act(&n.output[0]));
                 }
                 self.graph.add_node(node_name, GraphOp::Relu, vec![x], vec![y]);
             }
@@ -753,7 +753,7 @@ impl<'a> ImportCtx<'a> {
             "Exp" => {
                 if let Some(cv) = self.resolve_const_f32(&n.input[0]) {
                     if cv.len() == 1 {
-                        self.scalar_const_override.insert(self.canonical_act(&n.output[0]), cv[0].exp());
+                        self.layout.scalar_const_override.insert(self.canonical_act(&n.output[0]), cv[0].exp());
                         return Ok(true);
                     }
                 }
@@ -774,8 +774,8 @@ impl<'a> ImportCtx<'a> {
                 let mut x = self.get_act(&x_name, TensorRole::Intermediate)?;
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
                 let eps = attr_float(n, "epsilon", 1e-5);
-                if !self.transposed_3d.contains(&in0_cname)
-                    && !self.transposed_3d.contains(&self.canonical_act(&x_name))
+                if !self.layout.transposed_3d.contains(&in0_cname)
+                    && !self.layout.transposed_3d.contains(&self.canonical_act(&x_name))
                 {
                     let xsh = self.graph.tensors[x.0].shape.clone();
                     if xsh.len() == 3 && (xsh[0] == 1 || xsh[1] == 1) {
@@ -823,10 +823,10 @@ impl<'a> ImportCtx<'a> {
                     Some(b_bytes),
                 );
                 self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                if let Some(&wp) = self.win_partition.get(&in0_cname) {
-                    self.win_partition.insert(out_cname.clone(), wp);
+                if let Some(&wp) = self.layout.win_partition.get(&in0_cname) {
+                    self.layout.win_partition.insert(out_cname.clone(), wp);
                 }
-                self.transposed_3d.insert(out_cname);
+                self.layout.transposed_3d.insert(out_cname);
                 self.graph.add_node(
                     node_name,
                     GraphOp::LayerNorm { eps, var_max: None },
@@ -854,11 +854,11 @@ impl<'a> ImportCtx<'a> {
                 let x_name = self.resolve_alias(&n.input[0]);
                 let x = self.get_act(&x_name, TensorRole::Intermediate)?;
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                if self.transposed_3d.contains(&in0_cname) || self.transposed_3d.contains(&self.canonical_act(&x_name)) {
+                if self.layout.transposed_3d.contains(&in0_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
                     self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                    self.transposed_3d.insert(out_cname.clone());
-                    if let Some(&wp) = self.win_partition.get(&in0_cname) {
-                        self.win_partition.insert(out_cname, wp);
+                    self.layout.transposed_3d.insert(out_cname.clone());
+                    if let Some(&wp) = self.layout.win_partition.get(&in0_cname) {
+                        self.layout.win_partition.insert(out_cname, wp);
                     }
                 }
                 self.graph.add_node(node_name, GraphOp::Gelu, vec![x], vec![y]);
@@ -901,7 +901,7 @@ impl<'a> ImportCtx<'a> {
                 let in0_cname = self.canonical_act(&n.input[0]);
                 let out_cname = self.canonical_act(&n.output[0]);
                 let raw_axis = attr_int(n, "axis", -1) as i32;
-                if let Some((heads, is_t)) = self.multi_head.get(&in0_cname).cloned() {
+                if let Some((heads, is_t)) = self.layout.multi_head.get(&in0_cname).cloned() {
                     let in_rank = self.shapes
                         .get(in0_cname.as_str())
                         .or_else(|| self.shapes.get(n.input[0].as_str()))
@@ -934,10 +934,10 @@ impl<'a> ImportCtx<'a> {
                             );
                             out_heads.push(oh);
                         }
-                        if let Some(&wm) = self.win_multi_head.get(&in0_cname) {
-                            self.win_multi_head.insert(out_cname.clone(), wm);
+                        if let Some(&wm) = self.layout.win_multi_head.get(&in0_cname) {
+                            self.layout.win_multi_head.insert(out_cname.clone(), wm);
                         }
-                        self.multi_head.insert(out_cname, (out_heads, is_t));
+                        self.layout.multi_head.insert(out_cname, (out_heads, is_t));
                         return Ok(true);
                     }
                 }
@@ -946,12 +946,12 @@ impl<'a> ImportCtx<'a> {
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
                 let rank = self.graph.tensors[x.0].shape.len() as i32;
                 let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
-                if (self.transposed_3d.contains(&in0_cname)
-                    || self.transposed_3d.contains(&self.canonical_act(&x_name)))
+                if (self.layout.transposed_3d.contains(&in0_cname)
+                    || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)))
                     && axis == 2
                 {
                     self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                    self.transposed_3d.insert(out_cname);
+                    self.layout.transposed_3d.insert(out_cname);
                     self.graph.add_node(node_name, GraphOp::Softmax { axis: 1 }, vec![x], vec![y]);
                 } else {
                     self.graph.add_node(node_name, GraphOp::Softmax { axis }, vec![x], vec![y]);

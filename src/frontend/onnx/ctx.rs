@@ -35,18 +35,12 @@ pub(super) struct PrescanTables {
     pub stft_emit: HashMap<usize, StftMelDesc>,
 }
 
-pub(super) struct ImportCtx<'a> {
-    pub og: &'a proto::GraphProto,
-    pub inits: HashMap<&'a str, &'a proto::TensorProto>,
-    pub shapes: HashMap<&'a str, Vec<usize>>,
-    pub q_by_in: HashMap<&'a str, &'a proto::NodeProto>,
-    pub q_in_by_out: HashMap<&'a str, &'a str>,
-    pub dq_by_out: HashMap<&'a str, &'a proto::NodeProto>,
-    pub use_count: HashMap<String, usize>,
-
-    pub graph: Graph,
-    pub act_map: HashMap<String, TensorId>,
-    pub alias_map: HashMap<String, String>,
+/// Legacy import-time layout/view tracking state (3D lazy-transpose, multi-head splits,
+/// 5D QKV / 6D Swin window views, batched unrolling). Isolated here so each field can be
+/// progressively migrated to explicit `frontend/passes/` or `transformation/passes/` until
+/// `LayoutState` is eliminated completely.
+#[derive(Default)]
+pub(super) struct LayoutState {
     pub packed_4d: HashMap<String, (usize, usize, usize)>,
     pub head_spatial: HashMap<String, (usize, usize)>,
     pub multi_head: HashMap<String, (Vec<TensorId>, bool)>,
@@ -61,6 +55,21 @@ pub(super) struct ImportCtx<'a> {
     pub win_qkv_4d: HashMap<String, (usize, usize, usize, usize, usize, usize)>,
     pub win_multi_head: HashMap<String, (usize, usize, usize, usize, usize)>,
     pub batched_tensors: HashMap<String, Vec<TensorId>>,
+}
+
+pub(super) struct ImportCtx<'a> {
+    pub og: &'a proto::GraphProto,
+    pub inits: HashMap<&'a str, &'a proto::TensorProto>,
+    pub shapes: HashMap<&'a str, Vec<usize>>,
+    pub q_by_in: HashMap<&'a str, &'a proto::NodeProto>,
+    pub q_in_by_out: HashMap<&'a str, &'a str>,
+    pub dq_by_out: HashMap<&'a str, &'a proto::NodeProto>,
+    pub use_count: HashMap<String, usize>,
+
+    pub graph: Graph,
+    pub act_map: HashMap<String, TensorId>,
+    pub alias_map: HashMap<String, String>,
+    pub layout: LayoutState,
 }
 
 impl<'a> ImportCtx<'a> {
@@ -105,20 +114,7 @@ impl<'a> ImportCtx<'a> {
             graph: Graph::default(),
             act_map: HashMap::new(),
             alias_map: HashMap::new(),
-            packed_4d: HashMap::new(),
-            head_spatial: HashMap::new(),
-            multi_head: HashMap::new(),
-            multi_head_scale: HashMap::new(),
-            transposed_3d: HashSet::new(),
-            transposed_3d_cache: HashMap::new(),
-            scalar_const_override: HashMap::new(),
-            const_tensor_override: HashMap::new(),
-            qkv_5d: HashMap::new(),
-            win_6d: HashMap::new(),
-            win_partition: HashMap::new(),
-            win_qkv_4d: HashMap::new(),
-            win_multi_head: HashMap::new(),
-            batched_tensors: HashMap::new(),
+            layout: LayoutState::default(),
         }
     }
 
@@ -259,7 +255,7 @@ impl<'a> ImportCtx<'a> {
     /// Lazily transpose a 3D `[1, L, C]` (or `[L, 1, C]`) tensor into NPU-native `[1, C, L]`
     /// and cache the transposed `TensorId` so repeated consumers share a single Transpose node.
     pub fn ensure_transposed_3d(&mut self, x: TensorId, t_len: usize, c_dim: usize) -> TensorId {
-        if let Some(&cached) = self.transposed_3d_cache.get(&x) {
+        if let Some(&cached) = self.layout.transposed_3d_cache.get(&x) {
             return cached;
         }
         let xt = self.graph.add_tensor(
@@ -281,7 +277,7 @@ impl<'a> ImportCtx<'a> {
             vec![x],
             vec![xt],
         );
-        self.transposed_3d_cache.insert(x, xt);
+        self.layout.transposed_3d_cache.insert(x, xt);
         xt
     }
 }

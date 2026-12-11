@@ -1102,7 +1102,7 @@ impl<'a> ImportCtx<'a> {
                     vec![y],
                 );
             }
-            self.transposed_3d.insert(out_cname);
+            self.layout.transposed_3d.insert(out_cname);
             return Ok(true);
         }
         if let Some(x_raw) = ps.l2norm_emit.get(&node_idx).cloned() {
@@ -1111,9 +1111,9 @@ impl<'a> ImportCtx<'a> {
             let x = self.get_act(&x_name, TensorRole::Intermediate)?;
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
             let out_cname = self.canonical_act(&n.output[0]);
-            if self.transposed_3d.contains(&x_cname) || self.transposed_3d.contains(&self.canonical_act(&x_name)) {
+            if self.layout.transposed_3d.contains(&x_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
                 self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                self.transposed_3d.insert(out_cname);
+                self.layout.transposed_3d.insert(out_cname);
             }
             let x_sh = self.graph.tensors[x.0].shape.clone();
             let c_in = x_sh[1];
@@ -1222,7 +1222,7 @@ impl<'a> ImportCtx<'a> {
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
             let n_out = h * w * a_cnt;
             self.graph.tensors[y.0].shape = vec![1, k_out, n_out];
-            self.transposed_3d.insert(out_cname.clone());
+            self.layout.transposed_3d.insert(out_cname.clone());
             let node_name = if n.name().is_empty() { format!("NhwcReshape_{}", self.graph.nodes.len()) } else { n.name().to_string() };
             if a_cnt == 1 {
                 self.alias_map.insert(out_cname, x_name);
@@ -1250,22 +1250,22 @@ impl<'a> ImportCtx<'a> {
             for hi in 0..h_dim {
                 heads.push(self.graph.add_tensor(format!("{out_cname}_h{hi}"), vec![1, d_dim, t_dim], x_dtype, out_q.clone(), TensorRole::Intermediate, None));
             }
-            if !self.transposed_3d.contains(&x_cname) && !self.transposed_3d.contains(&self.canonical_act(&x_name)) {
+            if !self.layout.transposed_3d.contains(&x_cname) && !self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
                 bail!("MHA split expects transposed_3d input for {x_raw}");
             }
             let node_name = if n.name().is_empty() { format!("MhaSplit_{}", self.graph.nodes.len()) } else { n.name().to_string() };
             self.graph.add_node(node_name, GraphOp::Split { axis: 1, splits: vec![d_dim; h_dim] }, vec![x], heads.clone());
-            self.multi_head.insert(out_cname, (heads, is_t));
+            self.layout.multi_head.insert(out_cname, (heads, is_t));
             return Ok(true);
         }
         if let Some((tr_in_raw, t_dim, c_out)) = ps.mha_merge_emit.get(&node_idx).cloned() {
             let in_cname = self.canonical_act(&tr_in_raw);
             let out_cname = self.canonical_act(&n.output[0]);
-            if let Some((heads, is_t)) = self.multi_head.get(&in_cname).cloned() {
+            if let Some((heads, is_t)) = self.layout.multi_head.get(&in_cname).cloned() {
                 if !is_t { bail!("MHA merge expects lazily-transposed heads for {tr_in_raw}"); }
                 let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
                 self.graph.tensors[y.0].shape = vec![1, c_out, t_dim];
-                self.transposed_3d.insert(out_cname);
+                self.layout.transposed_3d.insert(out_cname);
                 let node_name = if n.name().is_empty() { format!("MhaMerge_{}", self.graph.nodes.len()) } else { n.name().to_string() };
                 self.graph.add_node(node_name, GraphOp::Concat { axis: 1 }, heads, vec![y]);
                 return Ok(true);
@@ -1358,24 +1358,24 @@ impl<'a> ImportCtx<'a> {
             let mut x = self.get_act(&x_name, TensorRole::Intermediate)?;
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
             let out_cname = self.canonical_act(&n.output[0]);
-            if self.transposed_3d.contains(&x_cname) || self.transposed_3d.contains(&self.canonical_act(&x_name)) {
+            if self.layout.transposed_3d.contains(&x_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
                 self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                self.transposed_3d.insert(out_cname);
+                self.layout.transposed_3d.insert(out_cname);
             } else {
                 let xsh = self.graph.tensors[x.0].shape.clone();
                 if xsh.len() == 3 && (xsh[0] == 1 || xsh[1] == 1) {
                     let (t_len, c_dim) = if xsh[0] == 1 { (xsh[1], xsh[2]) } else { (xsh[0], xsh[2]) };
-                    if let Some(&cached) = self.transposed_3d_cache.get(&x) {
+                    if let Some(&cached) = self.layout.transposed_3d_cache.get(&x) {
                         x = cached;
                     } else {
                         let xt = self.graph.add_tensor(format!("{}_t3d", self.graph.tensors[x.0].name), vec![1, c_dim, t_len], self.graph.tensors[x.0].dtype, self.graph.tensors[x.0].quant.clone(), TensorRole::Intermediate, None);
                         if xsh[0] != 1 { self.graph.tensors[x.0].shape = vec![1, t_len, c_dim]; }
                         self.graph.add_node(format!("Transpose_t3d_{}", self.graph.nodes.len()), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![x], vec![xt]);
-                        self.transposed_3d_cache.insert(x, xt);
+                        self.layout.transposed_3d_cache.insert(x, xt);
                         x = xt;
                     }
                     self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                    self.transposed_3d.insert(out_cname);
+                    self.layout.transposed_3d.insert(out_cname);
                 }
             }
             let gamma_f = extract_floats(self.inits[gamma_name.as_str()]);
@@ -1425,9 +1425,9 @@ impl<'a> ImportCtx<'a> {
             let x_name = self.resolve_alias(x_raw);
             let x = self.get_act(&x_name, TensorRole::Intermediate)?;
             let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            if self.transposed_3d.contains(&x_cname) || self.transposed_3d.contains(&self.canonical_act(&x_name)) {
+            if self.layout.transposed_3d.contains(&x_cname) || self.layout.transposed_3d.contains(&self.canonical_act(&x_name)) {
                 self.graph.tensors[y.0].shape = self.graph.tensors[x.0].shape.clone();
-                self.transposed_3d.insert(self.canonical_act(&n.output[0]));
+                self.layout.transposed_3d.insert(self.canonical_act(&n.output[0]));
             } else if self.graph.tensors[x.0].shape.len() == 4
                 && self.graph.tensors[x.0].shape[3] == 1
                 && self.graph.tensors[y.0].shape.len() == 3
