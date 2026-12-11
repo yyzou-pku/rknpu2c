@@ -23,6 +23,7 @@ use crate::transformation::passes::layout::LayoutPropagationPass;
 use crate::transformation::lowering::graph_to_engine::lower_graph_to_engine;
 use crate::transformation::passes::lut_canonicalize::LutCanonicalizePass;
 use crate::transformation::passes::mixed_precision::MixedPrecisionPass;
+use crate::transformation::passes::nbuf_wrb::NbufWrbPass;
 use crate::transformation::passes::nd_to_4d::NdTo4dPass;
 use crate::transformation::passes::pack_coefs::PackCoefsPass;
 use crate::transformation::passes::task_split::TaskSplitPass;
@@ -81,6 +82,7 @@ pub fn compile_graph_to_rknn_mixed(
     spm.add(PackCoefsPass { fp16_io });
     spm.add(BufferAliasPass);
     spm.add(TaskSplitPass);
+    spm.add(NbufWrbPass);
     spm.add(ArenaLayoutPass { fp16_io });
     spm.run(&mut sched, target, dump_ir)?;
 

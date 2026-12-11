@@ -5,9 +5,9 @@
 use crate::backend::coefs::align_up;
 use crate::backend::regcmd::{
     emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs, GLOBAL_OP_CONV_ALL,
-    GLOBAL_OP_DPU_RDMA, GLOBAL_OP_PPU_RDMA, IRQ_MASK_DPU, IRQ_MASK_PPU, PC_INT_CLEAR_ALL,
-    REG_GLOBAL_OP_EN, REG_PC_BASE_ADDR, REG_PC_REG_AMOUNTS, TARGET_GLOBAL, TARGET_PC,
-    TARGET_PC_SYNC,
+    GLOBAL_OP_DPU_RDMA, GLOBAL_OP_NBUF_WRB, GLOBAL_OP_PPU_RDMA, IRQ_MASK_DPU, IRQ_MASK_PPU,
+    PC_INT_CLEAR_ALL, REG_GLOBAL_OP_EN, REG_PC_BASE_ADDR, REG_PC_REG_AMOUNTS, TARGET_GLOBAL,
+    TARGET_PC, TARGET_PC_SYNC,
 };
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
@@ -185,6 +185,9 @@ pub fn emit_rknn_v1004(
             ScheduledOpKind::MaxPool(_)
             | ScheduledOpKind::SpatialCrop2D(_)
             | ScheduledOpKind::SpatialScatter2D(_) => GLOBAL_OP_PPU_RDMA,
+            ScheduledOpKind::Conv(c) if c.wrb_out.is_some() => {
+                GLOBAL_OP_CONV_ALL | GLOBAL_OP_NBUF_WRB
+            }
             ScheduledOpKind::Conv(_) => GLOBAL_OP_CONV_ALL,
             _ => GLOBAL_OP_DPU_RDMA,
         };

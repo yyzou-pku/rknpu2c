@@ -33,6 +33,28 @@ pub struct TensorIoMeta {
     pub output_zp: i32,
 }
 
+/// NBUF_WRB (`SUB_2800`) on-chip CBUF write-back specification for a producer Conv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrbOutSpec {
+    /// First NBUF bank (`0..6`) where output 64B entries are written (`start_entry = start_bank * 1024`).
+    pub start_bank: u32,
+    /// Number of contiguous NBUF banks allocated for output (`1..=5`).
+    pub bank_num: u32,
+    /// High-end CBUF weight start bank (`0x1040[29:26]`), keeping weights disjoint from input & output.
+    pub wt_start_bank: u32,
+}
+
+/// NBUF_WRB on-chip CBUF read specification for a consumer Conv (`CNA_CBUF_CON0[30] = data_reuse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrbInSpec {
+    /// First NBUF bank (`0..6`) holding the producer's output (`start_entry = start_bank * 1024`).
+    pub start_bank: u32,
+    /// Number of contiguous NBUF banks occupied by the input (`0x1018` `data_banks`).
+    pub bank_num: u32,
+    /// High-end CBUF weight start bank (`0x1040[29:26]`).
+    pub wt_start_bank: u32,
+}
+
 /// Conv2d / ConvTranspose hardware parameters.
 pub struct ConvDesc {
     pub is_deconv: bool,
@@ -55,6 +77,10 @@ pub struct ConvDesc {
     pub in_byte_offset: u32,
     /// Optional dynamic weight in Scratch arena `(wt_surface_idx, byte_offset)`.
     pub dynamic_weight: Option<(usize, u32)>,
+    /// Optional RV1126B NBUF_WRB (`SUB_2800`) on-chip output write-back spec.
+    pub wrb_out: Option<WrbOutSpec>,
+    /// Optional RV1126B NBUF_WRB on-chip input reuse spec.
+    pub wrb_in: Option<WrbInSpec>,
 }
 
 /// Elementwise Add / Sub / Mul / Max hardware parameters.
@@ -663,6 +689,8 @@ fn lower_engine_node(
                         in_ch_offset: cna.in_ch_offset,
                         in_byte_offset: cna.in_byte_offset,
                         dynamic_weight: dyn_wt,
+                        wrb_out: None,
+                        wrb_in: None,
                     }),
                 ));
             }

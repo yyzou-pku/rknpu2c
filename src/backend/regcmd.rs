@@ -16,7 +16,6 @@ pub(crate) const TARGET_PC_SYNC: u32 = 0x0041;
 pub(crate) const TARGET_GLOBAL: u32 = 0x0081;
 pub(crate) const TARGET_PC: u32 = 0x0101;
 const TARGET_CNA: u32 = 0x0201;
-#[allow(dead_code)]
 pub(crate) const TARGET_NBUF_WRB: u32 = 0x0401;
 const TARGET_CORE: u32 = 0x0801;
 const TARGET_DPU: u32 = 0x1001;
@@ -32,7 +31,6 @@ pub(crate) const REG_PC_REG_AMOUNTS: u32 = 0x0014;
 pub(crate) const GLOBAL_OP_DPU_RDMA: u32 = (1 << 4) | (1 << 3); // 0x18: DPU + DPU_RDMA
 pub(crate) const GLOBAL_OP_CONV_ALL: u32 = (1 << 4) | (1 << 3) | (1 << 2) | (1 << 0); // 0x1d: CNA + CORE + DPU + DPU_RDMA
 pub(crate) const GLOBAL_OP_PPU_RDMA: u32 = (1 << 6) | (1 << 5); // 0x60: PPU + PPU_RDMA
-#[allow(dead_code)]
 pub(crate) const GLOBAL_OP_NBUF_WRB: u32 = 1 << 1; // 0x02: NBUF_WRB (SUB_2800)
 
 /// Task completion IRQ masks (`PC_INTERRUPT_MASK`) & clear mask (`0x0024[16:0]`).
@@ -62,8 +60,9 @@ const CNA_BANK_PART_NORMAL: u32 = 0x4000_0404;
 const CNA_BANK_PART_SPLIT_OR_DW: u32 = 0x4000_0505;
 const CNA_BANK_PART_REUSE_FLAG: u32 = 0x8000_0000;
 
-/// `0x1038` `CNA_CBUF_CON0` (`[7:0]` data_bank, `[31]` weight_reuse / Weight DMA bypass).
+/// `0x1038` `CNA_CBUF_CON0` (`[7:0]` data_bank, `[30]` data_reuse, `[31]` weight_reuse).
 const CNA_CBUF_CON0_BASE: u32 = 0x0000_0007;
+const CNA_CBUF_CON0_DATA_REUSE: u32 = 0x4000_0000;
 const CNA_CBUF_CON0_WT_REUSE: u32 = 0x8000_0000;
 
 /// `0x1040` `REG_0x1040` (`[29:26]` CBUF weight start bank = `data_banks`).
@@ -85,6 +84,7 @@ const CORE_MISC_CFG_FP16_1CH: u32 = CORE_MISC_CFG_BASE | 0x0280; // 0x1000_0280
 /// `0x400c` `DPU_FEATURE_MODE_CFG`.
 const DPU_FEAT_FLY_WDMA: u32 = (1 << 2) | (1 << 0); // 0x0000_0005: MRDMA flying -> WDMA
 const DPU_FEAT_CONV_NORMAL: u32 = 0x4000_0004; // [F3-EXT] CORE -> WDMA, conv_mode=0
+const DPU_FEAT_CONV_NORMAL_WRB: u32 = 0x4000_0002; // [F3-EXT] CORE -> NBUF_WRB (0x2800), conv_mode=0
 const DPU_FEAT_CONV_DW: u32 = 0x4000_000c; // [F3-EXT] CORE -> WDMA, conv_mode=1 (DW in F3)
 
 /// `0x4010` `DPU_DATA_FORMAT`.
@@ -178,7 +178,7 @@ const PPU_OP_MODE_MAXPOOL_I8: u32 = 0x0011; // 0x6024 PPU_OPERATION_MODE_CFG: [1
 const PPU_RDMA_MISC_I8: u32 = 0x0000_0040;
 
 #[inline]
-fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {
+pub(crate) fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {
     const ATOMICS_PER_UNIT: u32 = 4;
     let total = in_c.div_ceil(FEATURE_ATOMIC_SIZE);
     let last = total % ATOMICS_PER_UNIT;
@@ -194,6 +194,10 @@ fn emit_raw(regs: &mut Vec<u64>, target: u32, reg: u32, val: u32) {
 #[inline]
 fn r_cna(regs: &mut Vec<u64>, reg: u32, val: u32) {
     emit_raw(regs, TARGET_CNA, reg, val);
+}
+#[inline]
+fn r_wrb(regs: &mut Vec<u64>, reg: u32, val: u32) {
+    emit_raw(regs, TARGET_NBUF_WRB, reg, val);
 }
 #[inline]
 fn r_core(regs: &mut Vec<u64>, reg: u32, val: u32) {
@@ -1861,15 +1865,23 @@ fn emit_conv_normal(
         } else {
             let oc_pad = align_up(oc as usize, 2) as u32;
             let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
-            let data_banks = task.input_banks.clamp(4, 6);
-            let wt_banks = 8u32.saturating_sub(data_banks).max(1);
+            let (data_banks, wt_start_bank, in_start_entry, use_data_reuse) =
+                if let Some(wi) = conv.wrb_in {
+                    (wi.bank_num, wi.wt_start_bank, wi.start_bank * 1024, true)
+                } else if let Some(wo) = conv.wrb_out {
+                    (task.input_banks.clamp(4, 6), wo.wt_start_bank, 0, false)
+                } else {
+                    let db = task.input_banks.clamp(4, 6);
+                    (db, db, 0, false)
+                };
+            let wt_banks = 8u32.saturating_sub(wt_start_bank).max(1);
             // Weight reuse across tiled tasks (0x1038[31]) is only safe when the full weight
             // tensor fits inside (wt_banks - 1) CBUF weight banks without ring-buffer wrap-around
             // (silicon verified: wt_bytes == 4*64KB with wt_banks=4 overwrites the first 64KB).
             let can_reuse_wt =
                 wnum > 0 && wt_bytes <= wt_banks.saturating_sub(1) * 64 * 1024;
             let cbuf_con1 = 0x4000_0000 | (data_banks << 8) | data_banks;
-            let cbuf_addr_base = data_banks << 26;
+            let cbuf_addr_base = wt_start_bank << 26;
             r_cna(regs, 0x100c, if dw { CNA_CONV_CON1_DW } else { CNA_CONV_CON1_NORMAL });
             r_cna(regs, 0x1010, CNA_FEATURE_GRAINS_NORMAL);
             r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
@@ -1886,13 +1898,29 @@ fn emit_conv_normal(
             r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x1030, (wbpk << 16) | (ow - 1));
             r_cna(regs, 0x1034, ow * win_orows - 1);
-            r_cna(regs, 0x1038, CNA_CBUF_CON0_BASE | if can_reuse_wt { CNA_CBUF_CON0_WT_REUSE } else { 0 });
-            r_cna(regs, 0x103c, (surf << 16) | reuse);
+            r_cna(
+                regs,
+                0x1038,
+                CNA_CBUF_CON0_BASE
+                    | if use_data_reuse { CNA_CBUF_CON0_DATA_REUSE } else { 0 }
+                    | if can_reuse_wt { CNA_CBUF_CON0_WT_REUSE } else { 0 },
+            );
+            r_cna(
+                regs,
+                0x103c,
+                (surf << 16) | if use_data_reuse { in_start_entry } else { reuse },
+            );
             r_cna(
                 regs,
                 0x1040,
                 cbuf_addr_base
-                    | if wnum > 0 { task.cbuf_input_row_start * surf } else { 0 },
+                    | if use_data_reuse {
+                        in_start_entry
+                    } else if wnum > 0 {
+                        task.cbuf_input_row_start * surf
+                    } else {
+                        0
+                    },
             );
             r_cna(regs, 0x1044, (inw << 16) | surf);
             r_cna(regs, 0x1048, 0x0000_000b);
@@ -1933,8 +1961,29 @@ fn emit_conv_normal(
         r_core(regs, 0x3020, oc - 1);
         r_core(regs, 0x3024, 0);
 
+        if let Some(wo) = conv.wrb_out {
+            let out_eps = cna_entries_per_slice(ow, oc);
+            let start_entry = wo.start_bank * 1024;
+            let end_bank = wo.start_bank + wo.bank_num - 1;
+            // 0x2810[1] (single_surf_flag) must be set when output channels <= 16 (single atomic surface).
+            let wrb_misc = 0x0001_0000 | if oc <= 16 { 0x2 } else { 0 };
+            r_wrb(regs, 0x2804, S_POINTER_PP_GRP0);
+            r_wrb(regs, 0x2810, wrb_misc);
+            r_wrb(regs, 0x2814, ((full_oh - 1) << 16) | (ow - 1));
+            r_wrb(regs, 0x2818, (start_entry << 16) | (oc - 1));
+            r_wrb(regs, 0x281c, (out_eps << 16) | ow);
+            r_wrb(regs, 0x2820, (wo.bank_num << 11) | (end_bank << 3));
+        }
+
         let out_fp16 = ctx.fp16_io && ctx.is_last_op;
-        r_dpu(regs, 0x400c, if dw { DPU_FEAT_CONV_DW } else { DPU_FEAT_CONV_NORMAL });
+        let dpu_feat = if dw {
+            DPU_FEAT_CONV_DW
+        } else if conv.wrb_out.is_some() {
+            DPU_FEAT_CONV_NORMAL_WRB
+        } else {
+            DPU_FEAT_CONV_NORMAL
+        };
+        r_dpu(regs, 0x400c, dpu_feat);
         r_dpu(regs, 0x4010, if out_fp16 { DPU_FMT_I8_TO_FP16 } else { DPU_FMT_I8_TO_I8 });
         r_dpu(regs, 0x4014, 0);
         r_dpu(regs, 0x4018, output_addr);
@@ -2095,7 +2144,12 @@ fn emit_conv_normal(
         }
     }
 
-    emit_global_op_en(regs, GLOBAL_OP_CONV_ALL);
+    let op_en = if conv.wrb_out.is_some() {
+        GLOBAL_OP_CONV_ALL | GLOBAL_OP_NBUF_WRB
+    } else {
+        GLOBAL_OP_CONV_ALL
+    };
+    emit_global_op_en(regs, op_en);
 }
 
 pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyhow::Result<()> {
@@ -2287,6 +2341,8 @@ mod tests {
             in_ch_offset: 0,
             in_byte_offset: 0,
             dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
         };
         let make_ew = |op: EwOpKind| EwDesc {
             op,

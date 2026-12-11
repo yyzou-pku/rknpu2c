@@ -626,6 +626,8 @@ mod tests {
             in_ch_offset: 0,
             in_byte_offset: 0,
             dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
         });
         (io, kind)
     }
