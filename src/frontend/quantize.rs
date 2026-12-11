@@ -222,6 +222,8 @@ pub struct CalibResult {
     pub locked_tensors: HashSet<String>,
     /// Per-tensor `(cum_cos, self_cos, euc_dist)` from offline FP32 vs QDQ sensitivity analysis.
     pub layer_sensitivity: HashMap<String, (f32, f32, f32)>,
+    /// Original FP32 weights/biases keyed by quantized initializer name (`*_quantized`) for W16A16.
+    pub orig_fp32_consts: HashMap<String, Vec<f32>>,
 }
 
 fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
@@ -786,6 +788,7 @@ fn calibrate_with_tract(
         symmetric_tensors: HashSet::new(),
         locked_tensors: HashSet::new(),
         layer_sensitivity: HashMap::new(),
+        orig_fp32_consts: HashMap::new(),
     })
 }
 
@@ -1652,6 +1655,7 @@ fn build_qdq_model(
                 let w_zp_name = format!("{w_name}_zero_point");
                 let w_dq_name = format!("{w_name}_DequantizeLinear_Output");
 
+                calib.orig_fp32_consts.insert(w_q_name.clone(), w_f32.clone());
                 extra_inits.push(make_i8_tensor(w_q_name.clone(), w_dims.clone(), &w_q));
                 extra_inits.push(make_f32_tensor(w_sc_name.clone(), vec![oc as i64], &w_scales));
                 extra_inits.push(make_i8_tensor(w_zp_name.clone(), vec![oc as i64], &vec![0i8; oc]));
@@ -1901,6 +1905,7 @@ fn build_qdq_model(
                     } else {
                         format!("{w_name}_ibc_b")
                     };
+                    let orig_b_f32 = b_f32.clone();
                     if has_ibc_delta && b_f32.len() == oc {
                         for c in 0..oc {
                             b_f32[c] += ibc_delta[c];
@@ -1920,6 +1925,7 @@ fn build_qdq_model(
                     let b_zp_name = format!("{b_name}_zero_point");
                     let b_dq_name = format!("{b_name}_DequantizeLinear_Output");
 
+                    calib.orig_fp32_consts.insert(b_q_name.clone(), orig_b_f32);
                     extra_inits.push(make_i32_tensor(b_q_name.clone(), vec![b_len as i64], &b_q));
                     extra_inits.push(make_f32_tensor(b_sc_name.clone(), vec![b_len as i64], &b_scales));
                     extra_inits.push(make_i32_tensor(b_zp_name.clone(), vec![b_len as i64], &vec![0i32; b_len]));
@@ -2676,6 +2682,7 @@ mod tests {
             symmetric_tensors: HashSet::new(),
             locked_tensors: HashSet::new(),
             layer_sensitivity: HashMap::new(),
+            orig_fp32_consts: HashMap::new(),
         };
         let qdq = build_qdq_model(model, &mut calib, CalibMethod::Kl, true).unwrap();
         let qg = qdq.graph.as_ref().unwrap();

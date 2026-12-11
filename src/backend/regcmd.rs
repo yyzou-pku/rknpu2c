@@ -403,22 +403,46 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
 }
 
-fn emit_fp16_to_i8(io: &TensorIoMeta, quantize: bool, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
-    let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
+fn emit_fp16_to_i8(
+    io: &TensorIoMeta,
+    quantize: bool,
+    task: &SplitTask,
+    addrs: &RegCmdAddrs,
+    regs: &mut Vec<u64>,
+) {
+    let (ow, oh) = (io.output_width, io.output_height);
+    let oc = if task.staged_rows > 0 {
+        task.staged_rows
+    } else {
+        io.output_channels
+    };
+    let in_addr = addrs.input_addr + task.input_offset;
+    let out_addr = addrs.output_addr + task.output_offset;
     let surf = ow * oh;
-    let dual_surf = oc > 8;
+    // RV1126B quantized FP16->I8 (BS+BN enabled) requires dual-surface RDMA combine mode
+    // (16ch/atom). For a single trailing FP16 surface (oc <= 8), feed the same surface to
+    // both MRDMA and ERDMA with eff_oc=16; the high 8 lanes land in the allocated NC1HWC2
+    // INT8 channel padding and are ignored by consumers.
+    let pad_single_quant = quantize && oc <= 8;
+    let dual_surf = oc > 8 || pad_single_quant;
+    let eff_oc = if pad_single_quant { 16 } else { oc };
+    let erdma_addr = if pad_single_quant {
+        in_addr
+    } else {
+        in_addr + surf * 16
+    };
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
     r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
     r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
     r_dpu(regs, 0x4010, DPU_FMT_FP16_TO_I8);
     r_dpu(regs, 0x4014, 0);
-    r_dpu(regs, 0x4018, addrs.output_addr);
+    r_dpu(regs, 0x4018, out_addr);
     r_dpu(regs, 0x401c, surf);
     r_dpu(regs, 0x4020, ow - 1);
     r_dpu(regs, 0x4024, oh - 1);
     r_dpu(regs, 0x4028, 0);
-    r_dpu(regs, 0x402c, oc - 1);
-    r_dpu(regs, 0x4030, ((oc - 1) << 16) | DPU_WDMA_BURST16);
+    r_dpu(regs, 0x402c, eff_oc - 1);
+    r_dpu(regs, 0x4030, ((eff_oc - 1) << 16) | DPU_WDMA_BURST16);
     r_dpu(regs, 0x4034, ((oh - 1) << 16) | (ow - 1));
     // When quantize=true: BS multiplies FP16 by f16(1/out_scale), BN adds f32(out_zp).
     r_dpu(regs, 0x4038, if quantize { 0x0000_0052 } else { DPU_BS_CFG_BYPASS });
@@ -452,8 +476,8 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, quantize: bool, addrs: &RegCmdAddrs, regs:
     r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
     r_rdma(regs, 0x500c, ow - 1);
     r_rdma(regs, 0x5010, oh - 1);
-    r_rdma(regs, 0x5014, oc - 1);
-    r_rdma(regs, 0x5018, addrs.input_addr);
+    r_rdma(regs, 0x5014, eff_oc - 1);
+    r_rdma(regs, 0x5018, in_addr);
     if quantize {
         r_rdma(regs, 0x501c, 0x0000_0008);
         r_rdma(regs, 0x5020, 0);
@@ -466,7 +490,7 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, quantize: bool, addrs: &RegCmdAddrs, regs:
     }
     if dual_surf {
         r_rdma(regs, 0x5034, RDMA_ERDMA_FP16_PIX_F3);
-        r_rdma(regs, 0x5038, addrs.input_addr + surf * 16);
+        r_rdma(regs, 0x5038, erdma_addr);
         r_rdma(regs, 0x5040, surf * 2);
         r_rdma(regs, 0x5044, RDMA_FEAT_FLY_FP16_COMB);
         r_rdma(regs, 0x5048, 0);
@@ -474,7 +498,16 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, quantize: bool, addrs: &RegCmdAddrs, regs:
         r_rdma(regs, 0x5064, 0);
         r_rdma(regs, 0x506c, surf);
     } else {
-        r_rdma(regs, 0x5034, RDMA_ERDMA_DISABLE);
+        // Bit 6 (0x40) enables NRDMA scalar BN fetch when quantize=true; without it DPU hangs waiting on NRDMA.
+        r_rdma(
+            regs,
+            0x5034,
+            if quantize {
+                RDMA_ERDMA_DISABLE | 0x40
+            } else {
+                RDMA_ERDMA_DISABLE
+            },
+        );
         r_rdma(regs, 0x5038, 0);
         r_rdma(regs, 0x5040, 0);
         r_rdma(regs, 0x5044, RDMA_FEAT_FLY_FP16_SINGLE);
@@ -518,12 +551,7 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
     r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
-    let fp16_c1 = oc.div_ceil(8);
-    r_dpu(
-        regs,
-        0x4050,
-        if fp16_c1 % 2 == 1 { 0x0002_1011 } else { DPU_BS_OW_CFG_FP16_1CH },
-    );
+    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_FP16_1CH);
     r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x4060, 0x0000_0920); // BN scalar add (-in_zp) from NRDMA
@@ -1480,11 +1508,11 @@ fn emit_conv_normal(
         r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
         let fp16_c1 = oc.div_ceil(8);
-    r_dpu(
-        regs,
-        0x4050,
-        if fp16_c1 % 2 == 1 { 0x0002_1011 } else { DPU_BS_OW_CFG_FP16_1CH },
-    );
+        r_dpu(
+            regs,
+            0x4050,
+            if fp16_c1 % 2 == 1 { 0x0002_1011 } else { DPU_BS_OW_CFG_FP16_1CH },
+        );
         r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
         r_dpu(regs, 0x4060, if do_relu { DPU_BN_CFG_RELU_F3 } else { DPU_BN_CFG_BYPASS_F3 });
@@ -1645,12 +1673,32 @@ fn emit_conv_normal(
         r_dpu(regs, 0x4050, bs_ow_fp16);
         r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x4060, if do_relu { DPU_BN_CFG_RELU_F3 } else { DPU_BN_CFG_BYPASS_F3 });
+        let lut_spec = conv.lut_id.map(|id| &ctx.luts[id.0]);
+        let do_lut = lut_spec.is_some();
+        r_dpu(
+            regs,
+            0x4060,
+            if do_lut {
+                0x0000_0020
+            } else if do_relu {
+                DPU_BN_CFG_RELU_F3
+            } else {
+                DPU_BN_CFG_BYPASS_F3
+            },
+        );
         r_dpu(regs, 0x406c, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
         r_dpu(regs, 0x4074, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x407c, DPU_EW_CFG_BYPASS_F3);
+        r_dpu(
+            regs,
+            0x407c,
+            if do_lut {
+                DPU_EW_CFG_LUT_F3
+            } else {
+                DPU_EW_CFG_BYPASS_F3
+            },
+        );
         r_dpu(regs, 0x4080, 0);
         r_dpu(regs, 0x4084, 1);
         r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
@@ -1660,15 +1708,28 @@ fn emit_conv_normal(
         r_dpu(regs, 0x409c, 0);
         r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
         r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x40ac, 0);
-        r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
-        r_dpu(regs, 0x40b4, 0);
+        if let Some(spec) = lut_spec {
+            let y_max = spec.y_max();
+            let (fmul, tot_sh) = quantize_ratio_f64(y_max / 32767.0, 40);
+            let fp_sh = tot_sh.min(15);
+            let int_sh = tot_sh - fp_sh;
+            r_dpu(regs, 0x40ac, 1);
+            r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_EN | fmul);
+            r_dpu(regs, 0x40b4, (((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+        } else {
+            r_dpu(regs, 0x40ac, 0);
+            r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
+            r_dpu(regs, 0x40b4, 0);
+        }
         r_dpu(regs, 0x40b8, ow * ((if dw { 4 } else { 2 }) * full_oh - win_orows));
         r_dpu(regs, 0x40bc, 0);
         r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_CONV);
         r_dpu(regs, 0x40c8, 0);
         r_dpu(regs, 0x40cc, 0);
         r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
+        if let Some(spec) = lut_spec {
+            emit_dpu_lut_f2(spec, regs);
+        }
 
         let dw_bs_off = align_up(align_up(oc as usize, 32) * 4, 64) as u32;
         r_rdma(regs, 0x500c, ow - 1);
@@ -1678,8 +1739,14 @@ fn emit_conv_normal(
         r_rdma(regs, 0x501c, if dw { 0x0000_0110 } else { RDMA_BRDMA_FP16_BIAS });
         r_rdma(regs, 0x5020, bias_addr);
         r_rdma(regs, 0x5024, if dw { bias_addr + dw_bs_off } else { 0 });
-        for r in [0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
-        r_rdma(regs, 0x5034, if dw { 0x0000_0041 } else { RDMA_ERDMA_DISABLE });
+        if do_lut {
+            r_rdma(regs, 0x5028, 0x0000_001a);
+            r_rdma(regs, 0x502c, 0);
+            r_rdma(regs, 0x5030, bias_addr + conv.bn_offset);
+        } else {
+            for r in [0x5028, 0x502c, 0x5030] { r_rdma(regs, r, 0); }
+        }
+        r_rdma(regs, 0x5034, if dw || do_lut { 0x0000_0041 } else { RDMA_ERDMA_DISABLE });
         r_rdma(regs, 0x5038, 0);
         r_rdma(regs, 0x5040, 0);
         r_rdma(regs, 0x5044, if dw { 0x4001_0052 } else { RDMA_FEAT_CONV_FP16 });
@@ -2044,7 +2111,7 @@ pub fn emit_regcmd_f3(
             emit_lut_init(&ctx.luts[lut_id.0], *sync_prev, addrs, &mut regs)
         }
         ScheduledOpKind::Fp16ToI8 { quantize } => {
-            emit_fp16_to_i8(io, *quantize, addrs, &mut regs)
+            emit_fp16_to_i8(io, *quantize, task, addrs, &mut regs)
         }
         ScheduledOpKind::I8ToFp16 => emit_i8_to_fp16(io, addrs, &mut regs),
         ScheduledOpKind::Elementwise(ew)

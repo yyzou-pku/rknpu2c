@@ -17,10 +17,14 @@ pub(super) struct ImportCtx<'a> {
     pub graph: Graph,
     pub act_map: HashMap<String, TensorId>,
     pub alias_map: HashMap<String, String>,
+    pub orig_fp32_consts: Option<&'a HashMap<String, Vec<f32>>>,
 }
 
 impl<'a> ImportCtx<'a> {
-    pub fn new(og: &'a proto::GraphProto) -> Self {
+    pub fn new_with_fp32(
+        og: &'a proto::GraphProto,
+        orig_fp32_consts: Option<&'a HashMap<String, Vec<f32>>>,
+    ) -> Self {
         let mut inits: HashMap<&'a str, &'a proto::TensorProto> = HashMap::new();
         let mut shapes: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for init in &og.initializer {
@@ -60,6 +64,7 @@ impl<'a> ImportCtx<'a> {
             graph: Graph::default(),
             act_map: HashMap::new(),
             alias_map: HashMap::new(),
+            orig_fp32_consts,
         }
     }
 
@@ -211,6 +216,11 @@ impl<'a> ImportCtx<'a> {
             TensorRole::Constant,
             Some(raw),
         );
+        if let Some(map) = self.orig_fp32_consts {
+            if let Some(fp32) = map.get(dq.input[0].as_str()) {
+                self.graph.tensors[tid.0].fp32_const = Some(fp32.clone());
+            }
+        }
         Ok(tid)
     }
 

@@ -86,7 +86,8 @@ pub fn load_onnx_to_graph_with_diag(
         calib_opt = Some(calib);
     }
 
-    let mut graph = load_qdq_proto_to_graph(&model)?;
+    let fp32_ref = calib_opt.as_ref().map(|c| &c.orig_fp32_consts);
+    let mut graph = load_qdq_proto_to_graph_with_fp32(&model, fp32_ref)?;
     if let Some(calib) = calib_opt {
         for t in &mut graph.tensors {
             if let Some(&(lo, hi)) = calib.ranges.get(&t.name) {
@@ -135,8 +136,15 @@ pub fn load_onnx_to_graph_with_diag(
 
 
 pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
+    load_qdq_proto_to_graph_with_fp32(model, None)
+}
+
+fn load_qdq_proto_to_graph_with_fp32(
+    model: &proto::ModelProto,
+    orig_fp32_consts: Option<&std::collections::HashMap<String, Vec<f32>>>,
+) -> Result<Graph> {
     let og = model.graph.as_ref().ok_or_else(|| anyhow!("ONNX model has no graph"))?;
-    let mut ctx = ImportCtx::new(og);
+    let mut ctx = ImportCtx::new_with_fp32(og, orig_fp32_consts);
 
     let in_name = og.input[0].name();
     let out_name = og.output[0].name();

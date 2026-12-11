@@ -246,7 +246,9 @@ impl<'a> ImportCtx<'a> {
             "MatMul" => {
                 // Static-weight MatMul(X, W_const [K, N]): attach transposed `[N, K]` INT8 weight
                 // as a Constant GraphTensor; `NdTo4dPass` lowers to 1x1 Conv with NLC layout.
-                if let Some((k_dim, n_dim, w_q, w_scales)) = self.extract_static_matmul_weight(&n.input[1]) {
+                if let Some((k_dim, n_dim, w_q, w_scales, w_f32_nk)) =
+                    self.extract_static_matmul_weight(&n.input[1])
+                {
                     let (x, y) = self.unary_io(n)?;
                     let w_tid = self.graph.add_weight_i8(
                         format!("{node_name}_mm_w"),
@@ -254,6 +256,7 @@ impl<'a> ImportCtx<'a> {
                         w_scales,
                         w_q,
                     );
+                    self.graph.tensors[w_tid.0].fp32_const = w_f32_nk;
                     self.graph.add_node(
                         node_name,
                         GraphOp::MatMul {
@@ -372,7 +375,10 @@ impl<'a> ImportCtx<'a> {
 
     /// Extract static 2D `[K, N]` MatMul weights (either pre-quantized INT8 DQ or raw FP32 init)
     /// transposed to `[N, K]` INT8 with per-output-channel scales.
-    fn extract_static_matmul_weight(&self, w_in: &str) -> Option<(usize, usize, Vec<u8>, Vec<f32>)> {
+    fn extract_static_matmul_weight(
+        &self,
+        w_in: &str,
+    ) -> Option<(usize, usize, Vec<u8>, Vec<f32>, Option<Vec<f32>>)> {
         if let Some(dq) = self.dq_by_out.get(w_in) {
             let wq_tp = self.inits.get(dq.input[0].as_str())?;
             let ws_tp = self.inits.get(dq.input[1].as_str())?;
@@ -395,7 +401,20 @@ impl<'a> ImportCtx<'a> {
                     w_nk[o * k_dim + k] = raw_kn[k * n_dim + o];
                 }
             }
-            return Some((k_dim, n_dim, w_nk, sc));
+            let w_f32_nk = self
+                .orig_fp32_consts
+                .and_then(|m| m.get(dq.input[0].as_str()))
+                .filter(|wf| wf.len() == k_dim * n_dim)
+                .map(|wf| {
+                    let mut out = vec![0.0f32; n_dim * k_dim];
+                    for o in 0..n_dim {
+                        for k in 0..k_dim {
+                            out[o * k_dim + k] = wf[k * n_dim + o];
+                        }
+                    }
+                    out
+                });
+            return Some((k_dim, n_dim, w_nk, sc, w_f32_nk));
         }
 
         let w_tp = self.inits.get(w_in)?;
@@ -418,14 +437,16 @@ impl<'a> ImportCtx<'a> {
             max_w_sc = max_w_sc.max(sc);
         }
         let min_w_sc = (max_w_sc / 512.0).max(1e-7);
+        let mut w_f32_nk = vec![0.0f32; n_dim * k_dim];
         for o in 0..n_dim {
             let sc = w_scales[o].max(min_w_sc);
             w_scales[o] = sc;
             for k in 0..k_dim {
-                w_q[o * k_dim + k] =
-                    (wf[k * n_dim + o] / sc).round().clamp(-127.0, 127.0) as i8 as u8;
+                let v = wf[k * n_dim + o];
+                w_f32_nk[o * k_dim + k] = v;
+                w_q[o * k_dim + k] = (v / sc).round().clamp(-127.0, 127.0) as i8 as u8;
             }
         }
-        Some((k_dim, n_dim, w_q, w_scales))
+        Some((k_dim, n_dim, w_q, w_scales, Some(w_f32_nk)))
     }
 }

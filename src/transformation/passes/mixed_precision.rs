@@ -38,7 +38,16 @@ impl MixedPrecisionPass {
         }
     }
 
-    fn op_supports_fp16(op: &GraphOp, graph: &Graph, inputs: &[TensorId]) -> bool {
+    fn op_supports_fp16(op: &GraphOp, graph: &Graph, inputs: &[TensorId], outputs: &[TensorId]) -> bool {
+        // Require > 8 output channels (>= 2 FP16 surfaces) so dual-surface FP16->I8 and
+        // 2-surface DPU WDMA paths are always valid on RV1126B F3.
+        let out_c = outputs
+            .first()
+            .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
+            .unwrap_or(0);
+        if out_c <= 8 {
+            return false;
+        }
         match op {
             GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => {
                 // Require canonical 4D per-pixel activation inputs (matching verified F3 FP16 EW mode).
@@ -48,18 +57,14 @@ impl MixedPrecisionPass {
                     && graph.tensors[inputs[0].0].role != TensorRole::Constant
                     && graph.tensors[inputs[1].0].role != TensorRole::Constant
             }
-            GraphOp::Conv { act, group, .. } => {
-                // Support static-weight FP16 Conv/DWConv with None or Relu activation,
+            GraphOp::Conv { group, .. } => {
+                // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT),
                 // excluding tight <=4ch first-conv paths.
-                let ok_act = matches!(
-                    act,
-                    crate::ir::graph::ActKind::None | crate::ir::graph::ActKind::Relu
-                );
                 let in_c = inputs
                     .first()
                     .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
                     .unwrap_or(0);
-                let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0);
+                let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0 && in_c % 16 == 0);
                 let static_wt = inputs
                     .get(1)
                     .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
@@ -70,7 +75,7 @@ impl MixedPrecisionPass {
                     .unwrap_or(1) as u32;
                 let eps_fp16 = crate::backend::task_split::entries_per_slice(in_w, (in_c as u32) * 2);
                 let fits_cbuf = eps_fp16 <= 6 * 512;
-                ok_act && ok_grp && in_c > 4 && static_wt && inputs.len() >= 3 && fits_cbuf
+                ok_grp && in_c > 4 && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             _ => false,
         }
@@ -93,7 +98,7 @@ impl GraphPass for MixedPrecisionPass {
         let mut eligible_nodes: Vec<(NodeId, TensorId)> = Vec::new();
 
         for node in &graph.nodes {
-            if node.dead || !Self::op_supports_fp16(&node.op, graph, &node.inputs) {
+            if node.dead || !Self::op_supports_fp16(&node.op, graph, &node.inputs, &node.outputs) {
                 continue;
             }
             let out_tid = match node.outputs.first() {
@@ -279,14 +284,20 @@ impl GraphPass for MixedPrecisionPass {
                     };
                     let inner = if oc > 0 { w_raw.len() / oc } else { 0 };
                     let mut w_f32_bytes = Vec::with_capacity(w_raw.len() * 4);
-                    for c in 0..oc {
-                        let sc = w_scales.get(c).copied().unwrap_or(1.0);
-                        let zp = w_zps.get(c).copied().unwrap_or(0);
-                        for k in 0..inner {
-                            let b = w_raw[c * inner + k];
-                            let qv = if w_signed { (b as i8) as i32 } else { b as i32 };
-                            let v = (qv - zp) as f32 * sc;
+                    if let Some(wf) = w_t.fp32_const.as_ref().filter(|v| v.len() == w_raw.len()) {
+                        for &v in wf {
                             w_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    } else {
+                        for c in 0..oc {
+                            let sc = w_scales.get(c).copied().unwrap_or(1.0);
+                            let zp = w_zps.get(c).copied().unwrap_or(0);
+                            for k in 0..inner {
+                                let b = w_raw[c * inner + k];
+                                let qv = if w_signed { (b as i8) as i32 } else { b as i32 };
+                                let v = (qv - zp) as f32 * sc;
+                                w_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                            }
                         }
                     }
                     let new_w = graph.add_tensor(
@@ -303,20 +314,26 @@ impl GraphPass for MixedPrecisionPass {
                     let b_shape = b_t.shape.clone();
                     let b_raw = b_t.const_data.clone().unwrap_or_default();
                     let mut b_f32_bytes = Vec::with_capacity(oc * 4);
-                    for c in 0..oc {
-                        let bi = if c * 4 + 4 <= b_raw.len() {
-                            i32::from_le_bytes([
-                                b_raw[c * 4],
-                                b_raw[c * 4 + 1],
-                                b_raw[c * 4 + 2],
-                                b_raw[c * 4 + 3],
-                            ])
-                        } else {
-                            0
-                        };
-                        let sc = w_scales.get(c).copied().unwrap_or(1.0);
-                        let v = (bi as f32) * in_scale * sc;
-                        b_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                    if let Some(bf) = b_t.fp32_const.as_ref().filter(|v| v.len() == oc) {
+                        for &v in bf {
+                            b_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    } else {
+                        for c in 0..oc {
+                            let bi = if c * 4 + 4 <= b_raw.len() {
+                                i32::from_le_bytes([
+                                    b_raw[c * 4],
+                                    b_raw[c * 4 + 1],
+                                    b_raw[c * 4 + 2],
+                                    b_raw[c * 4 + 3],
+                                ])
+                            } else {
+                                0
+                            };
+                            let sc = w_scales.get(c).copied().unwrap_or(1.0);
+                            let v = (bi as f32) * in_scale * sc;
+                            b_f32_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
                     let new_b = graph.add_tensor(
                         format!("{}__fp32", graph.tensors[b_tid.0].name),

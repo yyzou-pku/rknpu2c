@@ -181,9 +181,38 @@ pub fn split_tasks_f3(
                 })
                 .collect();
         }
+        ScheduledOpKind::Fp16ToI8 { .. } => {
+            let oc = io.output_channels;
+            let fp16_c1 = oc.div_ceil(8);
+            // RV1126B dual-surface FP16->I8 (RDMA_FEAT_FLY_FP16_COMB) pairs 2 FP16 surfaces
+            // (16 ch) per INT8 surface. When fp16_c1 >= 3 is odd (e.g. oc=24 -> 3 surfaces),
+            // split into an even dual-surface prefix + a single-surface (<=8 ch) tail task.
+            if fp16_c1 >= 3 && fp16_c1 % 2 == 1 {
+                let surf = io.output_width * io.output_height;
+                let even_c1 = fp16_c1 - 1;
+                let oc0 = even_c1 * 8;
+                let oc1 = oc - oc0;
+                return vec![
+                    SplitTask {
+                        num: 0,
+                        staged_rows: oc0,
+                        input_offset: 0,
+                        output_offset: 0,
+                        ..Default::default()
+                    },
+                    SplitTask {
+                        num: 1,
+                        staged_rows: oc1,
+                        input_offset: even_c1 * surf * 16,
+                        output_offset: (even_c1 / 2) * surf * 16,
+                        ..Default::default()
+                    },
+                ];
+            }
+            return vec![SplitTask::default()];
+        }
         ScheduledOpKind::LutInit { .. }
         | ScheduledOpKind::Elementwise(_)
-        | ScheduledOpKind::Fp16ToI8 { .. }
         | ScheduledOpKind::I8ToFp16 => {
             return vec![SplitTask::default()];
         }

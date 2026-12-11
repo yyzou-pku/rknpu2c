@@ -154,11 +154,23 @@ impl SchedulePass for PackCoefsPass {
                             conv.depthwise,
                             &weights_f32,
                         ));
-                        op.packed.biases = Some(pack_biases_f3_fp16(
+                        let mut bm = pack_biases_f3_fp16(
                             op.io.output_channels as usize,
                             conv.depthwise,
                             &biases_f32,
-                        ));
+                        );
+                        if let Some(lid) = conv.lut_id {
+                            let spec = prog.eng.lut(lid);
+                            let x_max = spec.x_max();
+                            let bn_off = align_up(bm.len(), 64);
+                            conv.bn_offset = bn_off as u32;
+                            bm.resize(bn_off + 64, 0);
+                            let sc_f16 = half::f16::from_f32((16384.0 / x_max) as f32)
+                                .to_bits()
+                                .to_le_bytes();
+                            bm[bn_off + 0x20..bn_off + 0x22].copy_from_slice(&sc_f16);
+                        }
+                        op.packed.biases = Some(bm);
                         continue;
                     }
 

@@ -328,6 +328,8 @@ pub struct GraphTensor {
     pub qmeta: QuantMeta,
     pub role: TensorRole,
     pub const_data: Option<Vec<u8>>,
+    /// Original unquantized FP32 constant values (weights/biases) preserved for W16A16 FP16 promotion.
+    pub fp32_const: Option<Vec<f32>>,
     pub producer: Option<NodeId>,
     pub users: Vec<NodeId>,
 }
@@ -651,6 +653,7 @@ impl Graph {
             qmeta: QuantMeta::default(),
             role,
             const_data,
+            fp32_const: None,
             producer: None,
             users: Vec::new(),
         });
