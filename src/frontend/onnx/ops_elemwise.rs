@@ -96,19 +96,20 @@ impl<'a> ImportCtx<'a> {
                     self.graph.add_affine_dwconv1x1(node_name, x, y, &inv_vals, &[]);
                 } else {
                     let (a, b, y) = self.binary_io(n)?;
+                    self.propagate_t3d(&n.input[0], &n.output[0], a, y);
                     if self.graph.tensors[b.0].shape.is_empty() && self.graph.tensors[a.0].shape.len() == 4 {
                         self.graph.tensors[b.0].shape = vec![1, 1, 1, 1];
                     }
                     self.graph.add_node(node_name, GraphOp::Div, vec![a, b], vec![y]);
                 }
             }
-            "ReduceMax" | "ReduceSum" => {
+            "ReduceMax" | "ReduceSum" | "ReduceL2" => {
                 let (x, y) = self.unary_io(n)?;
                 let axis = self.extract_reduce_axis(n, self.graph.tensors[x.0].shape.len() as i32);
-                let op = if ot == "ReduceMax" {
-                    GraphOp::ReduceMax { axis }
-                } else {
-                    GraphOp::ReduceSum { axis }
+                let op = match ot {
+                    "ReduceMax" => GraphOp::ReduceMax { axis },
+                    "ReduceSum" => GraphOp::ReduceSum { axis },
+                    _ => GraphOp::ReduceL2 { axis },
                 };
                 self.graph.add_node(node_name, op, vec![x], vec![y]);
             }
@@ -116,12 +117,7 @@ impl<'a> ImportCtx<'a> {
                 let is_mul = ot == "Mul";
                 let is_sub = ot == "Sub";
                 let is_max = ot == "Max";
-                let is_const = |raw: &str| {
-                    let cn = self.canonical_act(raw);
-                    self.inits.contains_key(raw)
-                        || self.layout.scalar_const_override.contains_key(&cn)
-                        || self.layout.const_tensor_override.contains_key(&cn)
-                };
+                let is_const = |raw: &str| self.resolve_const_f32(raw).is_some();
                 let (a_is_init, b_is_init) = (is_const(&n.input[0]), is_const(&n.input[1]));
                 let make_op = || match ot {
                     "Mul" => GraphOp::Mul,
@@ -174,14 +170,9 @@ impl<'a> ImportCtx<'a> {
                     // Per-head relative position bias Add on multi-head / windowed attention scores.
                     if ot == "Add" {
                         if let Some((heads, is_t)) = self.layout.multi_head.get(&act_cname).cloned() {
-                            let (c_vals, c_dims) =
-                                if let Some(ct) = self.layout.const_tensor_override.get(&self.canonical_act(const_raw)) {
-                                    ct.clone()
-                                } else if let Some(c_tp) = self.inits.get(const_raw.as_str()) {
-                                    (extract_floats(c_tp), c_tp.dims.iter().map(|&d| d as usize).collect())
-                                } else {
-                                    (Vec::new(), Vec::new())
-                                };
+                            let (c_vals, c_dims) = self
+                                .resolve_const_f32_with_shape(const_raw)
+                                .unwrap_or_default();
                             let h_cnt = self.layout.win_multi_head.get(&act_cname).map(|wm| wm.4).unwrap_or(heads.len());
                             let (c_h, c_m, c_n) = match c_dims.as_slice() {
                                 &[h, m, n] | &[1, h, m, n] => (h, m, n),
@@ -245,15 +236,9 @@ impl<'a> ImportCtx<'a> {
                     } else {
                         self.propagate_t3d(act_raw, &n.output[0], x, y);
                     }
-                    let (c_vals, c_dims): (Vec<f32>, Vec<usize>) =
-                        if let Some(&sv) = self.layout.scalar_const_override.get(&self.canonical_act(const_raw)) {
-                            (vec![sv], vec![])
-                        } else if let Some(ct) = self.layout.const_tensor_override.get(&self.canonical_act(const_raw)) {
-                            ct.clone()
-                        } else {
-                            let c_tp = self.inits[const_raw.as_str()];
-                            (extract_floats(c_tp), c_tp.dims.iter().map(|&d| d as usize).collect())
-                        };
+                    let (c_vals, c_dims) = self
+                        .resolve_const_f32_with_shape(const_raw)
+                        .unwrap_or_default();
                     let mut x_sh = self.graph.tensors[x.0].shape.clone();
                     // Positional embedding `[T, C]` or `[1, T, C]` on `transposed_3d` `[1, C, T]`.
                     let t_dim_t3d = match x_sh.as_slice() {
@@ -464,12 +449,6 @@ impl<'a> ImportCtx<'a> {
                 self.graph.emit_tanh(node_name, x, y);
             }
             "Exp" => {
-                if let Some(cv) = self.resolve_const_f32(&n.input[0]) {
-                    if cv.len() == 1 {
-                        self.layout.scalar_const_override.insert(self.canonical_act(&n.output[0]), cv[0].exp());
-                        return Ok(true);
-                    }
-                }
                 let (x, y) = self.unary_io(n)?;
                 self.graph.emit_unary_act(node_name, x, y, ActKind::Exp);
             }

@@ -24,14 +24,10 @@ pub(super) struct PrescanTables {
     pub gelu_emit_at: HashMap<usize, String>,
     pub hswish_emit_at: HashMap<usize, String>,
     pub ln_emit_at: HashMap<usize, (String, String, String, f32, Option<f32>)>,
-    pub ch_subsample_emit: HashMap<usize, (String, usize)>,
     pub nhwc_reshape_emit: HashMap<usize, (String, usize, usize, usize, usize)>,
     pub mha_split_emit: HashMap<usize, (String, usize, usize, usize, bool)>,
     pub mha_merge_emit: HashMap<usize, (String, usize, usize)>,
-    pub yw_attn_emit: HashMap<usize, (String, String, usize, usize, usize, usize, usize)>,
-    pub yw_gate_emit: HashMap<usize, (String, String, usize, usize)>,
     pub yw_dfl_emit: HashMap<usize, (String, usize, usize, Vec<f32>, usize, usize)>,
-    pub l2norm_emit: HashMap<usize, String>,
     pub stft_emit: HashMap<usize, StftMelDesc>,
 }
 
@@ -47,8 +43,6 @@ pub(super) struct LayoutState {
     pub multi_head_scale: HashMap<String, f32>,
     pub transposed_3d: HashSet<String>,
     pub transposed_3d_cache: HashMap<TensorId, TensorId>,
-    pub scalar_const_override: HashMap<String, f32>,
-    pub const_tensor_override: HashMap<String, (Vec<f32>, Vec<usize>)>,
     pub qkv_5d: HashMap<String, (TensorId, usize, usize, usize, usize)>,
     pub win_6d: HashMap<String, (usize, usize, usize, usize, bool)>,
     pub win_partition: HashMap<String, (usize, usize, usize, usize)>,
@@ -187,6 +181,23 @@ impl<'a> ImportCtx<'a> {
             }
         }
         None
+    }
+
+    pub fn resolve_const_f32_with_shape(&self, name: &str) -> Option<(Vec<f32>, Vec<usize>)> {
+        let vals = self.resolve_const_f32(name)?;
+        let dims = self
+            .inits
+            .get(name)
+            .map(|tp| tp.dims.iter().map(|&d| d as usize).collect())
+            .or_else(|| {
+                self.dq_by_out
+                    .get(name)
+                    .and_then(|dq| self.inits.get(dq.input[0].as_str()))
+                    .map(|tp| tp.dims.iter().map(|&d| d as usize).collect())
+            })
+            .or_else(|| self.shapes.get(name).cloned())
+            .unwrap_or_else(|| vec![vals.len()]);
+        Some((vals, dims))
     }
 
     pub fn get_act(&mut self, raw_name: &str, role: TensorRole) -> Result<TensorId> {

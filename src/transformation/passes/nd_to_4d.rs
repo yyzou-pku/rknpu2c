@@ -8,10 +8,242 @@
 //! 3. `LogicalLayout::Nlc` (`[1, L, C]`) tensors are tagged consistently across layout-preserving
 //!    ops so downstream passes know logical vs physical axis semantics.
 
-use crate::ir::graph::{Graph, GraphOp, LogicalLayout, TensorId};
+use crate::ir::graph::{Graph, GraphOp, LogicalLayout, NodeId, TensorId};
 use crate::target::TargetSpec;
 use crate::transformation::passes::GraphPass;
 use anyhow::Result;
+
+fn live_user_count(graph: &Graph, tid: TensorId) -> usize {
+    graph.tensors[tid.0]
+        .users
+        .iter()
+        .filter(|&&u| !graph.node(u).dead)
+        .count()
+}
+
+/// General N-D Graph IR pattern lowering (replaces legacy ONNX-import prescan heuristics):
+/// 1. `Transpose([0,3,2,1]) -> MaxPool(1x1, pads=0, stride=[1,s]) -> Transpose([0,3,2,1])`
+///    => `ChannelSubsample { stride_c: s }` (or identity RAUW when `s == 1`).
+/// 2. `ReduceL2(x, axis=-1|1) -> Div(x, norm)` => `L2Norm(x)`.
+/// 3. 5D grouped channel-broadcast elemwise:
+///    `Reshape([1,M*C,H,W]->[1,M,C,H,W])` + `Reshape([1,M,H,W]->[1,M,1,H,W])` -> `Mul|Add` -> `Reshape([1,M*C,H,W])`
+///    => `selector_conv1x1` channel broadcast + 4D `Mul|Add`.
+/// 4. `Reshape(5D) + Reshape(4D) -> Einsum("bmchw,bnmc->bmhwn") -> ReduceMax`
+///    => `MaxSigmoidAttn`.
+fn lower_nd_graph_patterns(graph: &mut Graph) -> bool {
+    let mut any = false;
+
+    // 1. Transpose([0,3,2,1]) -> MaxPool(1x1, pads=0, s=[1,k]) -> Transpose([0,3,2,1])
+    for t2_id in graph.live_node_ids() {
+        if graph.node(t2_id).dead {
+            continue;
+        }
+        let GraphOp::Transpose { ref perm } = graph.node(t2_id).op else {
+            continue;
+        };
+        if perm.as_slice() != [0, 3, 2, 1] {
+            continue;
+        }
+        let mp_tid = graph.node(t2_id).inputs[0];
+        if live_user_count(graph, mp_tid) != 1 {
+            continue;
+        }
+        let Some(mp_id) = graph.tensors[mp_tid.0].producer else { continue };
+        let GraphOp::MaxPool { kernel: [1, 1], stride: [1, s_c], pads: [0, 0, 0, 0] } = graph.node(mp_id).op else {
+            continue;
+        };
+        let t1_tid = graph.node(mp_id).inputs[0];
+        if live_user_count(graph, t1_tid) != 1 {
+            continue;
+        }
+        let Some(t1_id) = graph.tensors[t1_tid.0].producer else { continue };
+        let GraphOp::Transpose { ref perm } = graph.node(t1_id).op else {
+            continue;
+        };
+        if perm.as_slice() != [0, 3, 2, 1] {
+            continue;
+        }
+        let x_tid = graph.node(t1_id).inputs[0];
+        let y_tid = graph.node(t2_id).outputs[0];
+        let s_c = s_c.max(1) as usize;
+        if s_c == 1 && !graph.outputs.contains(&y_tid) {
+            graph.replace_all_uses_with(y_tid, x_tid);
+            graph.erase_node(t2_id);
+        } else {
+            graph.node_mut(t2_id).op = GraphOp::ChannelSubsample { stride_c: s_c };
+            graph.node_mut(t2_id).inputs = vec![x_tid];
+        }
+        graph.erase_node(mp_id);
+        graph.erase_node(t1_id);
+        any = true;
+    }
+
+    // 2. ReduceL2(x, axis=-1|1) -> Div(x, norm) => L2Norm(x)
+    for div_id in graph.live_node_ids() {
+        if graph.node(div_id).dead || !matches!(graph.node(div_id).op, GraphOp::Div) {
+            continue;
+        }
+        let a = graph.node(div_id).inputs[0];
+        let b = graph.node(div_id).inputs[1];
+        let Some(rl2_id) = graph.tensors[b.0].producer else { continue };
+        if graph.node(rl2_id).dead {
+            continue;
+        }
+        let GraphOp::ReduceL2 { axis } = graph.node(rl2_id).op else { continue };
+        let a_rank = graph.tensors[a.0].shape.len() as i32;
+        let norm_ax = if axis < 0 { axis + a_rank } else { axis };
+        if graph.node(rl2_id).inputs[0] == a && (norm_ax == 1 || norm_ax == a_rank - 1) {
+            graph.node_mut(div_id).op = GraphOp::L2Norm;
+            graph.node_mut(div_id).inputs = vec![a];
+            if live_user_count(graph, b) <= 1 {
+                graph.erase_node(rl2_id);
+            }
+            any = true;
+        }
+    }
+
+    // 3. 5D grouped channel-broadcast elemwise:
+    //    Reshape(x:[1,M*C,H,W] -> [1,M,C,H,W]) + Reshape(g:[1,M,H,W] -> [1,M,1,H,W])
+    //    -> Mul|Add -> Reshape([1,M*C,H,W])
+    for ro_id in graph.live_node_ids() {
+        if graph.node(ro_id).dead || !matches!(graph.node(ro_id).op, GraphOp::Reshape { .. }) {
+            continue;
+        }
+        let ew_tid = graph.node(ro_id).inputs[0];
+        if live_user_count(graph, ew_tid) != 1 {
+            continue;
+        }
+        let Some(ew_id) = graph.tensors[ew_tid.0].producer else { continue };
+        let ew_op = graph.node(ew_id).op.clone();
+        if !matches!(ew_op, GraphOp::Mul | GraphOp::Add) {
+            continue;
+        }
+        let in_a = graph.node(ew_id).inputs[0];
+        let in_b = graph.node(ew_id).inputs[1];
+        let sh_a = graph.tensors[in_a.0].shape.clone();
+        let sh_b = graph.tensors[in_b.0].shape.clone();
+        if sh_a.len() != 5 || sh_b.len() != 5 {
+            continue;
+        }
+        let (feat_5d, gate_5d, m_heads, c_head) =
+            if sh_a[1] == sh_b[1] && sh_b[2] == 1 && sh_a[2] > 1 {
+                (in_a, in_b, sh_a[1], sh_a[2])
+            } else if sh_a[1] == sh_b[1] && sh_a[2] == 1 && sh_b[2] > 1 {
+                (in_b, in_a, sh_b[1], sh_b[2])
+            } else {
+                continue;
+            };
+        let (Some(rf_id), Some(rg_id)) = (
+            graph.tensors[feat_5d.0].producer,
+            graph.tensors[gate_5d.0].producer,
+        ) else {
+            continue;
+        };
+        if !matches!(graph.node(rf_id).op, GraphOp::Reshape { .. })
+            || !matches!(graph.node(rg_id).op, GraphOp::Reshape { .. })
+        {
+            continue;
+        }
+        let x_tid = graph.node(rf_id).inputs[0];
+        let g_tid = graph.node(rg_id).inputs[0];
+        let y_tid = graph.node(ro_id).outputs[0];
+        let x_sh = &graph.tensors[x_tid.0].shape;
+        let g_sh = &graph.tensors[g_tid.0].shape;
+        let y_sh = &graph.tensors[y_tid.0].shape;
+        let c_tot = m_heads * c_head;
+        if x_sh.len() != 4 || g_sh.len() != 4 || y_sh.len() != 4
+            || x_sh[1] != c_tot || g_sh[1] != m_heads || y_sh[1] != c_tot
+        {
+            continue;
+        }
+        let node_name = graph.node(ro_id).name.clone();
+        let mut w_data = vec![0u8; c_tot * m_heads];
+        for mi in 0..m_heads {
+            for ci in 0..c_head {
+                w_data[(mi * c_head + ci) * m_heads + mi] = 127i8 as u8;
+            }
+        }
+        let mut bcast_sh = g_sh.clone();
+        bcast_sh[1] = c_tot;
+        let g_exp = graph.add_intermediate_like(format!("{node_name}_gexp"), g_tid, bcast_sh);
+        // Splice selector Conv1x1 right before `ro_id` and rewrite `ro_id` into the 4D ew_op.
+        let before_len = graph.nodes.len();
+        graph.add_selector_conv1x1(format!("{node_name}_bcast"), g_tid, g_exp, c_tot, m_heads, w_data);
+        let bcast_nid = NodeId(before_len);
+        // Move newly emitted bcast node right before `ro_id` in topological order by swapping
+        // into `ew_id`'s slot (which precedes `ro_id`).
+        let bcast_node = graph.nodes.pop().unwrap();
+        graph.nodes[ew_id.0] = bcast_node;
+        graph.nodes[ew_id.0].id = ew_id;
+        let _ = bcast_nid;
+
+        graph.node_mut(ro_id).op = ew_op;
+        graph.node_mut(ro_id).inputs = vec![x_tid, g_exp];
+        if live_user_count(graph, feat_5d) <= 1 {
+            graph.erase_node(rf_id);
+        }
+        if live_user_count(graph, gate_5d) <= 1 {
+            graph.erase_node(rg_id);
+        }
+        any = true;
+    }
+
+    // 4. Reshape(5D) + Reshape(4D) -> Einsum("bmchw,bnmc->bmhwn") -> ReduceMax => MaxSigmoidAttn
+    for rm_id in graph.live_node_ids() {
+        if graph.node(rm_id).dead || !matches!(graph.node(rm_id).op, GraphOp::ReduceMax { .. }) {
+            continue;
+        }
+        let es_tid = graph.node(rm_id).inputs[0];
+        if live_user_count(graph, es_tid) != 1 {
+            continue;
+        }
+        let Some(es_id) = graph.tensors[es_tid.0].producer else { continue };
+        let GraphOp::Einsum { ref equation } = graph.node(es_id).op else { continue };
+        if equation != "bmchw,bnmc->bmhwn" || graph.node(es_id).inputs.len() != 2 {
+            continue;
+        }
+        let f_tid = graph.node(es_id).inputs[0];
+        let g_tid = graph.node(es_id).inputs[1];
+        let (Some(rf_id), Some(rg_id)) = (
+            graph.tensors[f_tid.0].producer,
+            graph.tensors[g_tid.0].producer,
+        ) else {
+            continue;
+        };
+        if !matches!(graph.node(rf_id).op, GraphOp::Reshape { .. })
+            || !matches!(graph.node(rg_id).op, GraphOp::Reshape { .. })
+        {
+            continue;
+        }
+        let fs = graph.tensors[f_tid.0].shape.clone();
+        let gs = graph.tensors[g_tid.0].shape.clone();
+        if fs.len() == 5 && gs.len() == 4 && fs[1] == gs[2] && fs[2] == gs[3] {
+            let feat = graph.node(rf_id).inputs[0];
+            let guide = graph.node(rg_id).inputs[0];
+            graph.node_mut(rm_id).op = GraphOp::MaxSigmoidAttn {
+                m_heads: fs[1],
+                c_head: fs[2],
+                n_text: gs[1],
+                h: fs[3],
+                w: fs[4],
+            };
+            graph.node_mut(rm_id).inputs = vec![feat, guide];
+            graph.erase_node(es_id);
+            if live_user_count(graph, f_tid) <= 1 {
+                graph.erase_node(rf_id);
+            }
+            if live_user_count(graph, g_tid) <= 1 {
+                graph.erase_node(rg_id);
+            }
+            any = true;
+        }
+    }
+
+    if any {
+        graph.rebuild_use_def();
+    }
+    any
+}
 
 /// Returns true iff reshaping `a` -> `b` is a pure singleton-dim view change that preserves
 /// physical `NC1HWC2` memory layout (identical total elements and identical channel dim `dim[1]`).
@@ -44,7 +276,7 @@ impl GraphPass for NdTo4dPass {
     }
 
     fn run(&self, graph: &mut Graph, _target: &TargetSpec) -> Result<bool> {
-        let mut any_changed = false;
+        let mut any_changed = lower_nd_graph_patterns(graph);
 
         for _round in 0..8 {
             let mut changed = false;

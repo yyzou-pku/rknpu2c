@@ -6,7 +6,7 @@ use super::OnnxPass;
 // ---------------------------------------------------------------------------
 // Pass 1.5: ConstantFoldPass (general compile-time constant subgraph folding)
 // ---------------------------------------------------------------------------
-const MAX_FOLD_ELEMS: usize = 65_536;
+const MAX_FOLD_ELEMS: usize = 262_144;
 
 fn resolve_reshape_dims(in_numel: usize, in_dims: &[i64], target: &[i64]) -> Option<Vec<i64>> {
     let mut out = Vec::with_capacity(target.len());
@@ -447,48 +447,141 @@ impl OnnxPass for ConstantFoldPass {
                     }
                 }
                 "Gather" if ins.len() == 2 => {
-                    let axis = g.attr_i(oid, "axis").unwrap_or(0);
-                    if axis == 0 {
-                        if let Some((idx_dims, idxs)) = g.const_i64(ins[1]) {
-                            if let Some((dims, data)) = g.const_i64(ins[0]) {
-                                if dims.len() == 1 && idxs.len() <= MAX_FOLD_ELEMS {
-                                    let len = data.len() as i64;
-                                    let out: Option<Vec<i64>> = idxs
-                                        .iter()
-                                        .map(|&i| {
-                                            let ii = if i < 0 { i + len } else { i };
-                                            if ii >= 0 && ii < len {
-                                                Some(data[ii as usize])
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect();
-                                    if let Some(out) = out {
-                                        g.set_const_i64(out_vid, idx_dims, &out);
-                                        g.erase_op(oid);
-                                        changed = true;
+                    let raw_axis = g.attr_i(oid, "axis").unwrap_or(0);
+                    if let Some((idx_dims, idxs)) = g.const_i64(ins[1]) {
+                        fn gather_nd<T: Copy>(
+                            dims: &[i64],
+                            data: &[T],
+                            idx_dims: &[i64],
+                            idxs: &[i64],
+                            raw_axis: i64,
+                        ) -> Option<(Vec<i64>, Vec<T>)> {
+                            let rank = dims.len();
+                            if rank == 0 || dims.iter().any(|&d| d <= 0) || idx_dims.iter().any(|&d| d < 0) {
+                                return None;
+                            }
+                            let axis_i = if raw_axis < 0 { raw_axis + rank as i64 } else { raw_axis };
+                            if axis_i < 0 || axis_i as usize >= rank {
+                                return None;
+                            }
+                            let axis = axis_i as usize;
+                            let axis_len = dims[axis] as usize;
+                            let outer: usize = dims[..axis].iter().map(|&d| d as usize).product();
+                            let inner: usize = dims[axis + 1..].iter().map(|&d| d as usize).product();
+                            let mut out_dims = Vec::with_capacity(rank - 1 + idx_dims.len());
+                            out_dims.extend_from_slice(&dims[..axis]);
+                            out_dims.extend_from_slice(idx_dims);
+                            out_dims.extend_from_slice(&dims[axis + 1..]);
+                            let out_len: usize = out_dims.iter().map(|&d| d as usize).product();
+                            if out_len > MAX_FOLD_ELEMS {
+                                return None;
+                            }
+                            let norm_idxs: Option<Vec<usize>> = idxs
+                                .iter()
+                                .map(|&i| {
+                                    let ii = if i < 0 { i + axis_len as i64 } else { i };
+                                    (ii >= 0 && (ii as usize) < axis_len).then_some(ii as usize)
+                                })
+                                .collect();
+                            let norm_idxs = norm_idxs?;
+                            let mut out = Vec::with_capacity(out_len);
+                            for o in 0..outer {
+                                let base = o * axis_len * inner;
+                                for &ix in &norm_idxs {
+                                    let src = base + ix * inner;
+                                    out.extend_from_slice(&data[src..src + inner]);
+                                }
+                            }
+                            Some((out_dims, out))
+                        }
+                        if let Some((dims, data)) = g.const_i64(ins[0]) {
+                            if let Some((od, out)) = gather_nd(&dims, &data, &idx_dims, &idxs, raw_axis) {
+                                g.set_const_i64(out_vid, od, &out);
+                                g.erase_op(oid);
+                                changed = true;
+                            }
+                        } else if let Some((dims, data)) = g.const_f32(ins[0]) {
+                            if let Some((od, out)) = gather_nd(&dims, &data, &idx_dims, &idxs, raw_axis) {
+                                g.set_const_f32(out_vid, od, &out);
+                                g.erase_op(oid);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                "Expand" if ins.len() == 2 => {
+                    if let Some((_, shape_i64)) = g.const_i64(ins[1]) {
+                        if shape_i64.iter().all(|&d| d > 0) {
+                            fn expand_nd<T: Copy>(
+                                in_dims: &[i64],
+                                data: &[T],
+                                target_dims: &[i64],
+                            ) -> Option<(Vec<i64>, Vec<T>)> {
+                                if in_dims.iter().any(|&d| d <= 0) {
+                                    return None;
+                                }
+                                let out_rank = in_dims.len().max(target_dims.len());
+                                let mut out_dims = vec![1usize; out_rank];
+                                for i in 0..out_rank {
+                                    let a = in_dims
+                                        .len()
+                                        .checked_sub(out_rank - i)
+                                        .map(|k| in_dims[k] as usize)
+                                        .unwrap_or(1);
+                                    let b = target_dims
+                                        .len()
+                                        .checked_sub(out_rank - i)
+                                        .map(|k| target_dims[k] as usize)
+                                        .unwrap_or(1);
+                                    if a == b {
+                                        out_dims[i] = a;
+                                    } else if a == 1 {
+                                        out_dims[i] = b;
+                                    } else if b == 1 {
+                                        out_dims[i] = a;
+                                    } else {
+                                        return None;
                                     }
                                 }
-                            } else if let Some((dims, data)) = g.const_f32(ins[0]) {
-                                if dims.len() == 1 && idxs.len() <= MAX_FOLD_ELEMS {
-                                    let len = data.len() as i64;
-                                    let out: Option<Vec<f32>> = idxs
-                                        .iter()
-                                        .map(|&i| {
-                                            let ii = if i < 0 { i + len } else { i };
-                                            if ii >= 0 && ii < len {
-                                                Some(data[ii as usize])
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect();
-                                    if let Some(out) = out {
-                                        g.set_const_f32(out_vid, idx_dims, &out);
-                                        g.erase_op(oid);
-                                        changed = true;
+                                let out_len: usize = out_dims.iter().product();
+                                if out_len == 0 || out_len > MAX_FOLD_ELEMS {
+                                    return None;
+                                }
+                                let mut in_strides = vec![0usize; out_rank];
+                                let mut stride = 1usize;
+                                for i in (0..out_rank).rev() {
+                                    let a = in_dims
+                                        .len()
+                                        .checked_sub(out_rank - i)
+                                        .map(|k| in_dims[k] as usize)
+                                        .unwrap_or(1);
+                                    in_strides[i] = if a == 1 { 0 } else { stride };
+                                    stride *= a;
+                                }
+                                let mut out = Vec::with_capacity(out_len);
+                                for flat in 0..out_len {
+                                    let mut rem = flat;
+                                    let mut src = 0usize;
+                                    for i in (0..out_rank).rev() {
+                                        let coord = rem % out_dims[i];
+                                        rem /= out_dims[i];
+                                        src += coord * in_strides[i];
                                     }
+                                    out.push(data[src]);
+                                }
+                                Some((out_dims.into_iter().map(|d| d as i64).collect(), out))
+                            }
+                            if let Some((dims, data)) = g.const_f32(ins[0]) {
+                                if let Some((od, out)) = expand_nd(&dims, &data, &shape_i64) {
+                                    g.set_const_f32(out_vid, od, &out);
+                                    g.erase_op(oid);
+                                    changed = true;
+                                }
+                            } else if let Some((dims, data)) = g.const_i64(ins[0]) {
+                                if let Some((od, out)) = expand_nd(&dims, &data, &shape_i64) {
+                                    g.set_const_i64(out_vid, od, &out);
+                                    g.erase_op(oid);
+                                    changed = true;
                                 }
                             }
                         }

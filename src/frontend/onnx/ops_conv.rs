@@ -334,6 +334,9 @@ impl<'a> ImportCtx<'a> {
                         vec![txt, feat],
                         vec![y],
                     );
+                } else if n.input.len() == 2 {
+                    let (a, b, y) = self.binary_io(n)?;
+                    self.graph.emit_einsum(node_name, a, b, y, eq.to_string());
                 } else {
                     bail!("Unsupported Einsum equation '{eq}' (node {node_name})");
                 }

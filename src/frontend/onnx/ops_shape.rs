@@ -428,11 +428,11 @@ impl<'a> ImportCtx<'a> {
                     }
                     self.alias_map.insert(out_cname, x_name);
                 } else {
-                    bail!(
-                        "Unsupported non-trivial {ot} from {:?} to {:?} (node {node_name})",
-                        in_sh,
-                        out_sh
-                    );
+                    let y = self.act_out(out_raw)?;
+                    if !out_sh.is_empty() {
+                        self.graph.tensors[y.0].shape = out_sh.clone();
+                    }
+                    self.graph.emit_reshape(node_name, x, y, out_sh);
                 }
             }
             "Slice" => {
@@ -705,53 +705,11 @@ impl<'a> ImportCtx<'a> {
             }
             "Constant" => {}
             "Expand" => {
-                let out_cname = self.canonical_act(&n.output[0]);
-                if let Some(in_vals) = self.resolve_const_f32(&n.input[0]) {
-                    let out_sh = self.shapes
-                        .get(out_cname.as_str())
-                        .or_else(|| self.shapes.get(n.output[0].as_str()))
-                        .cloned()
-                        .unwrap_or_default();
-                    let numel: usize = out_sh.iter().product();
-                    if numel > 0 && !in_vals.is_empty() && numel % in_vals.len() == 0 {
-                        let mut bcast = Vec::with_capacity(numel);
-                        for _ in 0..(numel / in_vals.len()) {
-                            bcast.extend_from_slice(&in_vals);
-                        }
-                        self.layout.const_tensor_override.insert(out_cname, (bcast, out_sh));
-                        return Ok(true);
-                    }
-                }
-                bail!("Unsupported dynamic Expand node {node_name}");
+                bail!("Unsupported dynamic Expand node {node_name} (constant Expand should be folded by const_fold)");
             }
             "Gather" => {
                 let out_cname = self.canonical_act(&n.output[0]);
                 let raw_axis = attr_int(n, "axis", 0) as i32;
-                // Case A: constant table Gather (e.g. ViT position_embedding lookup)
-                if let (Some(table_tp), Some(idx_tp)) = (
-                    self.inits.get(n.input[0].as_str()),
-                    self.inits.get(n.input[1].as_str()),
-                ) {
-                    let t_dims: Vec<usize> = table_tp.dims.iter().map(|&d| d as usize).collect();
-                    let t_vals = extract_floats(table_tp);
-                    let idxs = extract_ints(idx_tp);
-                    let out_sh = self.shapes
-                        .get(out_cname.as_str())
-                        .or_else(|| self.shapes.get(n.output[0].as_str()))
-                        .cloned()
-                        .unwrap_or_default();
-                    let axis = if raw_axis < 0 { raw_axis + t_dims.len() as i32 } else { raw_axis } as usize;
-                    if axis == 0 && t_dims.len() == 2 {
-                        let row_len = t_dims[1];
-                        let mut gathered = Vec::with_capacity(idxs.len() * row_len);
-                        for &ix in &idxs {
-                            let r = if ix < 0 { (ix + t_dims[0] as i32) as usize } else { ix as usize };
-                            gathered.extend_from_slice(&t_vals[r * row_len..(r + 1) * row_len]);
-                        }
-                        self.layout.const_tensor_override.insert(out_cname, (gathered, out_sh));
-                        return Ok(true);
-                    }
-                }
                 let in0_cname = self.canonical_act(&n.input[0]);
                 let x_name = self.resolve_alias(&n.input[0]);
                 // Case C: Contiguous frame-window Gather on transposed_3d `[G, chunk_h, C]` -> `[B, k, chunk_h, C]`
@@ -1319,11 +1277,9 @@ impl<'a> ImportCtx<'a> {
                 }
                 // Prepend constant CLS token `[1, 1, C]` to transposed_3d `[1, C, 1, T]` (e.g. CLIP ViT).
                 if n.input.len() == 2 && raw_axis == 1 {
-                    let c0 = self.canonical_act(&n.input[0]);
-                    let c1 = self.canonical_act(&n.input[1]);
-                    let cls_pair = if let Some(ct) = self.layout.const_tensor_override.get(&c0).cloned() {
+                    let cls_pair = if let Some(ct) = self.resolve_const_f32_with_shape(&n.input[0]) {
                         Some((ct, &n.input[1], true))
-                    } else if let Some(ct) = self.layout.const_tensor_override.get(&c1).cloned() {
+                    } else if let Some(ct) = self.resolve_const_f32_with_shape(&n.input[1]) {
                         Some((ct, &n.input[0], false))
                     } else {
                         None

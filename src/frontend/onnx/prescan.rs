@@ -355,10 +355,6 @@ impl<'a> ImportCtx<'a> {
         }
     }
 
-    // Pre-scan PyTorch MaxPool3d channel-stride export pattern (LPRNet):
-    //   t1: Transpose([0,3,2,1]) -> mp: MaxPool(1x1, pads=0, strides=[1, s]) -> t2: Transpose([0,3,2,1])
-    let mut ch_subsample_skip: HashSet<usize> = HashSet::new();
-    let mut ch_subsample_emit: HashMap<usize, (String, usize)> = HashMap::new();
     // Pre-scan channels-last detection-head pattern (RetinaFace):
     //   t: Transpose([0,2,3,1]) ([1, A*K, H, W]) -> r: Reshape ([1, H*W*A, K])
     let mut nhwc_reshape_skip: HashSet<usize> = HashSet::new();
@@ -368,10 +364,8 @@ impl<'a> ImportCtx<'a> {
     let mut mha_split_emit: HashMap<usize, (String, usize, usize, usize, bool)> = HashMap::new();
     let mut mha_merge_skip: HashSet<usize> = HashSet::new();
     let mut mha_merge_emit: HashMap<usize, (String, usize, usize)> = HashMap::new();
-    // Pre-scan YOLO-World patterns (MaxSigmoidAttn, 5D broadcast gate Mul, DFL head):
+    // Pre-scan YOLO-World DFL head pattern:
     let mut yw_skip: HashSet<usize> = HashSet::new();
-    let mut yw_attn_emit: HashMap<usize, (String, String, usize, usize, usize, usize, usize)> = HashMap::new();
-    let mut yw_gate_emit: HashMap<usize, (String, String, usize, usize)> = HashMap::new();
     let mut yw_dfl_emit: HashMap<usize, (String, usize, usize, Vec<f32>, usize, usize)> = HashMap::new();
     {
         let mut prod_idx: HashMap<String, usize> = HashMap::new();
@@ -391,34 +385,7 @@ impl<'a> ImportCtx<'a> {
                 }
             }
         }
-        // 1) Channel subsample
-        for (t2_idx, t2) in self.og.node.iter().enumerate() {
-            if t2.op_type() != "Transpose" || attr_ints(t2, "perm", &[]) != [0, 3, 2, 1] {
-                continue;
-            }
-            let mp_key = self.canonical_act(&t2.input[0]);
-            if real_uses.get(&mp_key).copied().unwrap_or(0) != 1 { continue; }
-            let Some(&mp_idx) = prod_idx.get(&mp_key) else { continue };
-            let mp = &self.og.node[mp_idx];
-            if mp.op_type() != "MaxPool" { continue; }
-            let ks = attr_ints(mp, "kernel_shape", &[]);
-            let pads = attr_ints(mp, "pads", &[0, 0, 0, 0]);
-            let strides = attr_ints(mp, "strides", &[1, 1]);
-            if ks != [1, 1] || pads.iter().any(|&p| p != 0) || strides.len() != 2 || strides[0] != 1 {
-                continue;
-            }
-            let t1_key = self.canonical_act(&mp.input[0]);
-            if real_uses.get(&t1_key).copied().unwrap_or(0) != 1 { continue; }
-            let Some(&t1_idx) = prod_idx.get(&t1_key) else { continue };
-            let t1 = &self.og.node[t1_idx];
-            if t1.op_type() != "Transpose" || attr_ints(t1, "perm", &[]) != [0, 3, 2, 1] {
-                continue;
-            }
-            ch_subsample_skip.insert(t1_idx);
-            ch_subsample_skip.insert(mp_idx);
-            ch_subsample_emit.insert(t2_idx, (t1.input[0].clone(), strides[1].max(1) as usize));
-        }
-        // 2) NHWC Reshape detection head
+        // 1) NHWC Reshape detection head
         for (r_idx, r) in self.og.node.iter().enumerate() {
             if r.op_type() != "Reshape" || r.input.is_empty() { continue; }
             let t_key = self.canonical_act(&r.input[0]);
@@ -494,46 +461,7 @@ impl<'a> ImportCtx<'a> {
                 mha_merge_emit.insert(r_idx, (t.input[0].clone(), osh[0], osh[2]));
             }
         }
-        // 4) YOLO-World MaxSigmoidAttn, 5D gate Mul, DFL head
-        for (rm_idx, rm) in self.og.node.iter().enumerate() {
-            if rm.op_type() != "ReduceMax" || rm.input.is_empty() { continue; }
-            let Some(&es_idx) = prod_idx.get(&self.canonical_act(&rm.input[0])) else { continue };
-            let es = &self.og.node[es_idx];
-            if es.op_type() != "Einsum" || es.input.len() != 2 || attr_str(es, "equation") != Some("bmchw,bnmc->bmhwn") { continue; }
-            let (Some(&rf_idx), Some(&rg_idx)) = (prod_idx.get(&self.canonical_act(&es.input[0])), prod_idx.get(&self.canonical_act(&es.input[1]))) else { continue };
-            let (rf, rg) = (&self.og.node[rf_idx], &self.og.node[rg_idx]);
-            if rf.op_type() != "Reshape" || rg.op_type() != "Reshape" { continue; }
-            let fsh = self.shapes.get(self.canonical_act(&es.input[0]).as_str()).or_else(|| self.shapes.get(es.input[0].as_str()));
-            let gsh = self.shapes.get(self.canonical_act(&es.input[1]).as_str()).or_else(|| self.shapes.get(es.input[1].as_str()));
-            if let (Some(fs), Some(gs)) = (fsh, gsh) {
-                if fs.len() == 5 && gs.len() == 4 && fs[1] == gs[2] && fs[2] == gs[3] {
-                    yw_skip.insert(rf_idx);
-                    yw_skip.insert(rg_idx);
-                    yw_skip.insert(es_idx);
-                    yw_attn_emit.insert(rm_idx, (rf.input[0].clone(), rg.input[0].clone(), fs[1], fs[2], gs[1], fs[3], fs[4]));
-                }
-            }
-        }
-        for (ro_idx, ro) in self.og.node.iter().enumerate() {
-            if ro.op_type() != "Reshape" || ro.input.is_empty() { continue; }
-            let Some(&mul_idx) = prod_idx.get(&self.canonical_act(&ro.input[0])) else { continue };
-            let mul = &self.og.node[mul_idx];
-            if mul.op_type() != "Mul" || mul.input.len() != 2 { continue; }
-            let (Some(&ri_idx), Some(&us_idx)) = (prod_idx.get(&self.canonical_act(&mul.input[0])), prod_idx.get(&self.canonical_act(&mul.input[1]))) else { continue };
-            let (ri, us) = (&self.og.node[ri_idx], &self.og.node[us_idx]);
-            if ri.op_type() == "Reshape" && us.op_type() == "Unsqueeze" {
-                let rsh = self.shapes.get(self.canonical_act(&mul.input[0]).as_str()).or_else(|| self.shapes.get(mul.input[0].as_str()));
-                let ush = self.shapes.get(self.canonical_act(&mul.input[1]).as_str()).or_else(|| self.shapes.get(mul.input[1].as_str()));
-                if let (Some(rs), Some(us_s)) = (rsh, ush) {
-                    if rs.len() == 5 && us_s.len() == 5 && rs[1] == us_s[1] && us_s[2] == 1 {
-                        yw_skip.insert(ri_idx);
-                        yw_skip.insert(us_idx);
-                        yw_skip.insert(mul_idx);
-                        yw_gate_emit.insert(ro_idx, (ri.input[0].clone(), us.input[0].clone(), rs[1], rs[2]));
-                    }
-                }
-            }
-        }
+        // 3) YOLO-World DFL head
         for (ro_idx, ro) in self.og.node.iter().enumerate() {
             if ro.op_type() != "Reshape" || ro.input.is_empty() { continue; }
             let Some(&t2_idx) = prod_idx.get(&self.canonical_act(&ro.input[0])) else { continue };
@@ -571,31 +499,6 @@ impl<'a> ImportCtx<'a> {
     // channel-packed 4D views `[1, K, M, S]` stored physically as `[1, K*M, S]`,
     // and split multi-head 4D tensors `[1, H, M, S]` represented as H separate 3D/4D head tensors
     // plus a lazy-transpose flag (`is_transposed = true` => physical `[1, S, M]` represents logical `[1, M, S]`).
-
-    // Pre-scan `ReduceL2(x, axes=[-1]) -> Div(x, norm)` (L2 normalization, e.g. CLIP image_embeds).
-    let mut l2norm_skip: HashSet<usize> = HashSet::new();
-    let mut l2norm_emit: HashMap<usize, String> = HashMap::new();
-    for (div_idx, n) in self.og.node.iter().enumerate() {
-        if n.op_type() != "Div" || n.input.len() != 2 {
-            continue;
-        }
-        let x_key = self.canonical_act(&n.input[0]);
-        let d_key = self.canonical_act(&n.input[1]);
-        if let Some((rl2_idx, rl2)) = self.og.node.iter().enumerate().find(|(_, m)| {
-            m.op_type() == "ReduceL2"
-                && !m.output.is_empty()
-                && self.canonical_act(&m.output[0]) == d_key
-                && !m.input.is_empty()
-                && self.canonical_act(&m.input[0]) == x_key
-        }) {
-            let axes = attr_ints(rl2, "axes", &[-1]);
-            if axes == [-1] || axes == [1] {
-                l2norm_skip.insert(rl2_idx);
-                l2norm_emit.insert(div_idx, n.input[0].clone());
-            }
-        }
-    }
-
 
     // Pre-scan 1D audio STFT -> ComplexAbs -> Mel -> Log subgraph (e.g. YamNet):
     //   Reshape([1,L]) -> Pad -> Slice -> Reshape([R,F]) -> Gather([T,K]) -> Reshape([T,K*F])
@@ -756,9 +659,9 @@ impl<'a> ImportCtx<'a> {
 
         let mut skip_nodes = HashSet::new();
         for s in [
-            &gelu_skip_nodes, &ln_skip_nodes, &shape_only_nodes, &ch_subsample_skip,
+            &gelu_skip_nodes, &ln_skip_nodes, &shape_only_nodes,
             &nhwc_reshape_skip, &mha_split_skip, &mha_merge_skip, &yw_skip,
-            &l2norm_skip, &stft_skip,
+            &stft_skip,
         ] {
             skip_nodes.extend(s.iter().copied());
         }
@@ -767,14 +670,10 @@ impl<'a> ImportCtx<'a> {
             gelu_emit_at,
             hswish_emit_at,
             ln_emit_at,
-            ch_subsample_emit,
             nhwc_reshape_emit,
             mha_split_emit,
             mha_merge_emit,
-            yw_attn_emit,
-            yw_gate_emit,
             yw_dfl_emit,
-            l2norm_emit,
             stft_emit,
         }
     }
@@ -1042,40 +941,6 @@ impl<'a> ImportCtx<'a> {
             self.layout.transposed_3d.insert(out_cname);
             return Ok(true);
         }
-        if let Some(x_raw) = ps.l2norm_emit.get(&node_idx).cloned() {
-            let x = self.act_in(&x_raw)?;
-            let y = self.act_out(&n.output[0])?;
-            self.propagate_t3d(&x_raw, &n.output[0], x, y);
-            let node_name = if n.name().is_empty() {
-                format!("L2Norm_{}", self.graph.nodes.len())
-            } else {
-                format!("L2Norm_{}", n.name())
-            };
-            self.graph.add_node(node_name, GraphOp::L2Norm, vec![x], vec![y]);
-            return Ok(true);
-        }
-        if let Some((x_raw, stride_c)) = ps.ch_subsample_emit.get(&node_idx) {
-            let x_name = self.resolve_alias(x_raw);
-            let out_key = self.canonical_act(&n.output[0]);
-            if *stride_c == 1 {
-                self.alias_map.insert(out_key, x_name);
-            } else {
-                let x = self.get_act(&x_name, TensorRole::Intermediate)?;
-                let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-                let node_name = if n.name().is_empty() {
-                    format!("ChSubsample_{}", self.graph.nodes.len())
-                } else {
-                    n.name().to_string()
-                };
-                self.graph.add_node(
-                    node_name,
-                    GraphOp::ChannelSubsample { stride_c: *stride_c },
-                    vec![x],
-                    vec![y],
-                );
-            }
-            return Ok(true);
-        }
         if let Some((x_raw, h, w, a_cnt, k_out)) = ps.nhwc_reshape_emit.get(&node_idx).cloned() {
             let x_name = self.resolve_alias(&x_raw);
             let out_cname = self.canonical_act(&n.output[0]);
@@ -1131,42 +996,6 @@ impl<'a> ImportCtx<'a> {
                 self.graph.add_node(node_name, GraphOp::Concat { axis: 1 }, heads, vec![y]);
                 return Ok(true);
             }
-        }
-        if let Some((feat_raw, guide_raw, m_heads, c_head, n_text, h, w)) =
-            ps.yw_attn_emit.get(&node_idx).cloned()
-        {
-            let feat_name = self.resolve_alias(&feat_raw);
-            let guide_name = self.resolve_alias(&guide_raw);
-            let feat = self.get_act(&feat_name, TensorRole::Intermediate)?;
-            let guide = self.get_act(&guide_name, TensorRole::Intermediate)?;
-            let y = self.get_act(&n.output[0], TensorRole::Intermediate)?;
-            let node_name = if n.name().is_empty() {
-                format!("YwAttn_{}", self.graph.nodes.len())
-            } else {
-                n.name().to_string()
-            };
-            self.graph.add_node(
-                node_name,
-                GraphOp::MaxSigmoidAttn { m_heads, c_head, n_text, h, w },
-                vec![feat, guide],
-                vec![y],
-            );
-            return Ok(true);
-        }
-        if let Some((x_raw, gate_raw, m_heads, c_head)) = ps.yw_gate_emit.get(&node_idx).cloned() {
-            let x = self.act_in(&x_raw)?;
-            let gate = self.act_in(&gate_raw)?;
-            let y = self.act_out(&n.output[0])?;
-            let node_name = if n.name().is_empty() { format!("YwGate_{}", self.graph.nodes.len()) } else { n.name().to_string() };
-            let c_tot = m_heads * c_head;
-            let mut w_data = vec![0u8; c_tot * m_heads];
-            for mi in 0..m_heads { for ci in 0..c_head { w_data[(mi * c_head + ci) * m_heads + mi] = 127i8 as u8; } }
-            let mut bcast_sh = self.graph.tensors[gate.0].shape.clone();
-            bcast_sh[1] = c_tot;
-            let g_exp = self.graph.add_intermediate_like(format!("{node_name}_gexp"), gate, bcast_sh);
-            self.graph.add_selector_conv1x1(format!("{node_name}_bcast"), gate, g_exp, c_tot, m_heads, w_data);
-            self.graph.add_node(node_name, GraphOp::Mul, vec![x, g_exp], vec![y]);
-            return Ok(true);
         }
         if let Some((x_raw, n_groups, n_bins, w_vals, h, w)) =
             ps.yw_dfl_emit.get(&node_idx).cloned()

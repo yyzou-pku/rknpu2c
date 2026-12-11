@@ -499,6 +499,10 @@ define_graph_ops! {
         => emit_reduce_mean(x) -> y [layout_preserving: false, elemwise: false],
     ReduceMax { axis: i32 }
         => emit_reduce_max(x) -> y [layout_preserving: false, elemwise: false],
+    ReduceL2 { axis: i32 }
+        => emit_reduce_l2(x) -> y [layout_preserving: false, elemwise: false],
+    Einsum { equation: String }
+        => emit_einsum(a, b) -> y [layout_preserving: false, elemwise: false],
     /// Channel-axis LayerNorm: inputs = [x, gamma_const, beta_const], output = [y].
     /// Optional `var_max` carries the calibrated upper bound of `var = mean((x - mean)^2)` from the
     /// decomposed ONNX `ReduceMean(xc^2)` QDQ node so `var` INT8 quantization and `Rsqrt` LUT stay tight.
