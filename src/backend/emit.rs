@@ -3,7 +3,11 @@
 //! arenas, I/O FFI metadata, and writes the final RKNN v1004 binary container.
 
 use crate::backend::coefs::align_up;
-use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
+use crate::backend::regcmd::{
+    emit_regcmd_f3, EmitCtx, RegCmdAddrs, GLOBAL_OP_CONV_ALL, GLOBAL_OP_DPU_RDMA,
+    GLOBAL_OP_PPU_RDMA, IRQ_MASK_DPU, IRQ_MASK_PPU, PC_INT_CLEAR_ALL, REG_GLOBAL_OP_EN,
+    REG_PC_BASE_ADDR, REG_PC_REG_AMOUNTS, TARGET_GLOBAL, TARGET_PC, TARGET_PC_SYNC,
+};
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
 use crate::ir::graph::{ActKind, GraphOp, TensorRole};
@@ -140,9 +144,9 @@ pub fn emit_rknn_v1004(
         let en_mask: u32 = match &op.kind {
             ScheduledOpKind::MaxPool(_)
             | ScheduledOpKind::SpatialCrop2D(_)
-            | ScheduledOpKind::SpatialScatter2D(_) => 0x60,
-            ScheduledOpKind::Conv(_) => 0x1d,
-            _ => 0x18,
+            | ScheduledOpKind::SpatialScatter2D(_) => GLOBAL_OP_PPU_RDMA,
+            ScheduledOpKind::Conv(_) => GLOBAL_OP_CONV_ALL,
+            _ => GLOBAL_OP_DPU_RDMA,
         };
         let imask: u32 = if matches!(
             op.kind,
@@ -150,9 +154,9 @@ pub fn emit_rknn_v1004(
                 | ScheduledOpKind::SpatialCrop2D(_)
                 | ScheduledOpKind::SpatialScatter2D(_)
         ) {
-            0xC00
+            IRQ_MASK_PPU
         } else {
-            0x300
+            IRQ_MASK_DPU
         };
 
         for task in &op.tasks {
@@ -196,22 +200,20 @@ pub fn emit_rknn_v1004(
             };
 
             for e in 0..raw_u64 {
-                let etgt = ((regs[e] >> 48) & 0xffff) as u16;
-                let ereg = (regs[e] & 0xffff) as u16;
-                let is_open = (etgt == 0x81 && ereg == 0x08)
-                    || ereg == 0x1008
-                    || ereg == 0x3008
-                    || ereg == 0x4008
-                    || ereg == 0x5008;
+                let etgt = ((regs[e] >> 48) & 0xffff) as u32;
+                let ereg = (regs[e] & 0xffff) as u32;
+                let is_open = etgt == TARGET_GLOBAL && ereg == REG_GLOBAL_OP_EN;
                 if !is_open {
                     continue;
                 }
-                if e + 3 < packed {
-                    regs[e] = (0x0101u64 << 48) | ((next_addr as u64) << 16) | 0x0010;
-                    regs[e + 1] = (0x0101u64 << 48) | ((next_amt as u64) << 16) | 0x0014;
-                    regs[e + 2] = 0x0041u64 << 48;
-                    regs[e + 3] = (0x0081u64 << 48) | ((en_mask as u64) << 16) | 0x0008;
-                }
+                assert!(
+                    e + 3 < packed,
+                    "task {g} regcmd buffer too small for PC chaining (e={e}, packed={packed})"
+                );
+                regs[e] = ((TARGET_PC as u64) << 48) | ((next_addr as u64) << 16) | (REG_PC_BASE_ADDR as u64);
+                regs[e + 1] = ((TARGET_PC as u64) << 48) | ((next_amt as u64) << 16) | (REG_PC_REG_AMOUNTS as u64);
+                regs[e + 2] = (TARGET_PC_SYNC as u64) << 48;
+                regs[e + 3] = ((TARGET_GLOBAL as u64) << 48) | ((en_mask as u64) << 16) | (REG_GLOBAL_OP_EN as u64);
                 break;
             }
 
@@ -226,7 +228,7 @@ pub fn emit_rknn_v1004(
             td[4..8].copy_from_slice(&(emitted_op_idx as u32).to_le_bytes());
             td[8..12].copy_from_slice(&en_mask.to_le_bytes());
             td[12..16].copy_from_slice(&imask.to_le_bytes());
-            td[16..20].copy_from_slice(&0x1FFFFu32.to_le_bytes());
+            td[16..20].copy_from_slice(&PC_INT_CLEAR_ALL.to_le_bytes());
             td[20..24].copy_from_slice(&0u32.to_le_bytes());
             td[24..28].copy_from_slice(&regcfg_amount.to_le_bytes());
             td[28..32].copy_from_slice(&0u32.to_le_bytes());

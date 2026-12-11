@@ -132,16 +132,41 @@ pub fn split_tasks_f3(
             }
             return tasks;
         }
-        ScheduledOpKind::SpatialCrop2D(_) => {
-            return vec![SplitTask::default()];
+        ScheduledOpKind::SpatialCrop2D(crop) => {
+            // RV1126B PPU 1x1 copy has a 64-atom horizontal line buffer (`strip_w <= 64`).
+            let mut tasks = Vec::new();
+            let mut x_off = 0u32;
+            while x_off < crop.w {
+                let sw = 64u32.min(crop.w - x_off);
+                tasks.push(SplitTask {
+                    num: 0,
+                    input_offset: x_off * FEATURE_ATOMIC_SIZE,
+                    output_offset: x_off * FEATURE_ATOMIC_SIZE,
+                    input_banks: sw,
+                    ..Default::default()
+                });
+                x_off += sw;
+            }
+            return tasks;
         }
         ScheduledOpKind::SpatialScatter2D(sc) => {
-            return (0..sc.inputs.len())
-                .map(|k| SplitTask {
-                    num: k as u32,
-                    ..Default::default()
-                })
-                .collect();
+            // RV1126B PPU 1x1 scatter has a 64-atom horizontal line buffer (`strip_w <= 64`).
+            let mut tasks = Vec::new();
+            for k in 0..sc.inputs.len() {
+                let mut x_off = 0u32;
+                while x_off < sc.tile_w {
+                    let sw = 64u32.min(sc.tile_w - x_off);
+                    tasks.push(SplitTask {
+                        num: k as u32,
+                        input_offset: x_off * FEATURE_ATOMIC_SIZE,
+                        output_offset: x_off * FEATURE_ATOMIC_SIZE,
+                        input_banks: sw,
+                        ..Default::default()
+                    });
+                    x_off += sw;
+                }
+            }
+            return tasks;
         }
         ScheduledOpKind::Resize => {
             let planes = io.input_channels.div_ceil(FEATURE_ATOMIC_SIZE);

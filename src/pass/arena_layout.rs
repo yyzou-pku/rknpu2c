@@ -41,11 +41,7 @@ impl SchedulePass for ArenaLayoutPass {
             for task in &op.tasks {
                 let raw_u64 =
                     emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx).len() as u32;
-                let need = if matches!(op.kind, ScheduledOpKind::Conv(_)) {
-                    raw_u64
-                } else {
-                    raw_u64 + 3
-                };
+                let need = raw_u64 + 3;
                 let packed = ((need + 1) / 2) * 2;
                 prog.task_offs.push(total_u64 * 8);
                 prog.task_packed.push(packed);

@@ -12,21 +12,33 @@ use crate::ir::schedule::{
 // ---------------------------------------------------------------------------
 // Hardware target IDs & global command opcodes
 // ---------------------------------------------------------------------------
-const TARGET_PC_SYNC: u32 = 0x0041;
-const TARGET_GLOBAL: u32 = 0x0081;
+pub(crate) const TARGET_PC_SYNC: u32 = 0x0041;
+pub(crate) const TARGET_GLOBAL: u32 = 0x0081;
+pub(crate) const TARGET_PC: u32 = 0x0101;
 const TARGET_CNA: u32 = 0x0201;
+#[allow(dead_code)]
+pub(crate) const TARGET_NBUF_WRB: u32 = 0x0401;
 const TARGET_CORE: u32 = 0x0801;
 const TARGET_DPU: u32 = 0x1001;
 const TARGET_DPU_RDMA: u32 = 0x2001;
 const TARGET_PPU: u32 = 0x4001;
 const TARGET_PPU_RDMA: u32 = 0x8001;
 
-const REG_GLOBAL_OP_EN: u32 = 0x0008;
+pub(crate) const REG_GLOBAL_OP_EN: u32 = 0x0008;
+pub(crate) const REG_PC_BASE_ADDR: u32 = 0x0010;
+pub(crate) const REG_PC_REG_AMOUNTS: u32 = 0x0014;
 
 /// Global op-enable bitmasks (`GLOBAL_OP_EN 0x0808`).
-const GLOBAL_OP_DPU_RDMA: u32 = (1 << 4) | (1 << 3); // 0x18: DPU + DPU_RDMA
-const GLOBAL_OP_CONV_ALL: u32 = (1 << 4) | (1 << 3) | (1 << 2) | (1 << 0); // 0x1d: CNA + CORE + DPU + DPU_RDMA
-const GLOBAL_OP_PPU_RDMA: u32 = (1 << 6) | (1 << 5); // 0x60: PPU + PPU_RDMA
+pub(crate) const GLOBAL_OP_DPU_RDMA: u32 = (1 << 4) | (1 << 3); // 0x18: DPU + DPU_RDMA
+pub(crate) const GLOBAL_OP_CONV_ALL: u32 = (1 << 4) | (1 << 3) | (1 << 2) | (1 << 0); // 0x1d: CNA + CORE + DPU + DPU_RDMA
+pub(crate) const GLOBAL_OP_PPU_RDMA: u32 = (1 << 6) | (1 << 5); // 0x60: PPU + PPU_RDMA
+#[allow(dead_code)]
+pub(crate) const GLOBAL_OP_NBUF_WRB: u32 = 1 << 1; // 0x02: NBUF_WRB (SUB_2800)
+
+/// Task completion IRQ masks (`PC_INTERRUPT_MASK`) & clear mask (`0x0024[16:0]`).
+pub(crate) const IRQ_MASK_DPU: u32 = 0x0300; // DPU completion IRQ bits [9:8]
+pub(crate) const IRQ_MASK_PPU: u32 = 0x0C00; // PPU + PPU_RDMA completion IRQ bits [11:10]
+pub(crate) const PC_INT_CLEAR_ALL: u32 = 0x1_FFFF;
 
 /// Ping-pong pointer config (`*_S_POINTER`): Group 0, pointer/executer auto-toggle.
 /// `[0]=0` (grp0), `[1]=1` (pointer_pp_en), `[2]=1` (executer_pp_en), `[3]=1` (pp_mode=by pointer).
@@ -41,19 +53,25 @@ const CNA_CONV_CON1_FC_FP16_1CH: u32 = 0x2020_8122; // [F3-EXT] tight 1ch FP16 f
 const CNA_CONV_CON1_FC_RGB_I8: u32 = 0x2000_a006; // [F3-EXT] tight 3ch INT8 RGB first-conv
 const CNA_CONV_CON1_FC_4X4_RGB: u32 = 0x2000_a002; // [F3-EXT] tight 3ch 4x4 s4 first-conv
 
-const CNA_CBUF_CON0_NORMAL: u32 = 0x0000_0fff;
-const CNA_CBUF_CON0_FC: u32 = 0x0000_3fff; // [F3-EXT] 14-bit CBUF config
+/// `0x1010` `CNA_CONV_CON2` `[13:0]` `feature_grains` (CBUF pre-buffer row count).
+const CNA_FEATURE_GRAINS_NORMAL: u32 = 0x0000_0fff;
+const CNA_FEATURE_GRAINS_FC: u32 = 0x0000_3fff;
 
-const CNA_CBUF_CON1_NORMAL: u32 = 0x4000_0404;
-const CNA_CBUF_CON1_SPLIT_OR_DW: u32 = 0x4000_0505;
-const CNA_CBUF_CON1_REUSE_FLAG: u32 = 0x8000_0000;
+/// `0x1018` `REG_0x1018` (F3 CBUF bank partition & input row reuse flag).
+const CNA_BANK_PART_NORMAL: u32 = 0x4000_0404;
+const CNA_BANK_PART_SPLIT_OR_DW: u32 = 0x4000_0505;
+const CNA_BANK_PART_REUSE_FLAG: u32 = 0x8000_0000;
 
-const CNA_DATA_SIZE3_BASE: u32 = 0x0000_0007;
-const CNA_DATA_SIZE3_WNUM_FLAG: u32 = 0x8000_0000;
+/// `0x1038` `CNA_CBUF_CON0` (`[7:0]` data_bank, `[31]` weight_reuse / Weight DMA bypass).
+const CNA_CBUF_CON0_BASE: u32 = 0x0000_0007;
+const CNA_CBUF_CON0_WT_REUSE: u32 = 0x8000_0000;
 
+/// `0x1040` `REG_0x1040` (`[29:26]` CBUF weight start bank = `data_banks`).
 const CNA_CBUF_ADDR_NORMAL: u32 = 0x1000_0000;
 const CNA_CBUF_ADDR_SPLIT_OR_DW: u32 = 0x1400_0000;
-const CNA_PAD_CLIP_DEFAULT: u32 = 0x000f_000f;
+
+/// `0x108C` `CNA_DMA_CON0` (`[9:0]=15` data Burst16, `[25:16]=15` weight Burst16).
+const CNA_DMA_BURST16: u32 = 0x000f_000f;
 
 const CORE_MISC_CFG_BASE: u32 = 0x1000_0000;
 const CORE_MISC_CFG_NORMAL: u32 = CORE_MISC_CFG_BASE | 0x01;
@@ -147,7 +165,7 @@ const RDMA_ERDMA_I8_CH_F3: u32 = 0x0000_0044; // [F3-EXT] per-channel 8-bit
 const RDMA_ERDMA_I8_CH_BY_PIX_F3: u32 = 0x8000_0044; // [F3-EXT] per-channel-by-pixel 8-bit ([1,1,H,W] -> [1,C,H,W])
 const RDMA_ERDMA_FP16_PIX_F3: u32 = 0x4000_0048; // [F3-EXT] per-pixel 16-bit FP16
 
-const RDMA_FEAT_FLY_I8: u32 = 0x0000_0009; // flying_mode=1, mrdma_fp16tofp32_en=1
+const RDMA_FEAT_FLY_I8: u32 = 0x0000_0009; // [0]=flying_mode, [3]=F3 3D feature-map RDMA enable
 const RDMA_FEAT_FLY_FP16_SINGLE: u32 = 0x0001_0049; // flying FP16 single-surface (oc <= 8)
 const RDMA_FEAT_FLY_FP16_COMB: u32 = 0x0001_0149; // flying FP16 comb_use (8+8 -> 16ch)
 const RDMA_FEAT_FLY_RESIZE: u32 = 0x0002_0009; // [F3-EXT] 2x2 nearest resize
@@ -156,7 +174,7 @@ const RDMA_FEAT_CONV_DW: u32 = 0x4000_0012; // [F3-EXT] CORE input, conv_mode=1 
 const RDMA_FEAT_CONV_FP16: u32 = 0x4001_0050; // [F3-EXT] CORE input, proc/in=FP16
 
 const RDMA_RESIZE_DUPLICATE_MAP: u32 = 0x0000_1249; // 2x2 pixel duplication pattern
-const PPU_MISC_MAXPOOL_I8: u32 = 0x0011; // MaxPool INT8
+const PPU_OP_MODE_MAXPOOL_I8: u32 = 0x0011; // 0x6024 PPU_OPERATION_MODE_CFG: [1:0]=MaxPool, [4]=PPU_RDMA, [7:5]=INT8
 const PPU_RDMA_MISC_I8: u32 = 0x0000_0040;
 
 #[inline]
@@ -248,7 +266,7 @@ fn encode_cna_stride(is_deconv: bool, sx: u32, sy: u32) -> u32 {
     if is_deconv {
         (((sy - 1) & 0x7) << 11) | (((sx - 1) & 0x7) << 8) | (1 << 3) | 1
     } else {
-        (sy << 3) | sx
+        ((sy & 0x7) << 3) | (sx & 0x7)
     }
 }
 
@@ -426,7 +444,10 @@ fn emit_fp16_to_i8(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
     r_dpu(regs, 0x40b4, 0);
     r_dpu(regs, 0x40b8, 0);
+    r_dpu(regs, 0x40bc, 0);
     r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
     r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
     r_rdma(regs, 0x500c, ow - 1);
     r_rdma(regs, 0x5010, oh - 1);
@@ -533,7 +554,10 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_EN | out_mul);
     r_dpu(regs, 0x40b4, out_shift as u32);
     r_dpu(regs, 0x40b8, 0);
+    r_dpu(regs, 0x40bc, 0);
     r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
+    r_dpu(regs, 0x40c8, 0);
+    r_dpu(regs, 0x40cc, 0);
     r_dpu(regs, 0x40d0, DPU_F3_EXT_40D0_DEFAULT);
     r_rdma(regs, 0x500c, ow - 1);
     r_rdma(regs, 0x5010, oh - 1);
@@ -614,7 +638,12 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     r_rdma(regs, 0x500c, ow - 1);
     r_rdma(regs, 0x5010, oh - 1);
     r_rdma(regs, 0x5014, oc - 1);
-    r_rdma(regs, 0x5018, addrs.input_addr + task.input_offset);
+    let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
+    let b_addr = match ew.broadcast {
+        EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset,
+        _ => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride,
+    };
+    r_rdma(regs, 0x5018, a_addr);
     r_rdma(regs, 0x501c, RDMA_BRDMA_ALU_MUL_TRT);
     r_rdma(regs, 0x5020, 0);
     r_rdma(regs, 0x5024, addrs.bias_addr);
@@ -627,7 +656,7 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
         EwBroadcast::PerChannelByPixel => (RDMA_ERDMA_I8_CH_BY_PIX_F3, surf_stride),
     };
     r_rdma(regs, 0x5034, erdma_cfg);
-    r_rdma(regs, 0x5038, addrs.input_b_addr);
+    r_rdma(regs, 0x5038, b_addr);
     r_rdma(regs, 0x5040, erdma_stride);
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_I8);
     r_rdma(regs, 0x5048, 0);
@@ -659,7 +688,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
     r_ppu(regs, 0x6018, ow - 1);
     r_ppu(regs, 0x601c, oh - 1);
     r_ppu(regs, 0x6020, oc - 1);
-    r_ppu(regs, 0x6024, ((io.output_width - ow) << 16) | PPU_MISC_MAXPOOL_I8);
+    r_ppu(regs, 0x6024, (((io.output_width - ow) & 0x1fff) << 16) | PPU_OP_MODE_MAXPOOL_I8);
     r_ppu(
         regs,
         0x6034,
@@ -672,8 +701,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
         0x6040,
         ((task.pad_bottom & 7) << 12) | ((task.pad_right & 7) << 8) | ((task.pad_top & 7) << 4) | (task.pad_left & 7),
     );
-    for r in [0x6044, 0x6048, 0x604c, 0x6050] { r_ppu(regs, r, pv); }
-    for r in [0x6054, 0x6058, 0x605c] { r_ppu(regs, r, 0); }
+    for r in [0x6044, 0x6048, 0x604c, 0x6050, 0x6054, 0x6058, 0x605c] { r_ppu(regs, r, pv); }
     r_ppu(regs, 0x6070, addrs.output_addr + task.output_offset);
     r_ppu(regs, 0x607c, out_plane);
     r_ppu(regs, 0x6084, out_plane);
@@ -691,35 +719,37 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
 fn emit_spatial_crop_2d(
     io: &TensorIoMeta,
     crop: &crate::ir::schedule::SpatialCrop2DDesc,
+    task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
 ) {
     let (full_iw, full_ih, c) = (io.input_width, io.input_height, io.input_channels);
     let (cw, ch) = (crop.w, crop.h);
-    let in_off = (crop.y0 * full_iw + crop.x0) * 16;
+    let sw = if task.input_banks > 0 { task.input_banks } else { cw };
+    let in_off = (crop.y0 * full_iw + crop.x0) * 16 + task.input_offset;
     let in_line = full_iw * 16;
     let in_plane = full_ih * full_iw * 16;
     let out_plane = ch * cw * 16;
     r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
     r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
-    r_ppu(regs, 0x600c, cw - 1);
+    r_ppu(regs, 0x600c, sw - 1);
     r_ppu(regs, 0x6010, ch - 1);
     r_ppu(regs, 0x6014, c - 1);
-    r_ppu(regs, 0x6018, cw - 1);
+    r_ppu(regs, 0x6018, sw - 1);
     r_ppu(regs, 0x601c, ch - 1);
     r_ppu(regs, 0x6020, c - 1);
-    r_ppu(regs, 0x6024, PPU_MISC_MAXPOOL_I8);
+    r_ppu(regs, 0x6024, (((cw - sw) & 0x1fff) << 16) | PPU_OP_MODE_MAXPOOL_I8);
     r_ppu(regs, 0x6034, 0);
     r_ppu(regs, 0x6038, 0);
     r_ppu(regs, 0x603c, 0);
     r_ppu(regs, 0x6040, 0);
     for r in [0x6044, 0x6048, 0x604c, 0x6050] { r_ppu(regs, r, 0); }
     for r in [0x6054, 0x6058, 0x605c] { r_ppu(regs, r, 0); }
-    r_ppu(regs, 0x6070, addrs.output_addr);
+    r_ppu(regs, 0x6070, addrs.output_addr + task.output_offset);
     r_ppu(regs, 0x607c, out_plane);
     r_ppu(regs, 0x6084, out_plane);
     r_ppu(regs, 0x60dc, 0);
-    r_ppu_rdma(regs, 0x700c, cw - 1);
+    r_ppu_rdma(regs, 0x700c, sw - 1);
     r_ppu_rdma(regs, 0x7010, ch - 1);
     r_ppu_rdma(regs, 0x7014, c - 1);
     r_ppu_rdma(regs, 0x701c, addrs.input_addr + in_off);
@@ -740,20 +770,21 @@ fn emit_spatial_scatter_2d(
     let wy = k / sc.grid_w;
     let wx = k % sc.grid_w;
     let (tw, th, c) = (sc.tile_w, sc.tile_h, io.output_channels);
+    let sw = if task.input_banks > 0 { task.input_banks } else { tw };
     let (full_ow, full_oh) = (io.output_width, io.output_height);
-    let out_off = (wy * th * full_ow + wx * tw) * 16;
+    let out_off = (wy * th * full_ow + wx * tw) * 16 + task.output_offset;
     let in_line = tw * 16;
     let in_plane = th * tw * 16;
     let out_plane = full_oh * full_ow * 16;
     r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
     r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
-    r_ppu(regs, 0x600c, tw - 1);
+    r_ppu(regs, 0x600c, sw - 1);
     r_ppu(regs, 0x6010, th - 1);
     r_ppu(regs, 0x6014, c - 1);
-    r_ppu(regs, 0x6018, tw - 1);
+    r_ppu(regs, 0x6018, sw - 1);
     r_ppu(regs, 0x601c, th - 1);
     r_ppu(regs, 0x6020, c - 1);
-    r_ppu(regs, 0x6024, ((full_ow - tw) << 16) | PPU_MISC_MAXPOOL_I8);
+    r_ppu(regs, 0x6024, (((full_ow - sw) & 0x1fff) << 16) | PPU_OP_MODE_MAXPOOL_I8);
     r_ppu(regs, 0x6034, 0);
     r_ppu(regs, 0x6038, 0);
     r_ppu(regs, 0x603c, 0);
@@ -764,10 +795,10 @@ fn emit_spatial_scatter_2d(
     r_ppu(regs, 0x607c, out_plane);
     r_ppu(regs, 0x6084, out_plane);
     r_ppu(regs, 0x60dc, 0);
-    r_ppu_rdma(regs, 0x700c, tw - 1);
+    r_ppu_rdma(regs, 0x700c, sw - 1);
     r_ppu_rdma(regs, 0x7010, th - 1);
     r_ppu_rdma(regs, 0x7014, c - 1);
-    r_ppu_rdma(regs, 0x701c, addrs.input_addr);
+    r_ppu_rdma(regs, 0x701c, addrs.input_addr + task.input_offset);
     r_ppu_rdma(regs, 0x7024, in_line);
     r_ppu_rdma(regs, 0x7028, in_plane);
     r_ppu_rdma(regs, 0x7030, PPU_RDMA_MISC_I8);
@@ -1204,7 +1235,6 @@ fn emit_conv_normal(
 
     r_cna(regs, 0x1004, S_POINTER_PP_GRP0);
     r_core(regs, 0x3004, S_POINTER_PP_GRP0);
-    r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE);
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
     r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
 
@@ -1216,11 +1246,15 @@ fn emit_conv_normal(
         let in_units = inw / 8;
         let surf_atoms = in_units * win_irows;
         let do_relu = conv.act == ActKind::Relu;
+        let pad_reg = ((task.pad_right & 0x3f) << 24)
+            | ((task.pad_bottom & 0x3f) << 16)
+            | ((task.pad_left & 0x3f) << 8)
+            | (task.pad_top & 0x3f);
 
         r_cna(regs, 0x100c, CNA_CONV_CON1_FC_FP16_1CH);
-        r_cna(regs, 0x1010, CNA_CBUF_CON0_FC);
+        r_cna(regs, 0x1010, CNA_FEATURE_GRAINS_FC);
         r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
-        r_cna(regs, 0x1018, CNA_CBUF_CON1_NORMAL);
+        r_cna(regs, 0x1018, CNA_BANK_PART_NORMAL);
         r_cna(regs, 0x101c, wt_bytes);
         r_cna(regs, 0x1020, wt_entries);
         r_cna(regs, 0x1024, (k_word << 16) | (oc_pad - 1));
@@ -1228,7 +1262,7 @@ fn emit_conv_normal(
         r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
         r_cna(regs, 0x1030, (wt_entries << 16) | (ow - 1));
         r_cna(regs, 0x1034, ow * win_orows - 1);
-        r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE);
+        r_cna(regs, 0x1038, CNA_CBUF_CON0_BASE);
         r_cna(regs, 0x103c, in_units << 16);
         r_cna(regs, 0x1040, CNA_CBUF_ADDR_NORMAL);
         r_cna(regs, 0x1044, (inw << 16) | inw);
@@ -1238,20 +1272,18 @@ fn emit_conv_normal(
         for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
         r_cna(regs, 0x1078, ((in_units - 1) << 16) | (win_irows - 1));
         r_cna(regs, 0x107c, 0);
-        r_cna(regs, 0x1080, 0x0000_0101);
+        r_cna(regs, 0x1080, pad_reg);
         r_cna(regs, 0x1084, 0);
         r_cna(regs, 0x1088, feature_addr);
-        r_cna(regs, 0x108c, CNA_PAD_CLIP_DEFAULT);
+        r_cna(regs, 0x108c, CNA_DMA_BURST16);
         r_cna(regs, 0x1090, in_units);
         r_cna(regs, 0x1094, surf_atoms);
         r_cna(regs, 0x1098, surf_atoms);
-        r_cna(regs, 0x109c, 0);
         r_cna(regs, 0x1100, 0);
         r_cna(regs, 0x1104, 0);
         r_cna(regs, 0x1110, weight_addr);
         r_cna(regs, 0x1140, 0);
         r_cna(regs, 0x1144, 0);
-        r_cna(regs, 0x118c, ((in_units - 1) << 16) | (in_units - 1));
 
         r_core(regs, 0x3018, CORE_MISC_CFG_FP16_1CH);
         r_core(regs, 0x301c, ((win_orows - 1) << 16) | (ow - 1));
@@ -1324,10 +1356,11 @@ fn emit_conv_normal(
             let fc_entries = ow * win_orows;
             let fc_wt_bytes = 4 * oc_pad * 16;
             let fc_wt_entries = fc_wt_bytes / 32;
+            let can_reuse_wt = wnum > 0 && fc_wt_bytes <= 2 * 64 * 1024;
             r_cna(regs, 0x100c, CNA_CONV_CON1_FC_4X4_RGB);
-            r_cna(regs, 0x1010, CNA_CBUF_CON0_FC);
+            r_cna(regs, 0x1010, CNA_FEATURE_GRAINS_FC);
             r_cna(regs, 0x1014, encode_cna_stride(false, 4, 4));
-            r_cna(regs, 0x1018, CNA_CBUF_CON1_SPLIT_OR_DW);
+            r_cna(regs, 0x1018, CNA_BANK_PART_SPLIT_OR_DW);
             r_cna(regs, 0x101c, fc_wt_bytes);
             r_cna(regs, 0x1020, fc_wt_entries);
             r_cna(regs, 0x1024, (0x0303 << 16) | (oc_pad - 1));
@@ -1335,7 +1368,7 @@ fn emit_conv_normal(
             r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x1030, (fc_wt_entries << 16) | (ow - 1));
             r_cna(regs, 0x1034, fc_entries - 1);
-            r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE | if wnum > 0 { CNA_DATA_SIZE3_WNUM_FLAG } else { 0 });
+            r_cna(regs, 0x1038, CNA_CBUF_CON0_BASE | if can_reuse_wt { CNA_CBUF_CON0_WT_REUSE } else { 0 });
             r_cna(regs, 0x103c, (inw / 16) << 16);
             r_cna(regs, 0x1040, CNA_CBUF_ADDR_SPLIT_OR_DW);
             r_cna(regs, 0x1044, (inw << 16) | inw);
@@ -1348,17 +1381,15 @@ fn emit_conv_normal(
             r_cna(regs, 0x1080, 0);
             r_cna(regs, 0x1084, (if io.input_signed { io.input_zp } else { io.input_zp - 0x80 }) as u32);
             r_cna(regs, 0x1088, feature_addr);
-            r_cna(regs, 0x108c, CNA_PAD_CLIP_DEFAULT);
+            r_cna(regs, 0x108c, CNA_DMA_BURST16);
             r_cna(regs, 0x1090, fc_units);
             r_cna(regs, 0x1094, fc_surf_atoms);
             r_cna(regs, 0x1098, fc_surf_atoms);
-            r_cna(regs, 0x109c, 0);
             r_cna(regs, 0x1100, 0);
             r_cna(regs, 0x1104, 0);
             r_cna(regs, 0x1110, weight_addr);
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
-            r_cna(regs, 0x118c, (((inw / 16) - 1) << 16) | ((inw / 16) - 1));
         } else if fc_3x3 {
             // Tight 3-channel RGB 3x3 stride-2 first-conv.
             let oc_pad = align_up(oc as usize, 32) as u32;
@@ -1368,20 +1399,22 @@ fn emit_conv_normal(
             let fc_wt_bytes = 3 * oc_pad * 16;
             let fc_wt_entries = 3 * 16; // 48 entries per 32-ch OC kernel group
             let fc_wbpk = 3 * 32; // 96 words per 32-ch OC kernel group
+            let fc_wt_banks = if capped { 3u32 } else { 4u32 };
+            let can_reuse_wt = wnum > 0 && fc_wt_bytes <= (fc_wt_banks - 1) * 64 * 1024;
             let pv = (if io.input_signed { io.input_zp } else { io.input_zp - 0x80 } as u32) & 0xff;
             let pad_val_rgb = (pv << 16) | (pv << 8) | pv;
-            let pad_reg = (task.pad_right << 24)
-                | (task.pad_bottom << 16)
-                | (task.pad_left << 8)
-                | task.pad_top;
+            let pad_reg = ((task.pad_right & 0x3f) << 24)
+                | ((task.pad_bottom & 0x3f) << 16)
+                | ((task.pad_left & 0x3f) << 8)
+                | (task.pad_top & 0x3f);
 
             r_cna(regs, 0x100c, CNA_CONV_CON1_FC_RGB_I8); // 0x2000_a006
-            r_cna(regs, 0x1010, CNA_CBUF_CON0_FC);          // 0x0000_3fff
+            r_cna(regs, 0x1010, CNA_FEATURE_GRAINS_FC);     // 0x0000_3fff
             r_cna(regs, 0x1014, encode_cna_stride(false, 2, 2)); // 0x0000_0012
             r_cna(
                 regs,
                 0x1018,
-                if capped { CNA_CBUF_CON1_SPLIT_OR_DW } else { CNA_CBUF_CON1_NORMAL },
+                if capped { CNA_BANK_PART_SPLIT_OR_DW } else { CNA_BANK_PART_NORMAL },
             );
             r_cna(regs, 0x101c, fc_wt_bytes);
             r_cna(regs, 0x1020, fc_wt_entries);
@@ -1390,7 +1423,7 @@ fn emit_conv_normal(
             r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x1030, (fc_wbpk << 16) | (ow - 1));
             r_cna(regs, 0x1034, ow * win_orows - 1);
-            r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE | if wnum > 0 { CNA_DATA_SIZE3_WNUM_FLAG } else { 0 });
+            r_cna(regs, 0x1038, CNA_CBUF_CON0_BASE | if can_reuse_wt { CNA_CBUF_CON0_WT_REUSE } else { 0 });
             r_cna(regs, 0x103c, fc_blocks << 16);
             r_cna(
                 regs,
@@ -1407,17 +1440,15 @@ fn emit_conv_normal(
             r_cna(regs, 0x1080, pad_reg);
             r_cna(regs, 0x1084, pad_val_rgb);
             r_cna(regs, 0x1088, feature_addr);
-            r_cna(regs, 0x108c, CNA_PAD_CLIP_DEFAULT);
+            r_cna(regs, 0x108c, CNA_DMA_BURST16);
             r_cna(regs, 0x1090, fc_units);
             r_cna(regs, 0x1094, fc_surf_atoms);
             r_cna(regs, 0x1098, fc_surf_atoms);
-            r_cna(regs, 0x109c, 0);
             r_cna(regs, 0x1100, 0);
             r_cna(regs, 0x1104, 0);
             r_cna(regs, 0x1110, weight_addr);
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
-            r_cna(regs, 0x118c, ((inw / 16) << 16) | ((inw / 16) - 1));
         } else {
             let oc_pad = align_up(oc as usize, 2) as u32;
             let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
@@ -1431,13 +1462,13 @@ fn emit_conv_normal(
             let cbuf_con1 = 0x4000_0000 | (data_banks << 8) | data_banks;
             let cbuf_addr_base = data_banks << 26;
             r_cna(regs, 0x100c, if dw { CNA_CONV_CON1_DW } else { CNA_CONV_CON1_NORMAL });
-            r_cna(regs, 0x1010, CNA_CBUF_CON0_NORMAL);
+            r_cna(regs, 0x1010, CNA_FEATURE_GRAINS_NORMAL);
             r_cna(regs, 0x1014, encode_cna_stride(is_deconv, sx, sy));
             r_cna(
                 regs,
                 0x1018,
                 cbuf_con1
-                    | if task.cbuf_input_row_start > 0 { CNA_CBUF_CON1_REUSE_FLAG } else { 0 },
+                    | if task.cbuf_input_row_start > 0 { CNA_BANK_PART_REUSE_FLAG } else { 0 },
             );
             r_cna(regs, 0x101c, wt_bytes);
             r_cna(regs, 0x1020, ic * kh * kw);
@@ -1446,7 +1477,7 @@ fn emit_conv_normal(
             r_cna(regs, 0x102c, ((inw - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x1030, (wbpk << 16) | (ow - 1));
             r_cna(regs, 0x1034, ow * win_orows - 1);
-            r_cna(regs, 0x1038, CNA_DATA_SIZE3_BASE | if can_reuse_wt { CNA_DATA_SIZE3_WNUM_FLAG } else { 0 });
+            r_cna(regs, 0x1038, CNA_CBUF_CON0_BASE | if can_reuse_wt { CNA_CBUF_CON0_WT_REUSE } else { 0 });
             r_cna(regs, 0x103c, (surf << 16) | reuse);
             r_cna(
                 regs,
@@ -1461,24 +1492,22 @@ fn emit_conv_normal(
             for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
             r_cna(regs, 0x1078, ((inw - 1) << 16) | (stg_irows - 1));
             r_cna(regs, 0x107c, ic - 1);
-            let pad_reg = (task.pad_right << 24)
-                | (task.pad_bottom << 16)
-                | (task.pad_left << 8)
-                | task.pad_top;
+            let pad_reg = ((task.pad_right & 0x3f) << 24)
+                | ((task.pad_bottom & 0x3f) << 16)
+                | ((task.pad_left & 0x3f) << 8)
+                | (task.pad_top & 0x3f);
             r_cna(regs, 0x1080, pad_reg);
             r_cna(regs, 0x1084, (if io.input_signed { io.input_zp } else { io.input_zp - 0x80 }) as u32);
             r_cna(regs, 0x1088, feature_addr);
-            r_cna(regs, 0x108c, CNA_PAD_CLIP_DEFAULT);
+            r_cna(regs, 0x108c, CNA_DMA_BURST16);
             r_cna(regs, 0x1090, inw * 4);
             r_cna(regs, 0x1094, inw * full_inh);
             r_cna(regs, 0x1098, (inw * stg_irows + 3) & !3);
-            r_cna(regs, 0x109c, 0);
             r_cna(regs, 0x1100, 0);
             r_cna(regs, 0x1104, 0);
             r_cna(regs, 0x1110, weight_addr);
             r_cna(regs, 0x1140, 0);
             r_cna(regs, 0x1144, 0);
-            r_cna(regs, 0x118c, ((inw - 1) << 16) | (full_inh - 1));
         }
 
         let core_cfg = if fc_4x4 || fc_3x3 {
@@ -1629,11 +1658,17 @@ fn emit_conv_normal(
             r_rdma(regs, 0x5030, 0);
         }
         if ew_add.is_some() {
-            let notch = ow * (2 * full_oh - win_orows);
-            r_rdma(regs, 0x5034, RDMA_ERDMA_I8_PIX_F3 | (1 << 28)); // 0x5000_0044 (F3 Conv+EW)
+            let surf_mult = if dw { 4u32 } else { 2u32 };
+            let notch = ow * (surf_mult * full_oh - win_orows);
+            let erdma_surf_bits = if dw { 2u32 << 28 } else { 1u32 << 28 };
+            r_rdma(regs, 0x5034, RDMA_ERDMA_I8_PIX_F3 | erdma_surf_bits);
             r_rdma(regs, 0x5038, addrs.input_b_addr + task.output_offset);
             r_rdma(regs, 0x5040, ow * full_oh);
-            r_rdma(regs, 0x5044, RDMA_FEAT_CONV_NORMAL | 0x8); // 0x4000_0018
+            r_rdma(
+                regs,
+                0x5044,
+                (if dw { RDMA_FEAT_CONV_DW } else { RDMA_FEAT_CONV_NORMAL }) | 0x8,
+            );
             r_rdma(regs, 0x5048, 0);
             r_rdma(regs, 0x504c, notch);
             r_rdma(regs, 0x5064, 0);
@@ -1649,10 +1684,7 @@ fn emit_conv_normal(
         }
     }
 
-    r_cna(regs, 0x1008, GLOBAL_OP_CONV_ALL);
-    r_core(regs, 0x3008, GLOBAL_OP_CONV_ALL);
-    r_dpu(regs, 0x4008, GLOBAL_OP_CONV_ALL);
-    r_rdma(regs, 0x5008, GLOBAL_OP_CONV_ALL);
+    emit_global_op_en(regs, GLOBAL_OP_CONV_ALL);
 }
 
 pub fn emit_regcmd_f3(
@@ -1677,7 +1709,7 @@ pub fn emit_regcmd_f3(
         ScheduledOpKind::SpatialConcat(sc) => emit_spatial_concat(io, sc, task, addrs, &mut regs),
         ScheduledOpKind::SpatialSlice(ss) => emit_spatial_slice(io, ss, task, addrs, &mut regs),
         ScheduledOpKind::AtomTranspose(at) => emit_atom_transpose(at, task, addrs, &mut regs),
-        ScheduledOpKind::SpatialCrop2D(crop) => emit_spatial_crop_2d(io, crop, addrs, &mut regs),
+        ScheduledOpKind::SpatialCrop2D(crop) => emit_spatial_crop_2d(io, crop, task, addrs, &mut regs),
         ScheduledOpKind::SpatialScatter2D(sc) => emit_spatial_scatter_2d(io, sc, task, addrs, &mut regs),
         ScheduledOpKind::Resize => emit_resize(io, task, addrs, &mut regs),
         ScheduledOpKind::Conv(conv) => emit_conv_normal(io, conv, task, addrs, ctx, &mut regs),
