@@ -13,15 +13,20 @@ impl<'a> ImportCtx<'a> {
         match ot {
             "Pad" => {
                 let x_name = self.resolve_alias(&n.input[0]);
-                let pads: Vec<i32> = if let Some(p_in) = n.input.get(1).filter(|s| !s.is_empty()) {
-                    self.inits.get(p_in.as_str()).copied().map(extract_ints).unwrap_or_default()
+                let pads: Vec<i64> = if let Some(p_in) = n.input.get(1).filter(|s| !s.is_empty()) {
+                    self.inits
+                        .get(p_in.as_str())
+                        .copied()
+                        .map(|tp| extract_ints(tp).into_iter().map(|v| v as i64).collect())
+                        .unwrap_or_default()
                 } else {
-                    attr_ints(n, "pads", &[]).into_iter().map(|v| v as i32).collect()
+                    attr_ints(n, "pads", &[])
                 };
-                if pads.iter().all(|&p| p == 0) {
+                if !pads.is_empty() && pads.iter().all(|&p| p == 0) {
                     self.alias_map.insert(self.canonical_act(&n.output[0]), x_name);
                 } else {
-                    bail!("Unsupported non-zero Pad pads={pads:?} (node {node_name})");
+                    let (x, y) = self.unary_io(n)?;
+                    self.graph.emit_pad(node_name, x, y, pads);
                 }
             }
             "Flatten" | "Reshape" | "Squeeze" | "Unsqueeze" => {

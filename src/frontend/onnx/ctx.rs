@@ -4,28 +4,7 @@ use super::proto;
 use super::proto_util::*;
 use crate::ir::graph::{DType, Graph, QuantParam, TensorId, TensorRole};
 use anyhow::{anyhow, bail, Result};
-use std::collections::{HashMap, HashSet};
-
-pub(super) struct StftMelDesc {
-    pub x_raw: String,
-    pub rfft_raw: String,
-    pub hann_raw: String,
-    pub sqrt_out: String,
-    pub gemm_idx: usize,
-    pub frame_len: usize,
-    pub win_steps: usize,
-    pub hop_steps: usize,
-    pub n_frames: usize,
-}
-
-#[derive(Default)]
-pub(super) struct PrescanTables {
-    pub skip_nodes: HashSet<usize>,
-    pub gelu_emit_at: HashMap<usize, String>,
-    pub hswish_emit_at: HashMap<usize, String>,
-    pub ln_emit_at: HashMap<usize, (String, String, String, f32, Option<f32>)>,
-    pub stft_emit: HashMap<usize, StftMelDesc>,
-}
+use std::collections::HashMap;
 
 pub(super) struct ImportCtx<'a> {
     pub og: &'a proto::GraphProto,
@@ -34,7 +13,6 @@ pub(super) struct ImportCtx<'a> {
     pub q_by_in: HashMap<&'a str, &'a proto::NodeProto>,
     pub q_in_by_out: HashMap<&'a str, &'a str>,
     pub dq_by_out: HashMap<&'a str, &'a proto::NodeProto>,
-    pub use_count: HashMap<String, usize>,
 
     pub graph: Graph,
     pub act_map: HashMap<String, TensorId>,
@@ -79,7 +57,6 @@ impl<'a> ImportCtx<'a> {
             q_by_in,
             q_in_by_out,
             dq_by_out,
-            use_count: HashMap::new(),
             graph: Graph::default(),
             act_map: HashMap::new(),
             alias_map: HashMap::new(),

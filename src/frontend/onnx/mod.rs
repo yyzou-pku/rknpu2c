@@ -1,7 +1,6 @@
 //! Pure Rust QDQ ONNX loader using `prost`-generated protobuf types, modularized into:
 //! - `proto_util`: protobuf decoding & attribute/tensor extraction helpers
 //! - `ctx`: shared `ImportCtx` state & deduplicated graph-building helpers
-//! - `prescan`: specialized subgraph pattern recognizers & emitters
 //! - `ops_conv`: `Conv`, `ConvTranspose`, `Gemm`, `MatMul`, `Einsum`, pooling ops
 //! - `ops_elemwise`: elementwise, reduction, activation, `LayerNormalization`, `Softmax`
 //! - `ops_shape`: `Reshape`, `Slice`, `Split`, `Concat`, `Gather`, `Transpose`, `Pad`, `Resize`
@@ -10,7 +9,6 @@ mod ctx;
 mod ops_conv;
 mod ops_elemwise;
 mod ops_shape;
-mod prescan;
 mod proto_util;
 
 use crate::frontend::quantize::{quantize_float_onnx, CalibMethod, CalibResult};
@@ -18,6 +16,7 @@ use crate::ir::graph::{Graph, GraphOp, TensorId, TensorRole, ValueRange};
 use anyhow::{anyhow, bail, Result};
 use ctx::ImportCtx;
 use proto_util::*;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub mod proto {
@@ -123,13 +122,13 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
         in_tids.push((in_tid, in_name.to_string()));
     }
 
-    let ps = ctx.run_prescan();
+    // Reverse-reachability DCE: trace backwards from `og.output` following only data inputs
+    // (skipping auxiliary shape/index/pad/split/clip inputs) so dead shape-computation subgraphs
+    // (`Shape -> Gather -> Concat -> Reshape.shape / Resize.sizes`) are never imported.
+    let live_nodes = ctx.compute_live_data_nodes();
 
     for (node_idx, n) in og.node.iter().enumerate() {
-        if ps.skip_nodes.contains(&node_idx) {
-            continue;
-        }
-        if ctx.emit_prescan_node(&ps, node_idx, n)? {
+        if !live_nodes.contains(&node_idx) {
             continue;
         }
         let ot = n.op_type();
@@ -155,6 +154,50 @@ pub fn load_qdq_proto_to_graph(model: &proto::ModelProto) -> Result<Graph> {
 }
 
 impl<'a> ImportCtx<'a> {
+    fn compute_live_data_nodes(&self) -> HashSet<usize> {
+        let mut prod_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, n) in self.og.node.iter().enumerate() {
+            if matches!(n.op_type(), "QuantizeLinear" | "DequantizeLinear") {
+                continue;
+            }
+            for o in &n.output {
+                if !o.is_empty() {
+                    prod_idx.insert(self.canonical_act(o), idx);
+                }
+            }
+        }
+        let mut live = HashSet::new();
+        let mut stack: Vec<usize> = Vec::new();
+        for ovi in &self.og.output {
+            if let Some(&idx) = prod_idx.get(&self.canonical_act(ovi.name())) {
+                if live.insert(idx) {
+                    stack.push(idx);
+                }
+            }
+        }
+        while let Some(idx) = stack.pop() {
+            let n = &self.og.node[idx];
+            // Only trace data inputs (skip auxiliary shape/axes/indices/pads/split/clip-bound inputs).
+            let data_in_limit = match n.op_type() {
+                "Reshape" | "Resize" | "Slice" | "Split" | "Pad" | "Clip" | "Gather"
+                | "ReduceMean" | "ReduceMax" | "ReduceSum" | "ReduceL2" | "Squeeze"
+                | "Unsqueeze" | "Expand" => 1,
+                _ => n.input.len(),
+            };
+            for inp in n.input.iter().take(data_in_limit) {
+                if inp.is_empty() {
+                    continue;
+                }
+                if let Some(&pidx) = prod_idx.get(&self.canonical_act(inp)) {
+                    if live.insert(pidx) {
+                        stack.push(pidx);
+                    }
+                }
+            }
+        }
+        live
+    }
+
     fn finalize_outputs(&mut self, out_name: &str, in_tids: Vec<(TensorId, String)>) -> Result<()> {
         for ovi in &self.og.output {
             let oname = ovi.name();

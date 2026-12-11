@@ -483,6 +483,8 @@ define_graph_ops! {
     Gelu => emit_gelu(x) -> y [layout_preserving: true, elemwise: true],
     HardSwish => emit_hard_swish(x) -> y [layout_preserving: true, elemwise: true],
     Tanh => emit_tanh(x) -> y [layout_preserving: true, elemwise: true],
+    Log => emit_log(x) -> y [layout_preserving: true, elemwise: true],
+    Sqrt => emit_sqrt(x) -> y [layout_preserving: true, elemwise: true],
     UnaryAct { act: ActKind }
         => emit_unary_act(x) -> y [layout_preserving: true, elemwise: true],
     HardSigmoid { alpha: f32, beta: f32 }
@@ -526,6 +528,20 @@ define_graph_ops! {
     /// Distribution Focal Loss (DFL) head (`Split -> Softmax -> 1x1 Proj -> Concat`).
     DflHead { n_groups: usize, n_bins: usize, w_vals: Vec<f32>, h: usize, w: usize }
         => emit_dfl_head(x) -> y [layout_preserving: false, elemwise: false],
+    /// 1D audio STFT -> linear ComplexAbs -> Mel filterbank -> Log LUT macro-op (e.g. YamNet).
+    /// inputs = [x, rfft_const_fp32, hann_const_fp32, mel_w_i8, mel_b_i32], output = [y].
+    StftMelLog {
+        frame_len: usize,
+        win_steps: usize,
+        hop_steps: usize,
+        n_frames: usize,
+        mag_scale: f32,
+        mag_zp: i32,
+        mel_scale: f32,
+    } => emit_stft_mel_log(x, rfft, hann, mel_w, mel_b) -> y [layout_preserving: false, elemwise: false],
+    /// General N-D padding (fused or lowered before Engine IR).
+    Pad { pads: Vec<i64> }
+        => emit_pad(x) -> y [layout_preserving: false, elemwise: false],
     ConvTranspose { stride: [u32; 2], pads: [u32; 4], group: u32, dilation: [u32; 2], act: ActKind }
         => emit_conv_transpose(x, w, b) -> y [layout_preserving: false, elemwise: false],
     AvgPool { kernel: [u32; 2], stride: [u32; 2], pads: [u32; 4] }

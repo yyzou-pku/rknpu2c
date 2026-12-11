@@ -325,6 +325,374 @@ fn lower_nd_graph_patterns(graph: &mut Graph) -> bool {
         any = true;
     }
 
+    // 6. 1D audio STFT -> ComplexAbs -> Mel -> Log subgraph (e.g. YamNet):
+    //    Reshape([1,L]) -> Pad -> Slice -> Reshape([R,F]) -> Gather([T,K]) -> Reshape([T,K*F])
+    //    -> Mul(hann) -> Pad(fft) -> Transpose -> MatMul(rfft[2,B,fft]) -> Transpose
+    //    -> {Gather(0)->Mul(x,x) + Gather(1)->Mul(x,x)} -> Add -> Reshape -> Sqrt -> Gemm(mel) -> Log
+    //    => GraphOp::StftMelLog { ... } producing LogicalLayout::Nlc `[1, n_mel, n_frames, 1]`.
+    for log_id in graph.live_node_ids() {
+        if graph.node(log_id).dead || !matches!(graph.node(log_id).op, GraphOp::Log) {
+            continue;
+        }
+        let Some(gemm_id) = graph.tensors[graph.node(log_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(gemm_id).op, GraphOp::Gemm { .. }) || graph.node(gemm_id).inputs.len() < 3 {
+            continue;
+        }
+        let sqrt_out_tid = graph.node(gemm_id).inputs[0];
+        let Some(sqrt_id) = graph.tensors[sqrt_out_tid.0].producer else { continue };
+        if !matches!(graph.node(sqrt_id).op, GraphOp::Sqrt) {
+            continue;
+        }
+        let Some(sqz_id) = graph.tensors[graph.node(sqrt_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(sqz_id).op, GraphOp::Reshape { .. }) {
+            continue;
+        }
+        let Some(add_id) = graph.tensors[graph.node(sqz_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(add_id).op, GraphOp::Add) || graph.node(add_id).inputs.len() != 2 {
+            continue;
+        }
+        let Some(pow0_id) = graph.tensors[graph.node(add_id).inputs[0].0].producer else { continue };
+        let Some(pow1_id) = graph.tensors[graph.node(add_id).inputs[1].0].producer else { continue };
+        if !matches!(graph.node(pow0_id).op, GraphOp::Mul)
+            || !matches!(graph.node(pow1_id).op, GraphOp::Mul)
+            || graph.node(pow0_id).inputs[0] != graph.node(pow0_id).inputs[1]
+            || graph.node(pow1_id).inputs[0] != graph.node(pow1_id).inputs[1]
+        {
+            continue;
+        }
+        let Some(g0_id) = graph.tensors[graph.node(pow0_id).inputs[0].0].producer else { continue };
+        let Some(g1_id) = graph.tensors[graph.node(pow1_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(g0_id).op, GraphOp::Gather { .. })
+            || !matches!(graph.node(g1_id).op, GraphOp::Gather { .. })
+            || graph.node(g0_id).inputs[0] != graph.node(g1_id).inputs[0]
+        {
+            continue;
+        }
+        let Some(tr2_id) = graph.tensors[graph.node(g0_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(tr2_id).op, GraphOp::Transpose { .. }) {
+            continue;
+        }
+        let Some(mm_id) = graph.tensors[graph.node(tr2_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(mm_id).op, GraphOp::MatMul { .. }) || graph.node(mm_id).inputs.len() != 2 {
+            continue;
+        }
+        let rfft_tid = graph.node(mm_id).inputs[0];
+        if graph.tensors[rfft_tid.0].role != TensorRole::Constant {
+            continue;
+        }
+        let Some(tr1_id) = graph.tensors[graph.node(mm_id).inputs[1].0].producer else { continue };
+        if !matches!(graph.node(tr1_id).op, GraphOp::Transpose { .. }) {
+            continue;
+        }
+        let Some(pad2_id) = graph.tensors[graph.node(tr1_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(pad2_id).op, GraphOp::Pad { .. }) {
+            continue;
+        }
+        let Some(mul_id) = graph.tensors[graph.node(pad2_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(mul_id).op, GraphOp::Mul) || graph.node(mul_id).inputs.len() != 2 {
+            continue;
+        }
+        let m_in0 = graph.node(mul_id).inputs[0];
+        let m_in1 = graph.node(mul_id).inputs[1];
+        let (rs3_tid, hann_tid) = if graph.tensors[m_in1.0].role == TensorRole::Constant {
+            (m_in0, m_in1)
+        } else if graph.tensors[m_in0.0].role == TensorRole::Constant {
+            (m_in1, m_in0)
+        } else {
+            continue;
+        };
+        let Some(rs3_id) = graph.tensors[rs3_tid.0].producer else { continue };
+        if !matches!(graph.node(rs3_id).op, GraphOp::Reshape { .. }) {
+            continue;
+        }
+        let Some(gfr_id) = graph.tensors[graph.node(rs3_id).inputs[0].0].producer else { continue };
+        let GraphOp::Gather { ref indices, ref idx_shape, .. } = graph.node(gfr_id).op else { continue };
+        if idx_shape.len() != 2 || idx_shape[0] < 2 || idx_shape[1] < 2 {
+            continue;
+        }
+        let (n_frames, win_steps) = (idx_shape[0], idx_shape[1]);
+        let hop_steps = (indices[win_steps] - indices[0]).max(1) as usize;
+        let rs1_out_tid = graph.node(gfr_id).inputs[0];
+        let Some(rs1_id) = graph.tensors[rs1_out_tid.0].producer else { continue };
+        if !matches!(graph.node(rs1_id).op, GraphOp::Reshape { .. }) {
+            continue;
+        }
+        let rs1_sh = &graph.tensors[rs1_out_tid.0].shape;
+        if rs1_sh.len() != 2 || rs1_sh[1] % 16 != 0 {
+            continue;
+        }
+        let frame_len = rs1_sh[1];
+        let Some(sl_id) = graph.tensors[graph.node(rs1_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(sl_id).op, GraphOp::Slice { .. }) {
+            continue;
+        }
+        let Some(pad1_id) = graph.tensors[graph.node(sl_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(pad1_id).op, GraphOp::Pad { .. }) {
+            continue;
+        }
+        let Some(rs0_id) = graph.tensors[graph.node(pad1_id).inputs[0].0].producer else { continue };
+        if !matches!(graph.node(rs0_id).op, GraphOp::Reshape { .. }) {
+            continue;
+        }
+
+        let x_tid = graph.node(rs0_id).inputs[0];
+        let mel_w = graph.node(gemm_id).inputs[1];
+        let mel_b = graph.node(gemm_id).inputs[2];
+        let n_mel = graph.tensors[mel_w.0].shape[0];
+        let (mag_scale, mag_zp) = match graph.tensors[sqrt_out_tid.0].quant {
+            crate::ir::graph::QuantParam::PerTensor { scale, zp } => (scale, zp),
+            _ => (25.0 / 255.0, -128),
+        };
+        let mel_scale = match graph.tensors[graph.node(gemm_id).outputs[0].0].quant {
+            crate::ir::graph::QuantParam::PerTensor { scale, .. } => scale,
+            _ => 120.0 / 255.0,
+        };
+        let y_tid = graph.node(log_id).outputs[0];
+        graph.tensors[y_tid.0].shape = vec![1, n_mel, n_frames, 1];
+        graph.tensors[y_tid.0].logical_layout = LogicalLayout::Nlc;
+        graph.node_mut(log_id).op = GraphOp::StftMelLog {
+            frame_len,
+            win_steps,
+            hop_steps,
+            n_frames,
+            mag_scale,
+            mag_zp,
+            mel_scale,
+        };
+        graph.node_mut(log_id).inputs = vec![x_tid, rfft_tid, hann_tid, mel_w, mel_b];
+        for dead_id in [
+            rs0_id, pad1_id, sl_id, rs1_id, gfr_id, rs3_id, mul_id, pad2_id, tr1_id, mm_id,
+            tr2_id, g0_id, pow0_id, g1_id, pow1_id, add_id, sqz_id, sqrt_id, gemm_id,
+        ] {
+            graph.erase_node(dead_id);
+        }
+        any = true;
+    }
+
+    // 7. Fuse NCHW channel-axis LayerNorm2d on Graph IR (e.g. MobileSAM `LayerNorm2d`):
+    //    `ReduceMean(axis=1) -> Sub -> Mul(xc, xc) -> ReduceMean(axis=1) -> Add(eps) -> Sqrt
+    //     -> Div(xc, std) -> Mul(gamma) [-> Add(beta)]` => `GraphOp::LayerNorm { eps, var_max }`.
+    //    (Standard ONNX `LayerNormalization(axis=1)` normalizes over trailing axes [1,2,3], so
+    //    channel-only 2D LayerNorm stays decomposed through ONNX calibration and fuses here.)
+    let decode_const_f32 = |g: &Graph, tid: TensorId| -> Option<Vec<f32>> {
+        let t = &g.tensors[tid.0];
+        if t.role != TensorRole::Constant {
+            return None;
+        }
+        let raw = t.const_data.as_deref()?;
+        match t.dtype {
+            crate::ir::graph::DType::Fp32 => {
+                if raw.len() % 4 != 0 {
+                    return None;
+                }
+                Some(
+                    raw.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                )
+            }
+            crate::ir::graph::DType::Int8 => match &t.quant {
+                crate::ir::graph::QuantParam::PerTensor { scale, zp } => {
+                    Some(raw.iter().map(|&b| ((b as i8 as i32) - zp) as f32 * scale).collect())
+                }
+                crate::ir::graph::QuantParam::PerChannel { scales, zps, .. } => {
+                    if scales.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        raw.iter()
+                            .enumerate()
+                            .map(|(i, &b)| {
+                                let sc = scales[i % scales.len()];
+                                let zp = zps.get(i % zps.len()).copied().unwrap_or(0);
+                                ((b as i8 as i32) - zp) as f32 * sc
+                            })
+                            .collect(),
+                    )
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+
+    for nid in graph.live_node_ids() {
+        if graph.node(nid).dead {
+            continue;
+        }
+        if !matches!(graph.node(nid).op, GraphOp::ReduceMean { axis: 1 })
+            || graph.node(nid).inputs.len() != 1
+        {
+            continue;
+        }
+        let x_tid = graph.node(nid).inputs[0];
+        if graph.tensors[x_tid.0].shape.len() != 4 {
+            continue;
+        }
+        let c_dim = graph.tensors[x_tid.0].shape[1];
+        let mean_tid = graph.node(nid).outputs[0];
+        let mean_users: Vec<NodeId> = graph.tensors[mean_tid.0]
+            .users
+            .iter()
+            .copied()
+            .filter(|&u| !graph.node(u).dead)
+            .collect();
+        if mean_users.len() != 1 {
+            continue;
+        }
+        let sub_id = mean_users[0];
+        if !matches!(graph.node(sub_id).op, GraphOp::Sub)
+            || graph.node(sub_id).inputs.as_slice() != [x_tid, mean_tid]
+        {
+            continue;
+        }
+        let xc_tid = graph.node(sub_id).outputs[0];
+        let mut xc_users: Vec<NodeId> = graph.tensors[xc_tid.0]
+            .users
+            .iter()
+            .copied()
+            .filter(|&u| !graph.node(u).dead)
+            .collect();
+        xc_users.sort_by_key(|u| u.0);
+        xc_users.dedup();
+        if xc_users.len() != 2 {
+            continue;
+        }
+        let (mut sq_id_opt, mut div_id_opt) = (None, None);
+        for &u in &xc_users {
+            let un = graph.node(u);
+            if matches!(un.op, GraphOp::Mul) && un.inputs.as_slice() == [xc_tid, xc_tid] {
+                sq_id_opt = Some(u);
+            } else if matches!(un.op, GraphOp::Div)
+                && un.inputs.len() == 2
+                && un.inputs[0] == xc_tid
+            {
+                div_id_opt = Some(u);
+            }
+        }
+        let (Some(sq_id), Some(div_id)) = (sq_id_opt, div_id_opt) else {
+            continue;
+        };
+        let sq_tid = graph.node(sq_id).outputs[0];
+        if live_user_count(graph, sq_tid) != 1 {
+            continue;
+        }
+        let var_id = *graph.tensors[sq_tid.0]
+            .users
+            .iter()
+            .find(|&&u| !graph.node(u).dead)
+            .unwrap();
+        if !matches!(graph.node(var_id).op, GraphOp::ReduceMean { axis: 1 }) {
+            continue;
+        }
+        let var_tid = graph.node(var_id).outputs[0];
+        if live_user_count(graph, var_tid) != 1 {
+            continue;
+        }
+        let ve_id = *graph.tensors[var_tid.0]
+            .users
+            .iter()
+            .find(|&&u| !graph.node(u).dead)
+            .unwrap();
+        if !matches!(graph.node(ve_id).op, GraphOp::Add) || graph.node(ve_id).inputs.len() != 2 {
+            continue;
+        }
+        let ve_ins = &graph.node(ve_id).inputs;
+        let eps_tid = if ve_ins[0] == var_tid { ve_ins[1] } else { ve_ins[0] };
+        let Some(eps_vals) = decode_const_f32(graph, eps_tid) else {
+            continue;
+        };
+        if eps_vals.len() != 1 || !eps_vals[0].is_finite() {
+            continue;
+        }
+        let eps = eps_vals[0];
+        let ve_tid = graph.node(ve_id).outputs[0];
+        if live_user_count(graph, ve_tid) != 1 {
+            continue;
+        }
+        let sqrt_id = *graph.tensors[ve_tid.0]
+            .users
+            .iter()
+            .find(|&&u| !graph.node(u).dead)
+            .unwrap();
+        if !matches!(graph.node(sqrt_id).op, GraphOp::Sqrt) {
+            continue;
+        }
+        let std_tid = graph.node(sqrt_id).outputs[0];
+        if live_user_count(graph, std_tid) != 1 || graph.node(div_id).inputs[1] != std_tid {
+            continue;
+        }
+        let norm_tid = graph.node(div_id).outputs[0];
+        if live_user_count(graph, norm_tid) != 1 {
+            continue;
+        }
+        let mul_id = *graph.tensors[norm_tid.0]
+            .users
+            .iter()
+            .find(|&&u| !graph.node(u).dead)
+            .unwrap();
+        if !matches!(graph.node(mul_id).op, GraphOp::Mul) || graph.node(mul_id).inputs.len() != 2 {
+            continue;
+        }
+        let mul_ins = &graph.node(mul_id).inputs;
+        let gamma_tid = if mul_ins[0] == norm_tid { mul_ins[1] } else { mul_ins[0] };
+        let Some(gamma_f) = decode_const_f32(graph, gamma_tid) else {
+            continue;
+        };
+        if gamma_f.len() != c_dim {
+            continue;
+        }
+
+        let mul_out = graph.node(mul_id).outputs[0];
+        let mut target_id = mul_id;
+        let mut beta_f = vec![0.0f32; c_dim];
+        let mut extra_dead: Option<NodeId> = None;
+        if live_user_count(graph, mul_out) == 1 && !graph.outputs.contains(&mul_out) {
+            let add_id = *graph.tensors[mul_out.0]
+                .users
+                .iter()
+                .find(|&&u| !graph.node(u).dead)
+                .unwrap();
+            if matches!(graph.node(add_id).op, GraphOp::Add) && graph.node(add_id).inputs.len() == 2
+            {
+                let a_ins = &graph.node(add_id).inputs;
+                let b_cand = if a_ins[0] == mul_out { a_ins[1] } else { a_ins[0] };
+                if let Some(bf) = decode_const_f32(graph, b_cand) {
+                    if bf.len() == c_dim {
+                        beta_f = bf;
+                        extra_dead = Some(mul_id);
+                        target_id = add_id;
+                    }
+                }
+            }
+        }
+
+        let var_max = graph.tensors[var_tid.0]
+            .qmeta
+            .calib_range
+            .map(|r| r.max)
+            .filter(|&hi| hi.is_finite() && hi > 0.0)
+            .or_else(|| match graph.tensors[var_tid.0].quant {
+                crate::ir::graph::QuantParam::PerTensor { scale, zp } => {
+                    let hi = (127 - zp) as f32 * scale;
+                    (hi.is_finite() && hi > 0.0).then_some(hi)
+                }
+                _ => None,
+            });
+        let base_name = graph.node(target_id).name.clone();
+        let g_tid = graph.add_const_f32(format!("{base_name}_gamma"), &gamma_f);
+        let b_tid = graph.add_const_f32(format!("{base_name}_beta"), &beta_f);
+        graph.node_mut(target_id).op = GraphOp::LayerNorm { eps, var_max };
+        graph.node_mut(target_id).inputs = vec![x_tid, g_tid, b_tid];
+        for dead_id in [nid, sub_id, sq_id, var_id, ve_id, sqrt_id, div_id] {
+            graph.erase_node(dead_id);
+        }
+        if let Some(ed) = extra_dead {
+            graph.erase_node(ed);
+        }
+        any = true;
+    }
+
     if any {
         graph.rebuild_use_def();
     }

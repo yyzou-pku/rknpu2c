@@ -267,6 +267,20 @@ impl<'a> ImportCtx<'a> {
                     return Ok(true);
                 }
 
+                // Static-weight LHS MatMul(W_const, X) (e.g. RFFT basis `[2, B, fft]` in STFT).
+                if let Some((c_vals, c_dims)) = self.resolve_const_f32_with_shape(&n.input[0]) {
+                    let b = self.act_in(&n.input[1])?;
+                    let y = self.act_out_or(&n.output[0], b)?;
+                    let a = self.add_const_f32_shaped(format!("{node_name}_mm_lhs"), c_dims, &c_vals);
+                    self.graph.add_node(
+                        node_name,
+                        GraphOp::MatMul { trans_a: false, trans_b: false, scale_mul: 1.0 },
+                        vec![a, b],
+                        vec![y],
+                    );
+                    return Ok(true);
+                }
+
                 // Dynamic N-D MatMul(A, B).
                 let (a, b, y) = self.binary_io(n)?;
                 self.graph.add_node(

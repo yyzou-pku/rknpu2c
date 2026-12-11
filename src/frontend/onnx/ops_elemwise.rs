@@ -137,6 +137,14 @@ impl<'a> ImportCtx<'a> {
                 let (x, y) = self.unary_io(n)?;
                 self.graph.emit_tanh(node_name, x, y);
             }
+            "Log" => {
+                let (x, y) = self.unary_io(n)?;
+                self.graph.emit_log(node_name, x, y);
+            }
+            "Sqrt" => {
+                let (x, y) = self.unary_io(n)?;
+                self.graph.emit_sqrt(node_name, x, y);
+            }
             "Exp" => {
                 let (x, y) = self.unary_io(n)?;
                 self.graph.emit_unary_act(node_name, x, y, ActKind::Exp);
