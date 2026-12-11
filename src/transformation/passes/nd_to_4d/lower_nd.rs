@@ -2232,24 +2232,40 @@ fn lower_concat(
         let m_tot: usize = p4_ms.iter().sum();
         let c_tot = k_dim * m_tot;
         let tids: Vec<TensorId> = inputs.iter().map(|t| views[t].tid().unwrap()).collect();
-        let cat_tid = graph.add_intermediate_like(format!("{node_name}_rawcat"), out_tid, vec![1, c_tot, s_dim]);
-        push_node(out_nodes, format!("{node_name}_rawcat"), GraphOp::Concat { axis: 1 }, tids, vec![cat_tid]);
-        let mut w_data = vec![0u8; c_tot * c_tot];
-        let mut src_off = 0usize;
+        graph.tensors[out_tid.0].shape = vec![1, c_tot, s_dim];
+        let mut scattered = Vec::with_capacity(tids.len());
         let mut m_off = 0usize;
-        for &m_i in &p4_ms {
+        for (bi, (&in_tid, &m_i)) in tids.iter().zip(p4_ms.iter()).enumerate() {
+            let c_in = k_dim * m_i;
+            let mut w_data = vec![0u8; c_tot * c_in];
             for ki in 0..k_dim {
                 for ji in 0..m_i {
                     let dst_c = ki * m_tot + m_off + ji;
-                    let src_c = src_off + ki * m_i + ji;
-                    w_data[dst_c * c_tot + src_c] = 127i8 as u8;
+                    let src_c = ki * m_i + ji;
+                    w_data[dst_c * c_in + src_c] = 127i8 as u8;
                 }
             }
-            src_off += k_dim * m_i;
+            let b_out = if tids.len() == 1 {
+                out_tid
+            } else {
+                graph.add_intermediate_like(format!("{node_name}_p4scat{bi}"), out_tid, vec![1, c_tot, s_dim])
+            };
+            push_selector_conv1x1(graph, out_nodes, format!("{node_name}_p4scat{bi}"), in_tid, b_out, c_tot, c_in, w_data);
+            scattered.push(b_out);
             m_off += m_i;
         }
-        graph.tensors[out_tid.0].shape = vec![1, c_tot, s_dim];
-        push_selector_conv1x1(graph, out_nodes, node_name.to_string(), cat_tid, out_tid, c_tot, c_tot, w_data);
+        if scattered.len() > 1 {
+            let mut acc = scattered[0];
+            for (bi, &rhs) in scattered[1..].iter().enumerate() {
+                let dst = if bi + 2 == scattered.len() {
+                    out_tid
+                } else {
+                    graph.add_intermediate_like(format!("{node_name}_p4add{bi}"), out_tid, vec![1, c_tot, s_dim])
+                };
+                push_node(out_nodes, format!("{node_name}_p4add{bi}"), GraphOp::Add, vec![acc, rhs], vec![dst]);
+                acc = dst;
+            }
+        }
         views.insert(out_tid, NdView::Packed4d { tid: out_tid, k: k_dim, m: m_tot, s: s_dim, spatial: None });
         return Ok(());
     }

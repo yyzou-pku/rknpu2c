@@ -42,13 +42,17 @@ impl RewritePattern for LowerConcatPattern {
             }
             let is_unaligned = inputs[..inputs.len() - 1].iter().any(|&tid| {
                 let sh = &graph.tensors[tid.0].shape;
-                sh.len() == 4 && sh[1] % 16 != 0
+                (sh.len() == 3 || sh.len() == 4) && sh[1] % 16 != 0
             });
             if !is_unaligned {
                 continue;
             }
             let y_tid = graph.nodes[i].outputs[0];
             if graph_outs.contains(&y_tid.0) {
+                continue;
+            }
+            let out_q = &graph.tensors[y_tid.0].quant;
+            if !inputs.iter().all(|&tid| &graph.tensors[tid.0].quant == out_q) {
                 continue;
             }
             let branch_cs: Vec<usize> =
@@ -336,7 +340,7 @@ impl RewritePattern for LowerConcatPattern {
                 && !padded_concat_outs.contains(&n.outputs[0].0)
                 && n.inputs[..n.inputs.len() - 1].iter().any(|&tid| {
                     let sh = &graph.tensors[tid.0].shape;
-                    sh.len() == 4 && sh[1] % 16 != 0
+                    (sh.len() == 3 || sh.len() == 4) && sh[1] % 16 != 0
                 })
         });
         if has_unaligned_concat {
@@ -349,7 +353,7 @@ impl RewritePattern for LowerConcatPattern {
                     && !padded_concat_outs.contains(&n.outputs[0].0)
                     && n.inputs[..n.inputs.len() - 1].iter().any(|&tid| {
                         let sh = &graph.tensors[tid.0].shape;
-                        sh.len() == 4 && sh[1] % 16 != 0
+                        (sh.len() == 3 || sh.len() == 4) && sh[1] % 16 != 0
                     });
                 if is_unaligned {
                     let final_out = n.outputs[0];
