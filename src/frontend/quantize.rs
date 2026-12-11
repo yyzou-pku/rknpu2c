@@ -956,15 +956,15 @@ fn optimize_quant_params_with_meta(
         }
     }
 
-    // 1b. ``: clamp single-use `Sigmoid`/`Tanh` inputs to their active
-    //     LUT domain (`[-12, 12]` / `[-5, 5]`) so saturated long-tail logits don't waste INT8
-    //     resolution outside the LUT's non-flat region.
+    // 1b. ``: clamp single-use `Tanh` inputs to their active LUT domain
+    //     (`[-5, 5]`) when not directly fused into a preceding `Conv`/`Gemm` (fused `Conv+Sigmoid`
+    //     already evaluates the `[-12, 12]` LUT directly from the INT32 accumulator, and clamping
+    //     standalone `Sigmoid` logits can shift the zero-point on sparse detection heads).
     for node in &g.node {
-        let bound = match node.op_type() {
-            "Sigmoid" => 12.0f32,
-            "Tanh" => 5.0f32,
-            _ => continue,
-        };
+        if node.op_type() != "Tanh" {
+            continue;
+        }
+        let bound = 5.0f32;
         let Some(inp) = node.input.first().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -1090,7 +1090,12 @@ fn optimize_quant_params_with_meta(
                         break;
                     };
                     let pnode = &g.node[pi];
-                    let is_passthrough = is_qparam_passthrough(pnode.op_type());
+                    // Do not walk backwards across multi-output `Split` or `Slice`: in YOLO
+                    // C2f/C3k2 blocks, `Split` feeds both a direct Concat shortcut and a
+                    // Bottleneck chain; overwriting `Split`'s input with Concat's wider scale
+                    // degrades the Bottleneck branch's quantization resolution.
+                    let is_passthrough = is_qparam_passthrough(pnode.op_type())
+                        && !matches!(pnode.op_type(), "Split" | "Slice");
                     let uses = use_cnt.get(cur).copied().unwrap_or(0);
                     if is_passthrough {
                         if uses != 1 {
