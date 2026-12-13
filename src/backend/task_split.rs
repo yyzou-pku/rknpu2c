@@ -300,18 +300,23 @@ pub fn split_tasks_f3(
         ScheduledOpKind::Conv(c) => c,
     };
 
-    let cbuf_entries_per_bank = 512u32;
+    let is_f3 = target.soc == SocKind::Rv1126b;
+    // RV1126B (F3) CBUF uses 64B entries (1024 entries per 64 KiB bank), matching `0x103c[29:16]`
+    // (`cna_entries_per_slice`). Earlier V2/RK3588 uses 128B entries (512 per bank).
+    let cbuf_entries_per_bank = if is_f3 { 1024u32 } else { 512u32 };
     let cbuf_banks = target.cbuf_banks as u32;
     let is_fp16_conv = io.input_dtype == crate::ir::graph::DType::Fp16
         && io.output_dtype == crate::ir::graph::DType::Fp16;
-    let eps = entries_per_slice(
-        io.input_width,
-        if is_fp16_conv {
-            io.input_channels * 2
-        } else {
-            io.input_channels
-        },
-    );
+    let eff_ic = if is_fp16_conv {
+        io.input_channels * 2
+    } else {
+        io.input_channels
+    };
+    let eps = if is_f3 {
+        crate::backend::regcmd::cna_entries_per_slice(io.input_width, eff_ic)
+    } else {
+        entries_per_slice(io.input_width, eff_ic)
+    };
     let ic_pad = align_up(io.input_channels as usize, 16) as u32;
     let oc_pad = align_up(io.output_channels as usize, if is_fp16_conv { 16 } else { 32 }) as u32;
     let kh = conv.weights_height;
@@ -360,7 +365,9 @@ pub fn split_tasks_f3(
             let usable_e = if eps * io.input_height <= total_e {
                 total_e
             } else {
-                d.saturating_sub(1).max(4) * cbuf_entries_per_bank
+                // Silicon verified on RV1126B: d<=5 can fill up to 100% of d*1024 64B entries
+                // (baseline fills 5040/5120 = 98.4% at d=5); at d=6 reserve 1 bank headroom.
+                d.min(5) * cbuf_entries_per_bank
             };
             let rows_per_tile = (usable_e / eps.max(1)).max(1);
             let n_tiles = if eps * io.input_height <= total_e {
@@ -481,7 +488,7 @@ pub fn split_tasks_f3(
         if eps * io.input_height <= total_e {
             total_e
         } else {
-            total_data_banks.saturating_sub(1).max(4) * cbuf_entries_per_bank
+            total_data_banks.min(5) * cbuf_entries_per_bank
         }
     } else {
         5 * cbuf_entries_per_bank

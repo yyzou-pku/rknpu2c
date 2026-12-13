@@ -232,6 +232,7 @@ fn load_single_cal_file(
     p: &Path,
     in_shape: &[usize],
     input_norm: Option<([f32; 3], [f32; 3])>,
+    rgb2bgr: bool,
 ) -> Result<Vec<Vec<f32>>> {
     let elem_per_sample: usize = in_shape.iter().product();
     let ext = p
@@ -239,6 +240,43 @@ fn load_single_cal_file(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp") {
+        if in_shape.len() != 4 {
+            bail!(
+                "Image calibration file {} requires 4D NCHW input shape, got {:?}",
+                p.display(),
+                in_shape
+            );
+        }
+        let (c, h, w) = (in_shape[1], in_shape[2], in_shape[3]);
+        let img = image::open(p)
+            .with_context(|| format!("Failed to decode image {}", p.display()))?;
+        let resized = img.resize_exact(
+            w as u32,
+            h as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        let raw = match c {
+            1 => resized.to_luma8().into_raw(),
+            3 => {
+                let mut buf = resized.to_rgb8().into_raw();
+                if rgb2bgr {
+                    for px in buf.chunks_exact_mut(3) {
+                        px.swap(0, 2);
+                    }
+                }
+                buf
+            }
+            _ => bail!(
+                "Image calibration file {} only supports 1- or 3-channel inputs, got C={c}",
+                p.display()
+            ),
+        };
+        return Ok(vec![normalize_u8_sample_to_nchw_f32(
+            &raw, in_shape, true, input_norm,
+        )]);
+    }
 
     if ext == "raw" || ext == "bin" {
         let raw = std::fs::read(p).with_context(|| format!("Failed to read {}", p.display()))?;
@@ -313,6 +351,7 @@ fn load_calibration_samples(
     cal_path: Option<&Path>,
     in_shape: &[usize],
     input_norm: Option<([f32; 3], [f32; 3])>,
+    rgb2bgr: bool,
 ) -> Result<Vec<Vec<f32>>> {
     let elem_per_sample: usize = in_shape.iter().product();
     if let Some(p) = cal_path {
@@ -323,17 +362,20 @@ fn load_calibration_samples(
                 .filter(|path| {
                     matches!(
                         path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
-                        Some("npy" | "raw" | "bin")
+                        Some("npy" | "raw" | "bin" | "png" | "jpg" | "jpeg" | "bmp")
                     )
                 })
                 .collect();
             entries.sort();
             if entries.is_empty() {
-                bail!("Calibration directory {} contains no .npy/.raw/.bin files", p.display());
+                bail!(
+                    "Calibration directory {} contains no .npy/.raw/.bin/.png/.jpg/.bmp files",
+                    p.display()
+                );
             }
             let mut samples = Vec::new();
             for ep in &entries {
-                samples.extend(load_single_cal_file(ep, in_shape, input_norm)?);
+                samples.extend(load_single_cal_file(ep, in_shape, input_norm, rgb2bgr)?);
             }
             eprintln!("[calib] loaded {} samples from directory {}", samples.len(), p.display());
             return Ok(samples);
@@ -354,7 +396,7 @@ fn load_calibration_samples(
                 } else {
                     base.join(entry)
                 };
-                samples.extend(load_single_cal_file(&full, in_shape, input_norm)?);
+                samples.extend(load_single_cal_file(&full, in_shape, input_norm, rgb2bgr)?);
             }
             if samples.is_empty() {
                 bail!("Calibration list {} yielded 0 samples", p.display());
@@ -362,7 +404,7 @@ fn load_calibration_samples(
             eprintln!("[calib] loaded {} samples from list {}", samples.len(), p.display());
             return Ok(samples);
         }
-        let samples = load_single_cal_file(p, in_shape, input_norm)?;
+        let samples = load_single_cal_file(p, in_shape, input_norm, rgb2bgr)?;
         if samples.len() > 1 {
             eprintln!("[calib] loaded {} samples from {}", samples.len(), p.display());
         }
@@ -2594,6 +2636,7 @@ pub fn quantize_float_onnx(
         equalize,
         ibc,
         None,
+        false,
     )
 }
 
@@ -2610,9 +2653,10 @@ pub fn quantize_float_onnx_with_diag(
     equalize: bool,
     ibc: bool,
     input_norm: Option<([f32; 3], [f32; 3])>,
+    rgb2bgr: bool,
 ) -> Result<(proto::ModelProto, CalibResult)> {
     prepare_static_onnx(&mut model, override_shape)?;
-    let samples = load_calibration_samples(cal_npy, in_shape, input_norm)?;
+    let samples = load_calibration_samples(cal_npy, in_shape, input_norm, rgb2bgr)?;
     let mut calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
     if equalize {
         let (cle_n, sq_n) =
@@ -2934,7 +2978,13 @@ mod tests {
         std::fs::write(dir.join("list.txt"), "# comment\na.npy\nb.npy\n").unwrap();
 
         let norm = Some(([127.5, 127.5, 127.5], [127.5, 127.5, 127.5]));
-        let samples = load_calibration_samples(Some(&dir.join("list.txt")), &[1, 3, 2, 2], norm).unwrap();
+        let samples = load_calibration_samples(Some(&dir.join("list.txt")), &[1, 3, 2, 2], norm, false).unwrap();
+
+        // Also verify direct PNG image decoding + --rgb2bgr channel swap
+        let img = image::RgbImage::from_fn(2, 2, |_, _| image::Rgb([10, 127, 240]));
+        let png_path = dir.join("c.png");
+        img.save(&png_path).unwrap();
+        let png_bgr = load_calibration_samples(Some(&png_path), &[1, 3, 2, 2], norm, true).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(samples.len(), 2);
@@ -2944,5 +2994,11 @@ mod tests {
         assert!((samples[0][4] - (-0.5 / 127.5)).abs() < 1e-4);
         assert!((samples[0][8] - 1.0).abs() < 1e-4);
         assert!((samples[1][0] - 1.0).abs() < 1e-4);
+
+        // PNG RGB=[10,127,240] -> rgb2bgr=true -> BGR=[240,127,10]
+        assert_eq!(png_bgr.len(), 1);
+        assert!((png_bgr[0][0] - ((240.0 - 127.5) / 127.5)).abs() < 1e-4);
+        assert!((png_bgr[0][4] - ((127.0 - 127.5) / 127.5)).abs() < 1e-4);
+        assert!((png_bgr[0][8] - ((10.0 - 127.5) / 127.5)).abs() < 1e-4);
     }
 }

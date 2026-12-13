@@ -318,7 +318,8 @@ pub fn emit_rknn_v1004(
     }
 
     let mut io_list: Vec<RknnIoFfi> = Vec::new();
-    let push_io = |io_list: &mut Vec<RknnIoFfi>, idx: usize, is_in: bool| {
+    let mut io_names: Vec<String> = Vec::new();
+    let push_io = |io_list: &mut Vec<RknnIoFfi>, io_names: &mut Vec<String>, idx: usize, is_in: bool| {
         let s = &prog.eng.surfaces[idx];
         let dims = s.dims_nhwc;
         let (scale, zp) = tensor_scale_zp(&s.quant);
@@ -352,34 +353,37 @@ pub fn emit_rknn_v1004(
             scratch_off,
             byte_size,
         });
+        let raw_name = prog.graph.tensors[idx].name.as_str();
+        let clean_name = raw_name
+            .strip_suffix("_DequantizeLinear_Output")
+            .or_else(|| raw_name.strip_suffix("_QuantizeLinear_Output"))
+            .unwrap_or(raw_name);
+        io_names.push(clean_name.to_string());
     };
     if !prog.graph.inputs.is_empty() {
         for &in_tid in &prog.graph.inputs {
             if is_consumed[in_tid.0] && !is_produced[in_tid.0] {
-                push_io(&mut io_list, in_tid.0, true);
+                push_io(&mut io_list, &mut io_names, in_tid.0, true);
             }
         }
     } else {
         for idx in 0..prog.graph.tensors.len() {
             if is_consumed[idx] && !is_produced[idx] {
-                push_io(&mut io_list, idx, true);
+                push_io(&mut io_list, &mut io_names, idx, true);
             }
         }
     }
     if !prog.graph.outputs.is_empty() {
         for &out_tid in &prog.graph.outputs {
-            push_io(&mut io_list, out_tid.0, false);
+            push_io(&mut io_list, &mut io_names, out_tid.0, false);
         }
     } else {
         for idx in 0..prog.graph.tensors.len() {
             if is_produced[idx] && !is_consumed[idx] {
-                push_io(&mut io_list, idx, false);
+                push_io(&mut io_list, &mut io_names, idx, false);
             }
         }
     }
-
-    let in_name = prog.graph.tensor(prog.graph.inputs[0]).name.as_str();
-    let out_name = prog.graph.tensor(prog.graph.outputs[0]).name.as_str();
 
     write_rknn_v1004(
         out_rknn,
@@ -390,10 +394,9 @@ pub fn emit_rknn_v1004(
         wt_slice,
         prog.internal_size,
         &io_list,
+        &io_names,
         &op_metas,
         fp16_io,
-        in_name,
-        out_name,
     )?;
     Ok(())
 }

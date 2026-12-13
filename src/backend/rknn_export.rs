@@ -216,10 +216,9 @@ pub fn write_rknn_v1004(
     weight_bytes: &[u8],
     internal_size: u32,
     io_list: &[RknnIoFfi],
+    io_names: &[String],
     ops: &[RknnOpMeta],
     fp16_io: bool,
-    in_name: &str,
-    out_name: &str,
 ) -> std::io::Result<()> {
     let mut fb = FbBuilder::new(65536 + ops.len() * 512);
 
@@ -236,12 +235,9 @@ pub fn write_rknn_v1004(
 
     let mut tensor_refs = Vec::with_capacity(io_list.len());
     for (k, io) in io_list.iter().enumerate() {
-        let tname = if fp16_io {
-            if io.is_input != 0 {
-                in_name.to_string()
-            } else {
-                out_name.to_string()
-            }
+        let explicit = io_names.get(k).map(|s| s.as_str()).unwrap_or("");
+        let tname = if !explicit.is_empty() {
+            explicit.to_string()
         } else if io.is_input != 0 {
             if n_in == 1 {
                 "images".to_string()

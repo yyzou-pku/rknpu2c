@@ -212,39 +212,65 @@ impl SchedulePass for ArenaLayoutPass {
                 mark(out.0, end_step);
             }
 
-            let mut order: Vec<usize> = (0..n_bufs)
+            let active_bufs: Vec<usize> = (0..n_bufs)
                 .filter(|&bid| first_use[bid] != usize::MAX)
                 .collect();
-            order.sort_by(|&a, &b| {
+
+            // Evaluate both Greedy-by-Size (TFLite/TVM style, minimizes fragmentation) and
+            // Greedy-by-Birth-Time, and pick whichever yields the lower peak scratch arena.
+            let pack = |order: &[usize]| -> (Vec<(usize, u32)>, u32) {
+                let mut placed: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(order.len());
+                let mut offsets: Vec<(usize, u32)> = Vec::with_capacity(order.len());
+                let mut peak: u32 = 0;
+                for &bid in order {
+                    let start_t = first_use[bid];
+                    let end_t = last_use[bid];
+                    let sz = align_up(prog.scratch_bufs[bid].size, ALIGN_ARENA) as u32;
+                    let mut busy: Vec<(u32, u32)> = placed
+                        .iter()
+                        .filter(|&&(_, _, fu, lu)| fu <= end_t && lu >= start_t)
+                        .map(|&(off, s, _, _)| (off, off + s))
+                        .collect();
+                    busy.sort_by_key(|&(s, _)| s);
+                    let mut cand: u32 = 0;
+                    for (bs, be) in busy {
+                        if cand + sz <= bs {
+                            break;
+                        }
+                        if be > cand {
+                            cand = be;
+                        }
+                    }
+                    offsets.push((bid, cand));
+                    placed.push((cand, sz, start_t, end_t));
+                    peak = peak.max(cand + sz);
+                }
+                (offsets, peak)
+            };
+
+            let mut by_size = active_bufs.clone();
+            by_size.sort_by(|&a, &b| {
+                prog.scratch_bufs[b]
+                    .size
+                    .cmp(&prog.scratch_bufs[a].size)
+                    .then_with(|| first_use[a].cmp(&first_use[b]))
+            });
+            let mut by_birth = active_bufs;
+            by_birth.sort_by(|&a, &b| {
                 first_use[a]
                     .cmp(&first_use[b])
                     .then_with(|| prog.scratch_bufs[b].size.cmp(&prog.scratch_bufs[a].size))
             });
 
-            let mut active_allocs: Vec<(u32, u32, usize)> = Vec::new();
-            let mut peak: u32 = 0;
-            for bid in order {
-                let start_t = first_use[bid];
-                let end_t = last_use[bid];
-                let sz = align_up(prog.scratch_bufs[bid].size, ALIGN_ARENA) as u32;
-                let mut busy: Vec<(u32, u32)> = active_allocs
-                    .iter()
-                    .filter(|&&(_, _, lu)| lu >= start_t)
-                    .map(|&(off, s, _)| (off, off + s))
-                    .collect();
-                busy.sort_by_key(|&(s, _)| s);
-                let mut cand: u32 = 0;
-                for (bs, be) in busy {
-                    if cand + sz <= bs {
-                        break;
-                    }
-                    if be > cand {
-                        cand = be;
-                    }
-                }
+            let (offs_sz, peak_sz) = pack(&by_size);
+            let (offs_bt, peak_bt) = pack(&by_birth);
+            let (best_offs, peak) = if peak_sz <= peak_bt {
+                (offs_sz, peak_sz)
+            } else {
+                (offs_bt, peak_bt)
+            };
+            for (bid, cand) in best_offs {
                 prog.scratch_bufs[bid].arena_off = Some(prog.scratch_offset + cand);
-                active_allocs.push((cand, sz, end_t));
-                peak = peak.max(cand + sz);
             }
             align_up(peak as usize, ALIGN_ARENA) as u32
         };

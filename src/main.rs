@@ -27,9 +27,13 @@ struct Cli {
     #[arg(long)]
     fp16_io: bool,
 
-    /// Optional calibration source: .npy (f32 or u8, single or batched), .raw/.bin (u8 HWC), directory, or .txt path list
+    /// Optional calibration source: .npy (f32/u8), .png/.jpg/.bmp, .raw/.bin, directory, or .txt path list
     #[arg(long)]
     cal: Option<PathBuf>,
+
+    /// Swap RGB -> BGR when decoding .png/.jpg/.bmp calibration images (for OpenCV/PaddleOCR BGR models)
+    #[arg(long)]
+    rgb2bgr: bool,
 
     /// Per-channel input mean for 3-channel uint8 hardware CNA_CVT normalization (e.g. 123.675,116.28,103.53 or 127.5)
     #[arg(long)]
@@ -135,6 +139,7 @@ fn main() -> Result<()> {
         cli.equalize,
         cli.ibc,
         input_norm,
+        cli.rgb2bgr,
     )?;
 
     if cli.dump_ir {

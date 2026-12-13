@@ -45,6 +45,7 @@ pub fn load_onnx_to_graph(
         equalize,
         ibc,
         None,
+        false,
     )
 }
 
@@ -60,6 +61,7 @@ pub fn load_onnx_to_graph_with_diag(
     equalize: bool,
     ibc: bool,
     input_norm: Option<([f32; 3], [f32; 3])>,
+    rgb2bgr: bool,
 ) -> Result<Graph> {
     let mut model = decode_model(in_path)?;
 
@@ -84,6 +86,7 @@ pub fn load_onnx_to_graph_with_diag(
             equalize,
             ibc,
             input_norm,
+            rgb2bgr,
         )?;
         model = qdq_model;
         calib_opt = Some(calib);
