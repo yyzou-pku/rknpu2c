@@ -249,6 +249,9 @@ pub struct ScheduledOp {
     pub kind: ScheduledOpKind,
     pub packed: PackedBufs,
     pub tasks: Vec<SplitTask>,
+    /// When `Some(j)` (`j == i + 1`), tasks of `ops[i]` and `ops[j]` are emitted interleaved
+    /// strip-by-strip (`ops[i].tasks[k]` -> NBUF_WRB -> `ops[j].tasks[k]`) with zero DDR traffic.
+    pub wrb_strip_partner: Option<usize>,
 }
 
 impl ScheduledOp {
@@ -258,6 +261,7 @@ impl ScheduledOp {
             kind,
             packed: PackedBufs::default(),
             tasks: Vec::new(),
+            wrb_strip_partner: None,
         }
     }
 
@@ -328,6 +332,30 @@ impl<'a> ScheduledProgram<'a> {
             .arena_off
             .expect("scratch buffer must have arena_off")
             + self.tensor_offsets[idx]
+    }
+
+    /// Returns `(op_idx, task_idx)` pairs in exact hardware execution order, interleaving
+    /// strip-fused `NBUF_WRB` producer/consumer pairs (`prod[k] -> cons[k]`).
+    pub fn emit_task_schedule(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            if let Some(j) = self.ops[i].wrb_strip_partner {
+                debug_assert_eq!(j, i + 1);
+                debug_assert_eq!(self.ops[i].tasks.len(), self.ops[j].tasks.len());
+                for k in 0..self.ops[i].tasks.len() {
+                    out.push((i, k));
+                    out.push((j, k));
+                }
+                i += 2;
+            } else {
+                for k in 0..self.ops[i].tasks.len() {
+                    out.push((i, k));
+                }
+                i += 1;
+            }
+        }
+        out
     }
 
     pub fn dump(&self) -> String {

@@ -2071,7 +2071,7 @@ fn emit_conv_normal(
                 | if oc <= 16 { 0x2 } else { 0 };
             r_wrb(regs, 0x2804, S_POINTER_PP_GRP0);
             r_wrb(regs, 0x2810, wrb_misc);
-            r_wrb(regs, 0x2814, ((full_oh - 1) << 16) | (ow - 1));
+            r_wrb(regs, 0x2814, ((win_orows - 1) << 16) | (ow - 1));
             r_wrb(regs, 0x2818, (start_entry << 16) | (oc - 1));
             r_wrb(regs, 0x281c, (out_eps << 16) | ow);
             r_wrb(regs, 0x2820, (wo.bank_num << 11) | (end_bank << 3));

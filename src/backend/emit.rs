@@ -52,76 +52,93 @@ pub fn emit_rknn_v1004(
 
     let mut g = 0usize;
     let mut op_metas: Vec<RknnOpMeta> = Vec::with_capacity(num_ops);
-    for (op_i, op) in prog.ops.iter().enumerate() {
+    let mut op_i = 0usize;
+    while op_i < num_ops {
+        let op = &prog.ops[op_i];
         if op.tasks.is_empty() {
+            op_i += 1;
             continue;
         }
+        let strip_partner = op.wrb_strip_partner;
+        let meta_op_i = strip_partner.unwrap_or(op_i);
+        let meta_op = &prog.ops[meta_op_i];
         let emitted_op_idx = op_metas.len();
-        let op_type = match &op.kind {
-            ScheduledOpKind::Conv(c) => {
-                let base = if c.is_deconv {
-                    "ConvTranspose"
-                } else if c.depthwise {
-                    "DWConv"
-                } else {
-                    "Conv"
-                };
-                let mut s = match c.act {
-                    ActKind::None => base.to_string(),
-                    ActKind::Relu => format!("{base}+ReLU"),
-                    ActKind::Silu => format!("{base}+SiLU"),
-                    ActKind::Gelu => format!("{base}+GELU"),
-                    ActKind::HardSigmoid { .. } => format!("{base}+HardSigmoid"),
-                    ActKind::HardSigmoidPlusOne { .. } => format!("{base}+HardSigmoid1p"),
-                    ActKind::HardSwish => format!("{base}+HardSwish"),
-                    ActKind::Sigmoid => format!("{base}+Sigmoid"),
-                    ActKind::Clip { .. } => format!("{base}+Clip"),
-                    ActKind::LeakyRelu { .. } => format!("{base}+LeakyRelu"),
-                    ActKind::Exp => format!("{base}+Exp"),
-                    ActKind::Recip { .. } => format!("{base}+Recip"),
-                    ActKind::Rsqrt { .. } => format!("{base}+Rsqrt"),
-                    ActKind::SquareExcess { .. } => format!("{base}+SqExcess"),
-                    ActKind::Tanh => format!("{base}+Tanh"),
-                    ActKind::Inv => format!("{base}+Inv"),
-                    ActKind::Sqrt => format!("{base}+Sqrt"),
-                    ActKind::Log => format!("{base}+Log"),
-                };
-                if c.ew_add.is_some() {
-                    s.push_str("+Add");
+        let format_op_type = |k: &ScheduledOpKind| -> String {
+            match k {
+                ScheduledOpKind::Conv(c) => {
+                    let base = if c.is_deconv {
+                        "ConvTranspose"
+                    } else if c.depthwise {
+                        "DWConv"
+                    } else {
+                        "Conv"
+                    };
+                    let mut s = match c.act {
+                        ActKind::None => base.to_string(),
+                        ActKind::Relu => format!("{base}+ReLU"),
+                        ActKind::Silu => format!("{base}+SiLU"),
+                        ActKind::Gelu => format!("{base}+GELU"),
+                        ActKind::HardSigmoid { .. } => format!("{base}+HardSigmoid"),
+                        ActKind::HardSigmoidPlusOne { .. } => format!("{base}+HardSigmoid1p"),
+                        ActKind::HardSwish => format!("{base}+HardSwish"),
+                        ActKind::Sigmoid => format!("{base}+Sigmoid"),
+                        ActKind::Clip { .. } => format!("{base}+Clip"),
+                        ActKind::LeakyRelu { .. } => format!("{base}+LeakyRelu"),
+                        ActKind::Exp => format!("{base}+Exp"),
+                        ActKind::Recip { .. } => format!("{base}+Recip"),
+                        ActKind::Rsqrt { .. } => format!("{base}+Rsqrt"),
+                        ActKind::SquareExcess { .. } => format!("{base}+SqExcess"),
+                        ActKind::Tanh => format!("{base}+Tanh"),
+                        ActKind::Inv => format!("{base}+Inv"),
+                        ActKind::Sqrt => format!("{base}+Sqrt"),
+                        ActKind::Log => format!("{base}+Log"),
+                    };
+                    if c.ew_add.is_some() {
+                        s.push_str("+Add");
+                    }
+                    s
                 }
-                s
+                ScheduledOpKind::Elementwise(e) => match e.op {
+                    crate::ir::engine::EwOpKind::Add => "Add".to_string(),
+                    crate::ir::engine::EwOpKind::Sub => "Sub".to_string(),
+                    crate::ir::engine::EwOpKind::Mul => "Mul".to_string(),
+                    crate::ir::engine::EwOpKind::Max => "Max".to_string(),
+                },
+                ScheduledOpKind::MaxPool(_) => "MaxPool".to_string(),
+                ScheduledOpKind::Concat(_) => "Concat".to_string(),
+                ScheduledOpKind::SpatialConcat(_) => "SpatialConcat".to_string(),
+                ScheduledOpKind::SpatialSlice(_) => "SpatialSlice".to_string(),
+                ScheduledOpKind::AtomTranspose(_) => "AtomTranspose".to_string(),
+                ScheduledOpKind::SpatialCrop2D(_) => "SpatialCrop2D".to_string(),
+                ScheduledOpKind::SpatialScatter2D(_) => "SpatialScatter2D".to_string(),
+                ScheduledOpKind::Resize => "Resize".to_string(),
+                ScheduledOpKind::LutInit { .. } => "LutInit".to_string(),
+                ScheduledOpKind::Fp16ToI8 { .. } => "FP16ToI8".to_string(),
+                ScheduledOpKind::I8ToFp16 => "I8ToFP16".to_string(),
             }
-            ScheduledOpKind::Elementwise(e) => match e.op {
-                crate::ir::engine::EwOpKind::Add => "Add".to_string(),
-                crate::ir::engine::EwOpKind::Sub => "Sub".to_string(),
-                crate::ir::engine::EwOpKind::Mul => "Mul".to_string(),
-                crate::ir::engine::EwOpKind::Max => "Max".to_string(),
-            },
-            ScheduledOpKind::MaxPool(_) => "MaxPool".to_string(),
-            ScheduledOpKind::Concat(_) => "Concat".to_string(),
-            ScheduledOpKind::SpatialConcat(_) => "SpatialConcat".to_string(),
-            ScheduledOpKind::SpatialSlice(_) => "SpatialSlice".to_string(),
-            ScheduledOpKind::AtomTranspose(_) => "AtomTranspose".to_string(),
-            ScheduledOpKind::SpatialCrop2D(_) => "SpatialCrop2D".to_string(),
-            ScheduledOpKind::SpatialScatter2D(_) => "SpatialScatter2D".to_string(),
-            ScheduledOpKind::Resize => "Resize".to_string(),
-            ScheduledOpKind::LutInit { .. } => "LutInit".to_string(),
-            ScheduledOpKind::Fp16ToI8 { .. } => "FP16ToI8".to_string(),
-            ScheduledOpKind::I8ToFp16 => "I8ToFP16".to_string(),
         };
-        let op_name = match &op.kind {
+        let op_type = if let Some(j) = strip_partner {
+            format!(
+                "{}->WRB->{}",
+                format_op_type(&op.kind),
+                format_op_type(&prog.ops[j].kind)
+            )
+        } else {
+            format_op_type(&op.kind)
+        };
+        let op_name = match &meta_op.kind {
             ScheduledOpKind::LutInit { lut_id, .. } => format!("lut_init_{}", lut_id.0),
             _ => prog
                 .graph
                 .tensors
-                .get(op.io.output_index)
+                .get(meta_op.io.output_index)
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| format!("op_{emitted_op_idx}")),
         };
-        let out_tensor = match &op.kind {
+        let out_tensor = match &meta_op.kind {
             ScheduledOpKind::LutInit { .. } => None,
-            _ => prog.eng.surfaces.get(op.io.output_index).and_then(|s| {
-                let abs_off = prog.tensor_addr(op.io.output_index);
+            _ => prog.eng.surfaces.get(meta_op.io.output_index).and_then(|s| {
+                let abs_off = prog.tensor_addr(meta_op.io.output_index);
                 if abs_off < prog.scratch_offset {
                     return None;
                 }
@@ -143,83 +160,103 @@ pub fn emit_rknn_v1004(
                 })
             }),
         };
+        let meta_task_count = if let Some(j) = strip_partner {
+            (op.tasks.len() + prog.ops[j].tasks.len()) as u32
+        } else {
+            op.tasks.len() as u32
+        };
         op_metas.push(RknnOpMeta {
             op_type,
             name: op_name,
-            task_count: op.tasks.len() as u32,
+            task_count: meta_task_count,
             out_tensor,
         });
-        let ctx = EmitCtx {
-            luts: &prog.eng.luts,
-            fp16_io,
-            is_last_op: op_i + 1 == num_ops,
-        };
-        let input_b_addr = match &op.kind {
-            ScheduledOpKind::Elementwise(ew) => {
-                if ew.input_b_is_const {
-                    op.packed.weight_arena_off
-                } else {
-                    prog.tensor_addr(ew.input_b_index)
-                }
+
+        let step_tasks: Vec<(usize, usize)> = if let Some(j) = strip_partner {
+            let mut v = Vec::with_capacity(op.tasks.len() * 2);
+            for k in 0..op.tasks.len() {
+                v.push((op_i, k));
+                v.push((j, k));
             }
-            ScheduledOpKind::Conv(c) => c.ew_add.map_or(0, |(b_idx, _, _)| prog.tensor_addr(b_idx)),
-            _ => 0,
-        };
-        let weight_addr = match &op.kind {
-            ScheduledOpKind::Conv(c) => {
-                if let Some((wt_idx, wt_off)) = c.dynamic_weight {
-                    prog.tensor_addr(wt_idx) + wt_off
-                } else {
-                    op.packed.weight_arena_off
-                }
-            }
-            _ => op.packed.weight_arena_off,
-        };
-        let addrs = RegCmdAddrs {
-            input_addr: prog.tensor_addr(op.io.input_index),
-            input_b_addr,
-            output_addr: prog.tensor_addr(op.io.output_index),
-            weight_addr,
-            bias_addr: op.packed.bias_arena_off,
-        };
-        let en_mask: u32 = match &op.kind {
-            ScheduledOpKind::MaxPool(_)
-            | ScheduledOpKind::SpatialCrop2D(_)
-            | ScheduledOpKind::SpatialScatter2D(_) => GLOBAL_OP_PPU_RDMA,
-            ScheduledOpKind::Conv(c) if c.wrb_out.is_some() => {
-                GLOBAL_OP_CONV_ALL | GLOBAL_OP_NBUF_WRB
-            }
-            ScheduledOpKind::Conv(_) => GLOBAL_OP_CONV_ALL,
-            _ => GLOBAL_OP_DPU_RDMA,
-        };
-        let imask: u32 = if matches!(
-            op.kind,
-            ScheduledOpKind::MaxPool(_)
-                | ScheduledOpKind::SpatialCrop2D(_)
-                | ScheduledOpKind::SpatialScatter2D(_)
-        ) {
-            IRQ_MASK_PPU
+            v
         } else {
-            IRQ_MASK_DPU
+            (0..op.tasks.len()).map(|k| (op_i, k)).collect()
         };
 
-        for task in &op.tasks {
-            let task_addrs = if let ScheduledOpKind::Concat(c) = &op.kind {
+        for (cur_op_i, task_k) in step_tasks {
+            let cur_op = &prog.ops[cur_op_i];
+            let task = &cur_op.tasks[task_k];
+            let ctx = EmitCtx {
+                luts: &prog.eng.luts,
+                fp16_io,
+                is_last_op: cur_op_i + 1 == num_ops,
+            };
+            let input_b_addr = match &cur_op.kind {
+                ScheduledOpKind::Elementwise(ew) => {
+                    if ew.input_b_is_const {
+                        cur_op.packed.weight_arena_off
+                    } else {
+                        prog.tensor_addr(ew.input_b_index)
+                    }
+                }
+                ScheduledOpKind::Conv(c) => {
+                    c.ew_add.map_or(0, |(b_idx, _, _)| prog.tensor_addr(b_idx))
+                }
+                _ => 0,
+            };
+            let weight_addr = match &cur_op.kind {
+                ScheduledOpKind::Conv(c) => {
+                    if let Some((wt_idx, wt_off)) = c.dynamic_weight {
+                        prog.tensor_addr(wt_idx) + wt_off
+                    } else {
+                        cur_op.packed.weight_arena_off
+                    }
+                }
+                _ => cur_op.packed.weight_arena_off,
+            };
+            let addrs = RegCmdAddrs {
+                input_addr: prog.tensor_addr(cur_op.io.input_index),
+                input_b_addr,
+                output_addr: prog.tensor_addr(cur_op.io.output_index),
+                weight_addr,
+                bias_addr: cur_op.packed.bias_arena_off,
+            };
+            let en_mask: u32 = match &cur_op.kind {
+                ScheduledOpKind::MaxPool(_)
+                | ScheduledOpKind::SpatialCrop2D(_)
+                | ScheduledOpKind::SpatialScatter2D(_) => GLOBAL_OP_PPU_RDMA,
+                ScheduledOpKind::Conv(c) if c.wrb_out.is_some() => {
+                    GLOBAL_OP_CONV_ALL | GLOBAL_OP_NBUF_WRB
+                }
+                ScheduledOpKind::Conv(_) => GLOBAL_OP_CONV_ALL,
+                _ => GLOBAL_OP_DPU_RDMA,
+            };
+            let imask: u32 = if matches!(
+                cur_op.kind,
+                ScheduledOpKind::MaxPool(_)
+                    | ScheduledOpKind::SpatialCrop2D(_)
+                    | ScheduledOpKind::SpatialScatter2D(_)
+            ) {
+                IRQ_MASK_PPU
+            } else {
+                IRQ_MASK_DPU
+            };
+            let task_addrs = if let ScheduledOpKind::Concat(c) = &cur_op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(c.inputs[task.num as usize]),
                     ..addrs
                 }
-            } else if let ScheduledOpKind::SpatialConcat(sc) = &op.kind {
+            } else if let ScheduledOpKind::SpatialConcat(sc) = &cur_op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(sc.inputs[task.num as usize]),
                     ..addrs
                 }
-            } else if let ScheduledOpKind::AtomTranspose(at) = &op.kind {
+            } else if let ScheduledOpKind::AtomTranspose(at) = &cur_op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(at.inputs[task.num as usize]),
                     ..addrs
                 }
-            } else if let ScheduledOpKind::SpatialScatter2D(sc) = &op.kind {
+            } else if let ScheduledOpKind::SpatialScatter2D(sc) = &cur_op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(sc.inputs[task.num as usize]),
                     ..addrs
@@ -227,7 +264,7 @@ pub fn emit_rknn_v1004(
             } else {
                 addrs
             };
-            let mut regs = emit_regcmd_f3(&op.io, &op.kind, task, &task_addrs, &ctx);
+            let mut regs = emit_regcmd_f3(&cur_op.io, &cur_op.kind, task, &task_addrs, &ctx);
             let raw_u64 = regs.len();
             let packed = prog.task_packed[g] as usize;
             regs.resize(packed, 0);
@@ -279,6 +316,7 @@ pub fn emit_rknn_v1004(
             td[32..40].copy_from_slice(&(prog.task_offs[g] as u64).to_le_bytes());
             g += 1;
         }
+        op_i = if strip_partner.is_some() { op_i + 2 } else { op_i + 1 };
     }
 
     // Assemble contiguous Misc and Weights buffers

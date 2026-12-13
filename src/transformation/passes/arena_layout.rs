@@ -29,24 +29,21 @@ impl SchedulePass for ArenaLayoutPass {
             weight_addr: 0,
             bias_addr: 0,
         };
-        for (op_i, op) in prog.ops.iter().enumerate() {
-            if op.tasks.is_empty() {
-                continue;
-            }
+        for (op_i, task_k) in prog.emit_task_schedule() {
+            let op = &prog.ops[op_i];
+            let task = &op.tasks[task_k];
             let ctx = EmitCtx {
                 luts: &prog.eng.luts,
                 fp16_io: self.fp16_io,
                 is_last_op: op_i + 1 == num_ops,
             };
-            for task in &op.tasks {
-                let raw_u64 =
-                    emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx).len() as u32;
-                let need = raw_u64 + 3;
-                let packed = ((need + 1) / 2) * 2;
-                prog.task_offs.push(total_u64 * 8);
-                prog.task_packed.push(packed);
-                total_u64 += packed;
-            }
+            let raw_u64 =
+                emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx).len() as u32;
+            let need = raw_u64 + 3;
+            let packed = ((need + 1) / 2) * 2;
+            prog.task_offs.push(total_u64 * 8);
+            prog.task_packed.push(packed);
+            total_u64 += packed;
         }
         prog.regcmd_size = align_up((total_u64 as usize) * 8, ALIGN_ARENA) as u32;
 
