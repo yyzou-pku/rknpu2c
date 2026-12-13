@@ -119,7 +119,12 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
 // ---------------------------------------------------------------------------
 // Step 2: Calibration sample loader (.npy v1/v2/v3 or deterministic random)
 // ---------------------------------------------------------------------------
-fn load_npy_f32(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
+enum NpyData {
+    F32(Vec<f32>),
+    U8(Vec<u8>),
+}
+
+fn load_npy_any(path: &Path) -> Result<(Vec<usize>, NpyData)> {
     let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
         bail!("{} is not a valid .npy file", path.display());
@@ -136,8 +141,10 @@ fn load_npy_f32(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
     let data_start = hdr_start + hdr_len;
     let hdr = std::str::from_utf8(&bytes[hdr_start..data_start])
         .context("Invalid UTF-8 in .npy header")?;
-    if !hdr.contains("<f4") && !hdr.contains("=f4") {
-        bail!("Calibration .npy must have float32 ('<f4') dtype; got header: {hdr}");
+    let is_f32 = hdr.contains("<f4") || hdr.contains("=f4");
+    let is_u8 = hdr.contains("|u1") || hdr.contains("<u1") || hdr.contains("=u1") || hdr.contains("'u1'");
+    if !is_f32 && !is_u8 {
+        bail!("Calibration .npy must have float32 ('<f4') or uint8 ('|u1') dtype; got header: {hdr}");
     }
     let shape_pos = hdr
         .find("'shape'")
@@ -154,52 +161,232 @@ fn load_npy_f32(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
 
     let raw = &bytes[data_start..];
     let expected: usize = shape.iter().product();
-    if raw.len() < expected * 4 {
-        bail!(
-            ".npy data truncated: expected {} f32 elements, got {} bytes",
-            expected,
-            raw.len()
-        );
+    if is_f32 {
+        if raw.len() < expected * 4 {
+            bail!(
+                ".npy data truncated: expected {} f32 elements, got {} bytes",
+                expected,
+                raw.len()
+            );
+        }
+        let data: Vec<f32> = raw[..expected * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok((shape, NpyData::F32(data)))
+    } else {
+        if raw.len() < expected {
+            bail!(
+                ".npy data truncated: expected {} u8 elements, got {} bytes",
+                expected,
+                raw.len()
+            );
+        }
+        Ok((shape, NpyData::U8(raw[..expected].to_vec())))
     }
-    let data: Vec<f32> = raw[..expected * 4]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    Ok((shape, data))
 }
 
-fn load_calibration_samples(cal_npy: Option<&Path>, in_shape: &[usize]) -> Result<Vec<Vec<f32>>> {
+#[cfg(test)]
+fn load_npy_f32(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
+    let (shape, data) = load_npy_any(path)?;
+    match data {
+        NpyData::F32(v) => Ok((shape, v)),
+        NpyData::U8(_) => bail!("Expected f32 .npy, got u8"),
+    }
+}
+
+fn normalize_u8_sample_to_nchw_f32(
+    u8_data: &[u8],
+    in_shape: &[usize],
+    is_hwc: bool,
+    input_norm: Option<([f32; 3], [f32; 3])>,
+) -> Vec<f32> {
+    let (c, h, w) = if in_shape.len() == 4 {
+        (in_shape[1], in_shape[2], in_shape[3])
+    } else {
+        (1, 1, u8_data.len())
+    };
+    let hw = h * w;
+    let mut out = vec![0.0f32; c * hw];
+    for ch in 0..c {
+        let (mean, inv_std) = match input_norm {
+            Some((m, s)) if ch < 3 => (m[ch], 1.0 / s[ch].max(1e-12)),
+            _ => (0.0, 1.0 / 255.0),
+        };
+        if is_hwc {
+            for idx in 0..hw {
+                let u = u8_data[idx * c + ch] as f32;
+                out[ch * hw + idx] = (u - mean) * inv_std;
+            }
+        } else {
+            for idx in 0..hw {
+                let u = u8_data[ch * hw + idx] as f32;
+                out[ch * hw + idx] = (u - mean) * inv_std;
+            }
+        }
+    }
+    out
+}
+
+fn load_single_cal_file(
+    p: &Path,
+    in_shape: &[usize],
+    input_norm: Option<([f32; 3], [f32; 3])>,
+) -> Result<Vec<Vec<f32>>> {
     let elem_per_sample: usize = in_shape.iter().product();
-    if let Some(p) = cal_npy {
-        let (shape, data) = load_npy_f32(p)?;
-        if shape.len() == 4 && shape[0] > 1 {
-            let n = shape[0];
-            let single = data.len() / n;
-            return Ok((0..n)
-                .map(|i| data[i * single..(i + 1) * single].to_vec())
-                .collect());
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "raw" || ext == "bin" {
+        let raw = std::fs::read(p).with_context(|| format!("Failed to read {}", p.display()))?;
+        if raw.len() != elem_per_sample {
+            bail!(
+                "Raw calibration file {} has {} bytes, expected {} for shape {:?}",
+                p.display(),
+                raw.len(),
+                elem_per_sample,
+                in_shape
+            );
         }
-        if data.len() == elem_per_sample {
-            return Ok(vec![data]);
-        }
-        bail!(
-            "Calibration .npy shape {:?} does not match input shape {:?}",
-            shape,
-            in_shape
-        );
+        return Ok(vec![normalize_u8_sample_to_nchw_f32(
+            &raw, in_shape, true, input_norm,
+        )]);
     }
 
-    // Deterministic Xorshift64 PRNG in [0.0, 1.0), 4 samples (matching previous default)
+    let (shape, data) = load_npy_any(p)?;
+    match data {
+        NpyData::F32(v) => {
+            if shape.len() == 4 && shape[0] > 1 && v.len() == shape[0] * elem_per_sample {
+                let n = shape[0];
+                return Ok((0..n)
+                    .map(|i| v[i * elem_per_sample..(i + 1) * elem_per_sample].to_vec())
+                    .collect());
+            }
+            if v.len() == elem_per_sample {
+                return Ok(vec![v]);
+            }
+            bail!(
+                "Calibration .npy {} shape {:?} does not match input shape {:?}",
+                p.display(),
+                shape,
+                in_shape
+            );
+        }
+        NpyData::U8(v) => {
+            let (c, h, w) = if in_shape.len() == 4 {
+                (in_shape[1], in_shape[2], in_shape[3])
+            } else {
+                (1, 1, elem_per_sample)
+            };
+            let is_hwc = (shape.len() == 3 && shape == [h, w, c])
+                || (shape.len() == 4 && shape[1..] == [h, w, c]);
+            let is_nchw = (shape.len() == 3 && shape == [c, h, w])
+                || (shape.len() == 4 && shape[1..] == [c, h, w]);
+            if !is_hwc && !is_nchw {
+                bail!(
+                    "UInt8 calibration .npy {} shape {:?} does not match NCHW {:?} or NHWC [N,{},{},{}]",
+                    p.display(),
+                    shape,
+                    in_shape,
+                    h,
+                    w,
+                    c
+                );
+            }
+            let n = if shape.len() == 4 { shape[0] } else { 1 };
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let slice = &v[i * elem_per_sample..(i + 1) * elem_per_sample];
+                out.push(normalize_u8_sample_to_nchw_f32(
+                    slice, in_shape, is_hwc, input_norm,
+                ));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn load_calibration_samples(
+    cal_path: Option<&Path>,
+    in_shape: &[usize],
+    input_norm: Option<([f32; 3], [f32; 3])>,
+) -> Result<Vec<Vec<f32>>> {
+    let elem_per_sample: usize = in_shape.iter().product();
+    if let Some(p) = cal_path {
+        if p.is_dir() {
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(p)
+                .with_context(|| format!("Failed to read calibration dir {}", p.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|path| {
+                    matches!(
+                        path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                        Some("npy" | "raw" | "bin")
+                    )
+                })
+                .collect();
+            entries.sort();
+            if entries.is_empty() {
+                bail!("Calibration directory {} contains no .npy/.raw/.bin files", p.display());
+            }
+            let mut samples = Vec::new();
+            for ep in &entries {
+                samples.extend(load_single_cal_file(ep, in_shape, input_norm)?);
+            }
+            eprintln!("[calib] loaded {} samples from directory {}", samples.len(), p.display());
+            return Ok(samples);
+        }
+        if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("txt")).unwrap_or(false) {
+            let txt = std::fs::read_to_string(p)
+                .with_context(|| format!("Failed to read calibration list {}", p.display()))?;
+            let base = p.parent().unwrap_or_else(|| Path::new("."));
+            let mut samples = Vec::new();
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let entry = Path::new(trimmed);
+                let full = if entry.is_absolute() {
+                    entry.to_path_buf()
+                } else {
+                    base.join(entry)
+                };
+                samples.extend(load_single_cal_file(&full, in_shape, input_norm)?);
+            }
+            if samples.is_empty() {
+                bail!("Calibration list {} yielded 0 samples", p.display());
+            }
+            eprintln!("[calib] loaded {} samples from list {}", samples.len(), p.display());
+            return Ok(samples);
+        }
+        let samples = load_single_cal_file(p, in_shape, input_norm)?;
+        if samples.len() > 1 {
+            eprintln!("[calib] loaded {} samples from {}", samples.len(), p.display());
+        }
+        return Ok(samples);
+    }
+
+    // Deterministic Xorshift64 PRNG, 4 samples (matching previous default).
+    // When `input_norm` is active, sample uniform uint8 [0..255] and normalize per channel.
     let mut state: u64 = 0x1234_5678_9abc_def0;
     let mut samples = Vec::with_capacity(4);
+    let hw = if in_shape.len() == 4 { in_shape[2] * in_shape[3] } else { elem_per_sample };
     for _ in 0..4 {
         let mut buf = Vec::with_capacity(elem_per_sample);
-        for _ in 0..elem_per_sample {
+        for idx in 0..elem_per_sample {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
-            buf.push(u);
+            if let Some((mean, std)) = input_norm {
+                let ch = (idx / hw.max(1)).min(2);
+                buf.push((u * 255.0 - mean[ch]) / std[ch].max(1e-12));
+            } else {
+                buf.push(u);
+            }
         }
         samples.push(buf);
     }
@@ -2406,6 +2593,7 @@ pub fn quantize_float_onnx(
         None,
         equalize,
         ibc,
+        None,
     )
 }
 
@@ -2421,9 +2609,10 @@ pub fn quantize_float_onnx_with_diag(
     dump_taps: Option<&Path>,
     equalize: bool,
     ibc: bool,
+    input_norm: Option<([f32; 3], [f32; 3])>,
 ) -> Result<(proto::ModelProto, CalibResult)> {
     prepare_static_onnx(&mut model, override_shape)?;
-    let samples = load_calibration_samples(cal_npy, in_shape)?;
+    let samples = load_calibration_samples(cal_npy, in_shape, input_norm)?;
     let mut calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
     if equalize {
         let (cle_n, sq_n) =
@@ -2433,6 +2622,26 @@ pub fn quantize_float_onnx_with_diag(
                 "[equalize] applied CLE ({cle_n} updates) + SmoothQuant ({sq_n} sites); re-calibrating..."
             );
             calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
+        }
+    }
+    // Pin IN[0] quantization range to exact full [0..255] normalized range when `--mean`/`--std`
+    // is active so hardware `CNA_CVT` maps every uint8 pixel cleanly into INT8 [-128, 127].
+    if let Some((mean, std)) = input_norm {
+        if let Some(in_name) = model
+            .graph
+            .as_ref()
+            .and_then(|g| g.input.first())
+            .and_then(|vi| vi.name.clone())
+        {
+            let x_min = (0..3)
+                .map(|c| (0.0 - mean[c]) / std[c].max(1e-12))
+                .fold(f32::INFINITY, f32::min);
+            let x_max = (0..3)
+                .map(|c| (255.0 - mean[c]) / std[c].max(1e-12))
+                .fold(f32::NEG_INFINITY, f32::max);
+            calib.ranges.insert(in_name.clone(), (x_min, x_max));
+            calib.observed_ranges.insert(in_name.clone(), (x_min, x_max));
+            calib.locked_tensors.insert(in_name);
         }
     }
     let run_diag = diag_quant || diag_out.is_some() || dump_taps.is_some();
@@ -2695,5 +2904,45 @@ mod tests {
             (b_deq - 0.3).abs() < 0.02,
             "Analytical IBC expected ~0.3 bias correction, got {b_deq}"
         );
+    }
+
+    #[test]
+    fn multi_image_u8_npy_and_txt_list_calibration() {
+        let dir = std::env::temp_dir().join(format!("rknpu2c_cal_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_u8_hwc_npy = |path: &Path, pix: &[u8]| {
+            let hdr_str = "{'descr': '|u1', 'fortran_order': False, 'shape': (2, 2, 3), }";
+            let pad_len = (16 - ((10 + hdr_str.len() + 1) % 16)) % 16;
+            let mut hdr = hdr_str.as_bytes().to_vec();
+            hdr.extend(std::iter::repeat(b' ').take(pad_len));
+            hdr.push(b'\n');
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"\x93NUMPY\x01\x00");
+            buf.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(pix);
+            std::fs::write(path, &buf).unwrap();
+        };
+
+        // 2x2x3 HWC pixels: ch0=0, ch1=127, ch2=255
+        let p0 = [0u8, 127, 255, 0, 127, 255, 0, 127, 255, 0, 127, 255];
+        let p1 = [255u8, 0, 127, 255, 0, 127, 255, 0, 127, 255, 0, 127];
+        write_u8_hwc_npy(&dir.join("a.npy"), &p0);
+        write_u8_hwc_npy(&dir.join("b.npy"), &p1);
+        std::fs::write(dir.join("list.txt"), "# comment\na.npy\nb.npy\n").unwrap();
+
+        let norm = Some(([127.5, 127.5, 127.5], [127.5, 127.5, 127.5]));
+        let samples = load_calibration_samples(Some(&dir.join("list.txt")), &[1, 3, 2, 2], norm).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].len(), 12);
+        // NCHW layout: ch0=[0..4] (-1.0), ch1=[4..8] (~0.0), ch2=[8..12] (+1.0)
+        assert!((samples[0][0] - (-1.0)).abs() < 1e-4);
+        assert!((samples[0][4] - (-0.5 / 127.5)).abs() < 1e-4);
+        assert!((samples[0][8] - 1.0).abs() < 1e-4);
+        assert!((samples[1][0] - 1.0).abs() < 1e-4);
     }
 }

@@ -81,6 +81,8 @@ pub struct ConvDesc {
     pub wrb_out: Option<WrbOutSpec>,
     /// Optional RV1126B NBUF_WRB on-chip input reuse spec.
     pub wrb_in: Option<WrbInSpec>,
+    /// Optional per-channel `(mean, std)` for 3-channel `uint8` hardware `CNA_CVT` (`0x1048..0x105c`).
+    pub input_norm: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Elementwise Add / Sub / Mul / Max hardware parameters.
@@ -676,6 +678,13 @@ fn lower_engine_node(
                     let (b_scale, b_zp) = tensor_scale_zp(&eng.surfaces[b_sid.0].quant);
                     (b_sid.0, b_scale, b_zp)
                 });
+                let conv_input_norm = if eng.inputs.first() == Some(&node.inputs[0])
+                    && io.input_channels == 3
+                {
+                    eng.input_norm
+                } else {
+                    None
+                };
                 return Ok(ScheduledOp::new(
                     io,
                     ScheduledOpKind::Conv(ConvDesc {
@@ -696,6 +705,7 @@ fn lower_engine_node(
                         dynamic_weight: dyn_wt,
                         wrb_out: None,
                         wrb_in: None,
+                        input_norm: conv_input_norm,
                     }),
                 ));
             }

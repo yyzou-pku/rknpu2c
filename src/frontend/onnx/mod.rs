@@ -44,6 +44,7 @@ pub fn load_onnx_to_graph(
         None,
         equalize,
         ibc,
+        None,
     )
 }
 
@@ -58,6 +59,7 @@ pub fn load_onnx_to_graph_with_diag(
     dump_taps: Option<&Path>,
     equalize: bool,
     ibc: bool,
+    input_norm: Option<([f32; 3], [f32; 3])>,
 ) -> Result<Graph> {
     let mut model = decode_model(in_path)?;
 
@@ -81,6 +83,7 @@ pub fn load_onnx_to_graph_with_diag(
             dump_taps,
             equalize,
             ibc,
+            input_norm,
         )?;
         model = qdq_model;
         calib_opt = Some(calib);
@@ -88,6 +91,7 @@ pub fn load_onnx_to_graph_with_diag(
 
     let fp32_ref = calib_opt.as_ref().map(|c| &c.orig_fp32_consts);
     let mut graph = load_qdq_proto_to_graph_with_fp32(&model, fp32_ref)?;
+    graph.input_norm = input_norm;
     if let Some(calib) = calib_opt {
         for t in &mut graph.tensors {
             if let Some(&(lo, hi)) = calib.ranges.get(&t.name) {

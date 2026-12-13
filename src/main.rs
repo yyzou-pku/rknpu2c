@@ -27,9 +27,17 @@ struct Cli {
     #[arg(long)]
     fp16_io: bool,
 
-    /// Optional calibration NCHW float32 .npy file
+    /// Optional calibration source: .npy (f32 or u8, single or batched), .raw/.bin (u8 HWC), directory, or .txt path list
     #[arg(long)]
     cal: Option<PathBuf>,
+
+    /// Per-channel input mean for 3-channel uint8 hardware CNA_CVT normalization (e.g. 123.675,116.28,103.53 or 127.5)
+    #[arg(long)]
+    mean: Option<String>,
+
+    /// Per-channel input std for 3-channel uint8 hardware CNA_CVT normalization (e.g. 58.395,57.12,57.375 or 127.5)
+    #[arg(long)]
+    std: Option<String>,
 
     /// Activation calibration method for float ONNX inputs (percentile, kl, minmax)
     #[arg(long, value_enum, default_value_t = CalibMethod::Percentile)]
@@ -80,6 +88,18 @@ struct Cli {
     hybrid_ratio: f32,
 }
 
+fn parse_norm3(s: &str, flag: &str) -> Result<[f32; 3]> {
+    let vals: Vec<f32> = s
+        .split(',')
+        .map(|d| d.trim().parse::<f32>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    match vals.as_slice() {
+        [v] => Ok([*v, *v, *v]),
+        [v0, v1, v2] => Ok([*v0, *v1, *v2]),
+        _ => anyhow::bail!("{flag} expects 1 or 3 comma-separated floats, got {}", vals.len()),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let target = TargetSpec::from_name(&cli.soc)?;
@@ -94,6 +114,15 @@ fn main() -> Result<()> {
         })
         .transpose()?;
 
+    let input_norm = match (cli.mean.as_deref(), cli.std.as_deref()) {
+        (None, None) => None,
+        (m, s) => {
+            let mean = m.map(|x| parse_norm3(x, "--mean")).transpose()?.unwrap_or([0.0; 3]);
+            let std = s.map(|x| parse_norm3(x, "--std")).transpose()?.unwrap_or([1.0; 3]);
+            Some((mean, std))
+        }
+    };
+
     let mut graph = load_onnx_to_graph_with_diag(
         &cli.input,
         cli.cal.as_deref(),
@@ -105,6 +134,7 @@ fn main() -> Result<()> {
         cli.dump_taps.as_deref(),
         cli.equalize,
         cli.ibc,
+        input_norm,
     )?;
 
     if cli.dump_ir {

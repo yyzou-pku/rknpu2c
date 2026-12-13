@@ -85,6 +85,7 @@ pub fn lower_graph_to_engine(
     fp16_io: bool,
 ) -> Result<EngineGraph> {
     let mut eg = EngineGraph::default();
+    eg.input_norm = graph.input_norm;
     let mut tid_to_sid: HashMap<TensorId, SurfaceId> = HashMap::new();
 
     // Create initial SurfaceTensors for every GraphTensor.

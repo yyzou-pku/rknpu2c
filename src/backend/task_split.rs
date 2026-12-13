@@ -628,6 +628,7 @@ mod tests {
             dynamic_weight: None,
             wrb_out: None,
             wrb_in: None,
+            input_norm: None,
         });
         (io, kind)
     }

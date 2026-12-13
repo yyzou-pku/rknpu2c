@@ -337,11 +337,16 @@ pub fn emit_rknn_v1004(
             let c1 = dims[3].div_ceil(FEATURE_ATOMIC_SIZE);
             c1 * dims[1] * dims[2] * FEATURE_ATOMIC_SIZE
         };
+        let uses_u8_cvt = is_in
+            && prog.ops.iter().any(|op| {
+                op.io.input_index == idx
+                    && matches!(&op.kind, ScheduledOpKind::Conv(c) if c.input_norm.is_some())
+            });
         io_list.push(RknnIoFfi {
             dims,
-            scale,
-            zero_point: zp,
-            is_signed: i32::from(s.dtype.is_signed()),
+            scale: if uses_u8_cvt { 1.0 } else { scale },
+            zero_point: if uses_u8_cvt { 0 } else { zp },
+            is_signed: if uses_u8_cvt { 0 } else { i32::from(s.dtype.is_signed()) },
             is_input: i32::from(is_in),
             is_tight_rgb: i32::from(is_tight_rgb),
             scratch_off,

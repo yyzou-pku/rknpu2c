@@ -337,6 +337,8 @@ pub struct EngineGraph {
     pub tile_groups: Vec<TileGroup>,
     pub inputs: Vec<SurfaceId>,
     pub outputs: Vec<SurfaceId>,
+    /// Optional per-channel `(mean, std)` propagated from `Graph::input_norm` for `CNA_CVT`.
+    pub input_norm: Option<([f32; 3], [f32; 3])>,
 }
 
 impl EngineGraph {

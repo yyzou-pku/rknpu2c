@@ -1397,6 +1397,54 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
 }
 
+/// Encode RV1126B hardware `CNA_CVT` registers (`0x1048..0x105c`) for 3-channel `uint8`
+/// RGB/BGR input normalization: `q_i8[c] = ((u8[c] * scale[c]) >> trunc[c]) + offset[c]`
+/// matching `(u8[c] - mean[c]) / (std[c] * input_scale) + input_zp` (`data_sign = 0`, unsigned).
+pub(crate) fn encode_cna_cvt(
+    mean: [f32; 3],
+    std: [f32; 3],
+    input_scale: f32,
+    input_zp: i32,
+) -> (u32, u32, u32, [i32; 3], u32) {
+    let mut trunc = [0u32; 3];
+    let mut sc = [0u16; 3];
+    let mut off = [0i32; 3];
+    let in_sc = (input_scale as f64).max(1e-12);
+    for c in 0..3 {
+        let s = (std[c] as f64).max(1e-12);
+        let gain = 1.0 / (s * in_sc);
+        if (gain - 1.0).abs() < 1e-4 {
+            trunc[c] = 14;
+            sc[c] = 0x4000;
+        } else {
+            let mut chosen_t = 0u32;
+            let mut chosen_s = 1u16;
+            for t in (0..=15u32).rev() {
+                let v = (gain * ((1u64 << t) as f64)).round();
+                if v >= 1.0 && v <= 32767.0 {
+                    chosen_t = t;
+                    chosen_s = v as u16;
+                    break;
+                }
+            }
+            trunc[c] = chosen_t;
+            sc[c] = chosen_s;
+        }
+        let eff_gain = (sc[c] as f64) / ((1u64 << trunc[c]) as f64);
+        off[c] = ((input_zp as f64) - (mean[c] as f64) * eff_gain).round() as i32;
+    }
+    // 0x1048: [0]=cvt_bypass(0), [1]=cvt_type(0: mul-then-add), [2]=round(0), [3]=data_sign(0: u8)
+    let r1048 = ((trunc[2] & 0x3f) << 16) | ((trunc[1] & 0x3f) << 10) | ((trunc[0] & 0x3f) << 4);
+    let r104c = ((sc[1] as u32) << 16) | (sc[0] as u32);
+    let r1050 = (1u32 << 16) | (sc[2] as u32);
+    // 0x1070: packed per-channel uint8 mean padding value `[0, mean[2], mean[1], mean[0]]`
+    let m0 = (mean[0].round().clamp(0.0, 255.0) as u32) & 0xff;
+    let m1 = (mean[1].round().clamp(0.0, 255.0) as u32) & 0xff;
+    let m2 = (mean[2].round().clamp(0.0, 255.0) as u32) & 0xff;
+    let r1070 = (m2 << 16) | (m1 << 8) | m0;
+    (r1048, r104c, r1050, off, r1070)
+}
+
 fn emit_conv_normal(
     io: &TensorIoMeta,
     conv: &ConvDesc,
@@ -1782,10 +1830,27 @@ fn emit_conv_normal(
             r_cna(regs, 0x103c, (inw / 16) << 16);
             r_cna(regs, 0x1040, CNA_CBUF_ADDR_SPLIT_OR_DW);
             r_cna(regs, 0x1044, (inw << 16) | inw);
-            r_cna(regs, 0x1048, 0x000e_38e0);
-            r_cna(regs, 0x104c, 0x4000_4000);
-            r_cna(regs, 0x1050, 0x0001_4000);
-            for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            if let Some((mean, std)) = conv.input_norm {
+                let (r1048, r104c, r1050, off, r1070) =
+                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp);
+                r_cna(regs, 0x1048, r1048);
+                r_cna(regs, 0x104c, r104c);
+                r_cna(regs, 0x1050, r1050);
+                r_cna(regs, 0x1054, off[0] as u32);
+                r_cna(regs, 0x1058, off[1] as u32);
+                r_cna(regs, 0x105c, off[2] as u32);
+                r_cna(regs, 0x1060, 0);
+                r_cna(regs, 0x1064, 0xffff_ffff); // CNA_CVT_CH_MASK_0: enable hardware uint8->int8 CVT
+                r_cna(regs, 0x1068, 0);
+                r_cna(regs, 0x106c, 0);
+                r_cna(regs, 0x1070, r1070);
+                r_cna(regs, 0x1074, 0);
+            } else {
+                r_cna(regs, 0x1048, 0x000e_38e0);
+                r_cna(regs, 0x104c, 0x4000_4000);
+                r_cna(regs, 0x1050, 0x0001_4000);
+                for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            }
             r_cna(regs, 0x1078, ((fc_units - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x107c, 2);
             r_cna(regs, 0x1080, 0);
@@ -1843,10 +1908,27 @@ fn emit_conv_normal(
                 if capped { CNA_CBUF_ADDR_SPLIT_OR_DW } else { CNA_CBUF_ADDR_NORMAL },
             );
             r_cna(regs, 0x1044, (inw << 16) | fc_blocks);
-            r_cna(regs, 0x1048, 0x0007_1c70);
-            r_cna(regs, 0x104c, 0x4000_4000);
-            r_cna(regs, 0x1050, 0x0001_4000);
-            for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            if let Some((mean, std)) = conv.input_norm {
+                let (r1048, r104c, r1050, off, r1070) =
+                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp);
+                r_cna(regs, 0x1048, r1048);
+                r_cna(regs, 0x104c, r104c);
+                r_cna(regs, 0x1050, r1050);
+                r_cna(regs, 0x1054, off[0] as u32);
+                r_cna(regs, 0x1058, off[1] as u32);
+                r_cna(regs, 0x105c, off[2] as u32);
+                r_cna(regs, 0x1060, 0);
+                r_cna(regs, 0x1064, 0xffff_ffff); // CNA_CVT_CH_MASK_0: enable hardware uint8->int8 CVT
+                r_cna(regs, 0x1068, 0);
+                r_cna(regs, 0x106c, 0);
+                r_cna(regs, 0x1070, r1070);
+                r_cna(regs, 0x1074, 0);
+            } else {
+                r_cna(regs, 0x1048, 0x0007_1c70);
+                r_cna(regs, 0x104c, 0x4000_4000);
+                r_cna(regs, 0x1050, 0x0001_4000);
+                for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            }
             r_cna(regs, 0x1078, ((fc_units - 1) << 16) | (win_irows - 1));
             r_cna(regs, 0x107c, 2);
             r_cna(regs, 0x1080, pad_reg);
@@ -1924,10 +2006,27 @@ fn emit_conv_normal(
                     },
             );
             r_cna(regs, 0x1044, (inw << 16) | surf);
-            r_cna(regs, 0x1048, 0x0000_000b);
-            r_cna(regs, 0x104c, 0x0001_0001);
-            r_cna(regs, 0x1050, 0x0001_0001);
-            for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            if let Some((mean, std)) = conv.input_norm {
+                let (r1048, r104c, r1050, off, r1070) =
+                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp);
+                r_cna(regs, 0x1048, r1048);
+                r_cna(regs, 0x104c, r104c);
+                r_cna(regs, 0x1050, r1050);
+                r_cna(regs, 0x1054, off[0] as u32);
+                r_cna(regs, 0x1058, off[1] as u32);
+                r_cna(regs, 0x105c, off[2] as u32);
+                r_cna(regs, 0x1060, 0);
+                r_cna(regs, 0x1064, 0xffff_ffff); // CNA_CVT_CH_MASK_0: enable hardware uint8->int8 CVT
+                r_cna(regs, 0x1068, 0);
+                r_cna(regs, 0x106c, 0);
+                r_cna(regs, 0x1070, r1070);
+                r_cna(regs, 0x1074, 0);
+            } else {
+                r_cna(regs, 0x1048, 0x0000_000b);
+                r_cna(regs, 0x104c, 0x0001_0001);
+                r_cna(regs, 0x1050, 0x0001_0001);
+                for r in (0x1054..=0x1074).step_by(4) { r_cna(regs, r, 0); }
+            }
             r_cna(regs, 0x1078, ((inw - 1) << 16) | (stg_irows - 1));
             r_cna(regs, 0x107c, ic - 1);
             let pad_reg = ((task.pad_right & 0x3f) << 24)
@@ -2345,6 +2444,7 @@ mod tests {
             dynamic_weight: None,
             wrb_out: None,
             wrb_in: None,
+            input_norm: None,
         };
         let make_ew = |op: EwOpKind| EwDesc {
             op,
@@ -2402,5 +2502,34 @@ mod tests {
         io.input_dtype = DType::Int8;
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_err());
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::I8ToFp16).is_ok());
+    }
+
+    #[test]
+    fn encode_cna_cvt_matches_official_rknn_2_5_0() {
+        // PP-OCRv6 det: ImageNet BGR mean/std
+        let (r1048, r104c, r1050, off, r1070) = encode_cna_cvt(
+            [123.675, 116.28, 103.53],
+            [58.395, 57.12, 57.375],
+            0.018658448,
+            -14,
+        );
+        assert_eq!(r1048, 0x000f_3cf0);
+        assert_eq!(r104c, 0x781a_757b);
+        assert_eq!(r1050, 0x0001_7791);
+        assert_eq!(off, [-128, -123, -111]);
+        assert_eq!(r1070, 0x0068_747c); // [124, 116, 104]
+
+        // PP-OCRv6 rec: symmetric [-1, 1] mean/std
+        let (r1048, r104c, r1050, off, r1070) = encode_cna_cvt(
+            [127.5, 127.5, 127.5],
+            [127.5, 127.5, 127.5],
+            2.0 / 255.0,
+            0,
+        );
+        assert_eq!(r1048, 0x000e_38e0);
+        assert_eq!(r104c, 0x4000_4000);
+        assert_eq!(r1050, 0x0001_4000);
+        assert_eq!(off, [-128, -128, -128]);
+        assert_eq!(r1070, 0x0080_8080); // [128, 128, 128]
     }
 }

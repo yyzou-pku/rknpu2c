@@ -630,6 +630,8 @@ pub struct Graph {
     pub nodes: Vec<GraphNode>,
     pub inputs: Vec<TensorId>,
     pub outputs: Vec<TensorId>,
+    /// Optional per-channel `(mean, std)` for 3-channel RGB/BGR `uint8` hardware `CNA_CVT` normalization.
+    pub input_norm: Option<([f32; 3], [f32; 3])>,
 }
 
 impl Graph {
