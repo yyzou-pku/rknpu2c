@@ -73,7 +73,9 @@ impl RewritePattern for LowerMatMulPattern {
             }
         };
 
-        let mut level = Vec::with_capacity(groups);
+        // Emit a linear Conv -> (Conv + Add) chain so `FuseConvAdd` fuses every accumulation
+        // directly into the preceding `DynamicConv1x1` via DPU EW_ADD (zero standalone Add ops).
+        let mut acc_tid: Option<crate::ir::graph::TensorId> = None;
         for g in 0..groups {
             let conv_out = if groups == 1 {
                 y_tid
@@ -96,42 +98,32 @@ impl RewritePattern for LowerMatMulPattern {
                 vec![x_tid, w_tid],
                 vec![conv_out],
             );
-            level.push((conv_out, 1usize));
-        }
-
-        let mut add_idx = 0usize;
-        while level.len() > 1 {
-            let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
-            let mut i = 0;
-            while i < level.len() {
-                if i + 1 < level.len() {
-                    let (a_t, a_w) = level[i];
-                    let (b_t, b_w) = level[i + 1];
-                    let comb_w = a_w + b_w;
-                    let sum_out = if level.len() == 2 {
-                        y_tid
-                    } else {
-                        let div = ((groups as f32) / (comb_w as f32)).sqrt().clamp(1.0, 4.0);
-                        rewriter.graph.add_intermediate(
-                            format!("{}_mm_acc{add_idx}", n.name),
-                            y_sh.clone(),
-                            y_dtype,
-                            QuantParam::PerTensor {
-                                scale: (y_sc / div).max(1e-7),
-                                zp: if div > 1.0 { 0 } else { y_zp },
-                            },
-                        )
-                    };
-                    rewriter.emit(format!("{}_mm_acc{add_idx}", n.name), GraphOp::Add, vec![a_t, b_t], vec![sum_out]);
-                    add_idx += 1;
-                    next_level.push((sum_out, comb_w));
-                    i += 2;
+            if let Some(prev_acc) = acc_tid {
+                let is_last = g + 1 == groups;
+                let sum_out = if is_last {
+                    y_tid
                 } else {
-                    next_level.push(level[i]);
-                    i += 1;
-                }
+                    let div = ((groups as f32) / ((g + 1) as f32)).sqrt().clamp(1.0, 4.0);
+                    rewriter.graph.add_intermediate(
+                        format!("{}_mm_acc{}", n.name, g - 1),
+                        y_sh.clone(),
+                        y_dtype,
+                        QuantParam::PerTensor {
+                            scale: (y_sc / div).max(1e-7),
+                            zp: if div > 1.0 { 0 } else { y_zp },
+                        },
+                    )
+                };
+                rewriter.emit(
+                    format!("{}_mm_acc{}", n.name, g - 1),
+                    GraphOp::Add,
+                    vec![conv_out, prev_acc],
+                    vec![sum_out],
+                );
+                acc_tid = Some(sum_out);
+            } else {
+                acc_tid = Some(conv_out);
             }
-            level = next_level;
         }
         Ok(true)
     }

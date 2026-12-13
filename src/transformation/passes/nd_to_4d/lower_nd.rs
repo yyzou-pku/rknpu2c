@@ -644,6 +644,7 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                     &mut out_nodes,
                     &mut views,
                     &mut emitted_producer,
+                    &use_cnt,
                     &n.name,
                     in_view,
                     &orig_shapes[in_tid.0],
@@ -1522,6 +1523,7 @@ fn lower_slice(
     out_nodes: &mut Vec<GraphNode>,
     views: &mut HashMap<TensorId, NdView>,
     emitted_producer: &mut HashMap<TensorId, NodeId>,
+    use_cnt: &HashMap<TensorId, usize>,
     node_name: &str,
     in_view: NdView,
     in_orig_sh: &[usize],
@@ -1559,11 +1561,177 @@ fn lower_slice(
                 let en = (ends[0].max(0) as usize).min(qkv_cnt);
                 if ax == 0 && en == st + 1 {
                     let c_in = qkv_cnt * h_dim * d_dim;
+                    let d_pad = (d_dim + 15) & !15;
+                    let c_pad = qkv_cnt * h_dim * d_pad;
                     let x_dtype = graph.tensors[x_tid.0].dtype;
+                    let x_q = graph.tensors[x_tid.0].quant.clone();
                     let out_q = graph.tensors[out_tid.0].quant.clone();
                     let out_name = graph.tensors[out_tid.0].name.clone();
                     let in_sc = graph.tensor_scale(x_tid);
-                    // Fuse QKV projection Conv1x1 weights directly into per-head Conv1x1!
+
+                    // Fast path: pad QKV producer Conv1x1 output channels per head to 16-aligned
+                    // `d_pad` (zero weights/bias on padding channels) and emit zero-copy 16-aligned
+                    // channel-slice `Max(x, x, ch_off)` views (aliased to 0 hardware tasks in
+                    // BufferAllocPass!). Eliminates 24 per-head slice Convs per Attention layer.
+                    let is_1x1_i8_conv = |pidx: usize, want_group: Option<u32>| -> bool {
+                        let pnode = &out_nodes[pidx];
+                        let GraphOp::Conv {
+                            group,
+                            act: ActKind::None,
+                            stride: [1, 1],
+                            pads: [0, 0, 0, 0],
+                            ..
+                        } = pnode.op
+                        else {
+                            return false;
+                        };
+                        if let Some(wg) = want_group {
+                            if group != wg {
+                                return false;
+                            }
+                        }
+                        if pnode.inputs.len() < 3 {
+                            return false;
+                        }
+                        let wt = &graph.tensors[pnode.inputs[1].0];
+                        let bt = &graph.tensors[pnode.inputs[2].0];
+                        wt.dtype == DType::Int8
+                            && wt.shape.len() == 4
+                            && (wt.shape[0] == c_in || wt.shape[0] == c_pad)
+                            && wt.shape[2] == 1
+                            && wt.shape[3] == 1
+                            && wt.const_data.is_some()
+                            && bt.const_data.is_some()
+                    };
+                    let qkv_prod_idx = out_nodes
+                        .iter()
+                        .rposition(|n| !n.dead && n.outputs.contains(&x_tid));
+                    // Match either direct `Conv1x1(group=1)` or `Conv1x1(group=1) -> DWConv1x1(bias)`
+                    let qkv_chain: Option<(usize, Option<usize>)> = qkv_prod_idx.and_then(|pidx| {
+                        if is_1x1_i8_conv(pidx, Some(1)) {
+                            Some((pidx, None))
+                        } else if is_1x1_i8_conv(pidx, Some(c_in as u32))
+                            || is_1x1_i8_conv(pidx, Some(c_pad as u32))
+                        {
+                            let dw_in = out_nodes[pidx].inputs[0];
+                            let mm_idx = out_nodes
+                                .iter()
+                                .rposition(|n| !n.dead && n.outputs.contains(&dw_in))?;
+                            if is_1x1_i8_conv(mm_idx, Some(1))
+                                && use_cnt.get(&dw_in).copied().unwrap_or(0) <= 1
+                                && !graph.outputs.contains(&dw_in)
+                            {
+                                Some((pidx, Some(mm_idx)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    let can_zero_copy_qkv = x_dtype == DType::Int8
+                        && out_q == x_q
+                        && !graph.outputs.contains(&x_tid)
+                        && use_cnt.get(&x_tid).copied().unwrap_or(0) == 1
+                        && (d_pad * l_dim) % 64 == 0
+                        && qkv_chain.is_some();
+                    if can_zero_copy_qkv {
+                        let pad_conv_oc = |graph: &mut Graph, out_nodes: &mut [GraphNode], pidx: usize| {
+                            let (base_w, base_b) = (out_nodes[pidx].inputs[1], out_nodes[pidx].inputs[2]);
+                            if d_pad <= d_dim || graph.tensors[base_w.0].shape[0] != c_in {
+                                return;
+                            }
+                            let base_ic = graph.tensors[base_w.0].shape[1];
+                            let w_name = graph.tensors[base_w.0].name.clone();
+                            let b_name = graph.tensors[base_b.0].name.clone();
+                            let bw_raw = graph.tensors[base_w.0].const_data.as_deref().unwrap().to_vec();
+                            let bb_raw = graph.tensors[base_b.0].const_data.as_deref().unwrap().to_vec();
+                            let n_heads_tot = qkv_cnt * h_dim;
+                            let mut w_new = vec![0u8; c_pad * base_ic];
+                            let mut b_new = vec![0u8; c_pad * 4];
+                            for h_tot in 0..n_heads_tot {
+                                let src_ch = h_tot * d_dim;
+                                let dst_ch = h_tot * d_pad;
+                                w_new[dst_ch * base_ic..(dst_ch + d_dim) * base_ic]
+                                    .copy_from_slice(&bw_raw[src_ch * base_ic..(src_ch + d_dim) * base_ic]);
+                                b_new[dst_ch * 4..(dst_ch + d_dim) * 4]
+                                    .copy_from_slice(&bb_raw[src_ch * 4..(src_ch + d_dim) * 4]);
+                            }
+                            let pad_q = |q: &QuantParam| -> QuantParam {
+                                match q {
+                                    QuantParam::PerChannel { axis, scales, zps } => {
+                                        let def_sc = *scales.first().unwrap_or(&1e-3);
+                                        let mut ns = vec![def_sc; c_pad];
+                                        let mut nz = vec![0i32; c_pad];
+                                        for h_tot in 0..n_heads_tot {
+                                            let src_ch = h_tot * d_dim;
+                                            let dst_ch = h_tot * d_pad;
+                                            ns[dst_ch..dst_ch + d_dim]
+                                                .copy_from_slice(&scales[src_ch..src_ch + d_dim]);
+                                            nz[dst_ch..dst_ch + d_dim]
+                                                .copy_from_slice(&zps[src_ch..src_ch + d_dim]);
+                                        }
+                                        QuantParam::PerChannel { axis: *axis, scales: ns, zps: nz }
+                                    }
+                                    other => other.clone(),
+                                }
+                            };
+                            let new_wq = pad_q(&graph.tensors[base_w.0].quant);
+                            let new_bq = pad_q(&graph.tensors[base_b.0].quant);
+                            let new_w = graph.add_tensor(
+                                format!("{w_name}_hpad"),
+                                vec![c_pad, base_ic, 1, 1],
+                                DType::Int8,
+                                new_wq,
+                                TensorRole::Constant,
+                                Some(w_new),
+                            );
+                            let new_b = graph.add_tensor(
+                                format!("{b_name}_hpad"),
+                                vec![c_pad],
+                                DType::Int32,
+                                new_bq,
+                                TensorRole::Constant,
+                                Some(b_new),
+                            );
+                            out_nodes[pidx].inputs[1] = new_w;
+                            out_nodes[pidx].inputs[2] = new_b;
+                            if let GraphOp::Conv { group, .. } = &mut out_nodes[pidx].op {
+                                if *group == c_in as u32 {
+                                    *group = c_pad as u32;
+                                }
+                            }
+                            let out_t = out_nodes[pidx].outputs[0];
+                            graph.tensors[out_t.0].shape[1] = c_pad;
+                        };
+                        let (pidx, mm_opt) = qkv_chain.unwrap();
+                        if let Some(mm_idx) = mm_opt {
+                            pad_conv_oc(graph, out_nodes, mm_idx);
+                        }
+                        pad_conv_oc(graph, out_nodes, pidx);
+                        let mut heads = Vec::with_capacity(h_dim);
+                        for hi in 0..h_dim {
+                            let ch_off = ((st * h_dim + hi) * d_pad) as u32;
+                            let h_tid = graph.add_intermediate(
+                                format!("{out_name}_h{hi}"),
+                                vec![1, d_dim, l_dim],
+                                x_dtype,
+                                out_q.clone(),
+                            );
+                            push_node(
+                                out_nodes,
+                                format!("{node_name}_qkv{st}_h{hi}"),
+                                GraphOp::Max { a_ch_offset: ch_off, b_ch_offset: ch_off },
+                                vec![x_tid, x_tid],
+                                vec![h_tid],
+                            );
+                            heads.push(h_tid);
+                        }
+                        views.insert(out_tid, NdView::MultiHead { heads, is_t: true, scale: 1.0, win: None });
+                        return Ok(());
+                    }
+
+                    // Fallback: fuse QKV projection Conv1x1 weights directly into per-head Conv1x1!
                     let fused_qkv_src = emitted_producer.get(&x_tid).and_then(|&pid| {
                         let pnode = &out_nodes[pid.0];
                         if matches!(

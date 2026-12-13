@@ -222,6 +222,56 @@ impl SchedulePass for BufferAliasPass {
                 c.aliased = c.branch_aliased.iter().all(|&a| a);
             }
         }
+
+        // Zero-copy 16-aligned channel-slice aliasing: self-Max copies emitted by `Split` /
+        // head-aligned QKV slicing (`Max(x, x, ch_off=16*k)`) directly alias a 64-byte-aligned
+        // surface slice of the input buffer (0 hardware tasks).
+        for idx in 0..prog.ops.len() {
+            let (in_idx, out_idx, in_sc, in_zp, out_sc, out_zp, in_dt, out_dt, oh, ow, ch_off) = {
+                let op = &prog.ops[idx];
+                let ScheduledOpKind::Elementwise(ew) = &op.kind else {
+                    continue;
+                };
+                if ew.op != crate::ir::engine::EwOpKind::Max
+                    || ew.input_b_is_const
+                    || ew.input_b_index != op.io.input_index
+                    || ew.a_ch_offset != ew.b_ch_offset
+                    || ew.a_ch_offset % FEATURE_ATOMIC_SIZE as u32 != 0
+                {
+                    continue;
+                }
+                (
+                    op.io.input_index,
+                    op.io.output_index,
+                    op.io.input_scale,
+                    op.io.input_zp,
+                    op.io.output_scale,
+                    op.io.output_zp,
+                    op.io.input_dtype,
+                    op.io.output_dtype,
+                    op.io.output_height,
+                    op.io.output_width,
+                    ew.a_ch_offset,
+                )
+            };
+            let is_graph_out = prog.eng.outputs.iter().any(|s| s.0 == out_idx);
+            let same_q = (in_sc - out_sc).abs() <= 1e-6 && in_zp == out_zp;
+            let byte_off = ch_off * oh * ow;
+            if !is_graph_out
+                && same_q
+                && in_dt == DType::Int8
+                && out_dt == DType::Int8
+                && prog.tensor_offsets[out_idx] == 0
+                && prog.tensor_buf[in_idx].is_some()
+                && byte_off % 64 == 0
+            {
+                prog.tensor_buf[out_idx] = prog.tensor_buf[in_idx];
+                prog.tensor_offsets[out_idx] = prog.tensor_offsets[in_idx] + byte_off;
+                if let ScheduledOpKind::Elementwise(ew) = &mut prog.ops[idx].kind {
+                    ew.aliased = true;
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -95,6 +95,7 @@ pub struct EwDesc {
     pub a_ch_offset: u32,
     pub b_ch_offset: u32,
     pub input_b_is_const: bool,
+    pub aliased: bool,
 }
 
 /// MaxPool (PPU) hardware parameters.
@@ -272,6 +273,7 @@ impl ScheduledOp {
 
     pub fn is_concat_aliased(&self) -> bool {
         matches!(&self.kind, ScheduledOpKind::Concat(c) if c.aliased)
+            || matches!(&self.kind, ScheduledOpKind::Elementwise(ew) if ew.aliased)
     }
 }
 
@@ -819,6 +821,7 @@ fn lower_engine_node(
                         a_ch_offset: a_off,
                         b_ch_offset: b_off,
                         input_b_is_const: b_const,
+                        aliased: false,
                     }),
                 ));
             }

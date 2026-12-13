@@ -2470,6 +2470,7 @@ mod tests {
             a_ch_offset: 0,
             b_ch_offset: 0,
             input_b_is_const: false,
+            aliased: false,
         };
         let pool = PoolDesc {
             kw: 2,
