@@ -192,6 +192,7 @@ pub fn lower_graph_to_engine(
 
 
     let mut is_first_conv = true;
+    let mut ch_slice_alias: HashMap<SurfaceId, (SurfaceId, u32, [u32; 4])> = HashMap::new();
     let last_live_idx = graph
         .nodes
         .iter()
@@ -329,23 +330,78 @@ pub fn lower_graph_to_engine(
                         tile_plan: TilePlan::Full,
                     });
                 } else {
+                    // Fuse standalone identity 1x1 DWConv+ReLU (emitted by LowerStandaloneActPattern)
+                    // directly into a preceding single-use `Conv+Add` -> `Conv+Add+ReLU` (zero extra pass).
+                    let kh_u = w_shape.get(2).copied().unwrap_or(1) as u32;
+                    let kw_u = w_shape.get(3).copied().unwrap_or(1) as u32;
+                    let is_id_relu = is_dw
+                        && kh_u == 1
+                        && kw_u == 1
+                        && *stride == [1, 1]
+                        && *pads == [0, 0, 0, 0]
+                        && final_act == ActKind::Relu
+                        && conv_lut_id.is_none()
+                        && !(fp16_io && is_last)
+                        && graph.tensors[n.inputs[1].0].name.ends_with("_id_w")
+                        && !graph.outputs.contains(&n.inputs[0])
+                        && graph.nodes.iter().filter(|m| m.inputs.contains(&n.inputs[0])).count() == 1;
+                    let mut fused_add_relu = false;
+                    if is_id_relu {
+                        if let Some(prod_idx) = eg
+                            .nodes
+                            .iter()
+                            .position(|en| en.outputs.first().copied() == Some(x_sid))
+                        {
+                            let can_fuse_relu = matches!(
+                                &eg.nodes[prod_idx].dpu,
+                                Some(DpuOp::ConvPost {
+                                    act: ActKind::None,
+                                    lut_id: None,
+                                    out_fp16: false,
+                                    ew_add: Some(_),
+                                })
+                            );
+                            if can_fuse_relu {
+                                let en = &mut eg.nodes[prod_idx];
+                                if let Some(DpuOp::ConvPost { act, .. }) = &mut en.dpu {
+                                    *act = ActKind::Relu;
+                                }
+                                en.outputs[0] = y_sid;
+                                en.name = n.name.clone();
+                                fused_add_relu = true;
+                            }
+                        }
+                    }
+
+                    let (eff_x_sid, eff_in_ch_offset, slice_view) =
+                        if let Some(&(base_sid, ch_off, view_dims)) = ch_slice_alias.get(&x_sid) {
+                            (base_sid, ch_off, Some([view_dims[1], view_dims[2], view_dims[3]]))
+                        } else {
+                            (x_sid, 0, None)
+                        };
+
+                    if fused_add_relu {
+                        // Already fused into preceding Conv+Add.
+                    } else {
                     // Allow zero-copy 2D Conv view over a contiguous 1D input `[1, L]` (`dims_nhwc = [1, 1, 1, L]`)
                     // when `w_ic == 16` (1 surface -> NC1HWC2 `[1, 1, H, kw, 16]` is byte-identical to linear `[1, L]`).
-                    let x_dims = eg.surfaces[x_sid.0].dims_nhwc;
+                    let x_dims = eg.surfaces[eff_x_sid.0].dims_nhwc;
                     let w_ic = w_shape.get(1).copied().unwrap_or(0) as u32;
-                    let kw = w_shape.get(3).copied().unwrap_or(1) as u32;
-                    let in_view_override = if !is_dw
-                        && x_dims[1] == 1
-                        && x_dims[2] == 1
-                        && w_ic == 16
-                        && x_dims[3] > 16
-                        && kw > 0
-                        && x_dims[3] % (16 * kw) == 0
-                    {
-                        Some([x_dims[3] / (16 * kw), kw, 16])
-                    } else {
-                        None
-                    };
+                    let kw = kw_u;
+                    let in_view_override = slice_view.or_else(|| {
+                        if !is_dw
+                            && x_dims[1] == 1
+                            && x_dims[2] == 1
+                            && w_ic == 16
+                            && x_dims[3] > 16
+                            && kw > 0
+                            && x_dims[3] % (16 * kw) == 0
+                        {
+                            Some([x_dims[3] / (16 * kw), kw, 16])
+                        } else {
+                            None
+                        }
+                    });
                     let eid = EngineNodeId(eg.nodes.len());
                     eg.nodes.push(EngineNode {
                         id: eid,
@@ -359,7 +415,7 @@ pub fn lower_graph_to_engine(
                             is_deconv: false,
                             depthwise: is_dw,
                             pointwise: is_pw,
-                            in_ch_offset: 0,
+                            in_ch_offset: eff_in_ch_offset,
                             in_byte_offset: 0,
                             in_view_override,
                             dynamic_weight: None,
@@ -371,10 +427,11 @@ pub fn lower_graph_to_engine(
                             ew_add: None,
                         }),
                         ppu: None,
-                        inputs: vec![x_sid],
+                        inputs: vec![eff_x_sid],
                         outputs: vec![y_sid],
                         tile_plan: TilePlan::Full,
                     });
+                    }
                 }
                 is_first_conv = false;
             }
@@ -533,10 +590,35 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
+                let y_tid = n.outputs[0];
+                let a_dims = eg.surfaces[a.0].dims_nhwc;
+                let y_dims = eg.surfaces[y.0].dims_nhwc;
+                // Zero-copy channel-slice elision: when `Max(x, x)` with identical 16-aligned
+                // channel offsets feeds a single `Conv` (e.g. channel-split DWConv), alias it
+                // directly via `CnaCoreDesc::in_ch_offset` with zero DDR copy.
+                let is_zero_copy_ch_slice = n.inputs[0] == n.inputs[1]
+                    && a_ch_offset == b_ch_offset
+                    && *a_ch_offset % 16 == 0
+                    && a_dims[1] == y_dims[1]
+                    && a_dims[2] == y_dims[2]
+                    && y_dims[3] % 16 == 0
+                    && eg.surfaces[a.0].dtype == DType::Int8
+                    && eg.surfaces[y.0].dtype == DType::Int8
+                    && eg.surfaces[a.0].quant == eg.surfaces[y.0].quant
+                    && !graph.outputs.contains(&y_tid)
+                    && graph.nodes.iter().filter(|m| m.inputs.contains(&y_tid)).count() == 1
+                    && graph.nodes.iter().any(|cons| {
+                        cons.inputs.first().copied() == Some(y_tid)
+                            && matches!(cons.op, GraphOp::Conv { .. })
+                    });
+                if is_zero_copy_ch_slice {
+                    ch_slice_alias.insert(y, (a, *a_ch_offset, y_dims));
+                    continue;
+                }
                 let bcast = infer_ew_broadcast(
-                    eg.surfaces[a.0].dims_nhwc,
+                    a_dims,
                     eg.surfaces[b.0].dims_nhwc,
-                    eg.surfaces[y.0].dims_nhwc,
+                    y_dims,
                 );
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {

@@ -362,13 +362,7 @@ pub fn split_tasks_f3(
             if eps > total_e {
                 continue;
             }
-            let usable_e = if eps * io.input_height <= total_e {
-                total_e
-            } else {
-                // Silicon verified on RV1126B: d<=5 can fill up to 100% of d*1024 64B entries
-                // (baseline fills 5040/5120 = 98.4% at d=5); at d=6 reserve 1 bank headroom.
-                d.min(5) * cbuf_entries_per_bank
-            };
+            let usable_e = total_e;
             let rows_per_tile = (usable_e / eps.max(1)).max(1);
             let n_tiles = if eps * io.input_height <= total_e {
                 1u64
@@ -484,12 +478,7 @@ pub fn split_tasks_f3(
     let usable_entries = if target.soc == SocKind::Rv1126b {
         // When tiling on RV1126B F3, reserve 1 data bank for CBUF ring-buffer wrap-around
         // headroom; if the whole tensor fits in total_data_banks, run as a single task.
-        let total_e = total_data_banks * cbuf_entries_per_bank;
-        if eps * io.input_height <= total_e {
-            total_e
-        } else {
-            total_data_banks.min(5) * cbuf_entries_per_bank
-        }
+        total_data_banks * cbuf_entries_per_bank
     } else {
         5 * cbuf_entries_per_bank
     };

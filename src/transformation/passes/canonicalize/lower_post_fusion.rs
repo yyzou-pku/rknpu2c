@@ -126,14 +126,35 @@ impl RewritePattern for SplitOversizedConvOcPattern {
         }
         let (oc, ic, kh, kw) = (wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3]);
 
-        // Oversized Depthwise Conv (e.g. ResNet50 GlobalAvgPool 7x7 C=2048 -> 200.7 KB > 192 KB):
-        // split along channels into 16-aligned chunks via zero-weight DPU self-Max + DWConv + Concat.
+        // Oversized or high-res large-kernel Depthwise Conv:
+        // 1) ResNet50 GlobalAvgPool 7x7 C=2048 -> 200.7 KB > 192 KB weight ring-buffer limit.
+        // 2) RV1126B high-res large-kernel DWConv (e.g. 7x7 C=96 W=360/480) where full-channel
+        //    CBUF tiling fits < 2*kh rows (>2x DDR row-overlap amplification); splitting into
+        //    64-channel chunks (zero-copy via `in_ch_offset` + `Concat` in lowering) halves DDR reads.
         if group > 1 && group as usize == oc && ic == 1 {
             let ic_aligned = (oc + 15) & !15;
-            if ic_aligned * kh * kw * 2 <= MAX_WT_GROUP_BYTES {
+            let wt_over = ic_aligned * kh * kw * 2 > MAX_WT_GROUP_BYTES;
+            let xt_shape = &rewriter.graph.tensors[x_tid.0].shape;
+            let high_res_dw = target.soc == SocKind::Rv1126b
+                && kh >= 5
+                && oc >= 96
+                && oc % 16 == 0
+                && xt_shape.len() == 4
+                && {
+                    let eps = crate::backend::regcmd::cna_entries_per_slice(
+                        xt_shape[3] as u32,
+                        oc as u32,
+                    );
+                    eps > 0 && (6 * 1024) / eps < 2 * (kh as u32)
+                };
+            if !wt_over && !high_res_dw {
                 return Ok(false);
             }
-            let max_c = ((MAX_WT_GROUP_BYTES / (kh * kw * 2).max(1)) & !15).max(16);
+            let max_c = if wt_over {
+                ((MAX_WT_GROUP_BYTES / (kh * kw * 2).max(1)) & !15).max(16)
+            } else {
+                64
+            };
             let wt = rewriter.graph.tensors[w_tid.0].clone();
             let bt = rewriter.graph.tensors[b_tid.0].clone();
             let xt = rewriter.graph.tensors[x_tid.0].clone();

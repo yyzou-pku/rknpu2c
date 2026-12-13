@@ -2117,17 +2117,19 @@ fn emit_conv_normal(
         let lut_spec = conv.lut_id.map(|id| &ctx.luts[id.0]);
         let do_silu = lut_spec.is_some();
         let ew_add = conv.ew_add;
+        let bn_relu = do_relu && ew_add.is_none();
+        let ew_relu = do_relu && ew_add.is_some();
         let bn_cfg = if do_silu {
             DPU_BN_CFG_LUT_F3
-        } else if do_relu {
+        } else if bn_relu {
             DPU_BN_CFG_RELU_F3
         } else {
             DPU_BN_CFG_BYPASS_F3
         };
         r_dpu(regs, 0x4060, bn_cfg);
-        r_dpu(regs, 0x406c, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
+        r_dpu(regs, 0x406c, if bn_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4070, DPU_CLIP_MAX_I32);
-        r_dpu(regs, 0x4074, if do_relu { 0 } else { DPU_CLIP_MIN_I32 });
+        r_dpu(regs, 0x4074, if bn_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x4078, DPU_CLIP_MAX_I32);
 
         if let Some((_, b_scale, b_zp)) = ew_add {
@@ -2142,12 +2144,12 @@ fn emit_conv_normal(
             r_dpu(regs, 0x4080, 0);
             r_dpu(regs, 0x4084, 1);
         }
-        r_dpu(regs, 0x4088, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x4088, if ew_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x408c, DPU_CLIP_MAX_I32);
         r_dpu(regs, 0x4090, 0);
         r_dpu(regs, 0x4094, 0);
         r_dpu(regs, 0x409c, 0);
-        r_dpu(regs, 0x40a4, DPU_CLIP_MIN_I32);
+        r_dpu(regs, 0x40a4, if ew_relu { 0 } else { DPU_CLIP_MIN_I32 });
         r_dpu(regs, 0x40a8, DPU_CLIP_MAX_I32);
 
         if do_silu && out_fp16 {
