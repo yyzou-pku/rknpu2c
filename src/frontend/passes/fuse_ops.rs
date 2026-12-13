@@ -180,6 +180,52 @@ impl OnnxPass for MacroOpFusePass {
                     }
                 }
             }
+            // Case (c): Mul(x, Add(Erf(Div(x, sqrt(2))), 1.0)) = 2 * GELU(x).
+            //   (c1) Followed by Mul(..., 0.5) -> Gelu(x).
+            //   (c2) Followed directly by Conv/Gemm (onnxsim folded `* 0.5` into W):
+            //        rescale W *= 2.0 and rewrite Mul -> Gelu(x).
+            if m1_other == x_vid {
+                let m1_out = g.op(m1_id).outputs[0];
+                if let Some(m2_id) = g.single_user(m1_out) {
+                    let m2_type = g.op(m2_id).op_type.clone();
+                    let m2_ins = g.op(m2_id).inputs.clone();
+                    if m2_type == "Mul" && m2_ins.len() == 2 {
+                        let m2_other = if m2_ins[0] == m1_out { m2_ins[1] } else { m2_ins[0] };
+                        if is_scalar_near(g, m2_other, 0.5, 1e-4) {
+                            let op = g.op_mut(m2_id);
+                            op.op_type = "Gelu".to_string();
+                            op.inputs = vec![x_vid];
+                            op.attrs.clear();
+                            for dead_id in [div_id, oid, add_id, m1_id] {
+                                g.erase_op(dead_id);
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    } else if (m2_type == "Conv" || m2_type == "Gemm")
+                        && m2_ins.len() >= 2
+                        && m2_ins[0] == m1_out
+                    {
+                        if let Some((w_dims, mut w_vals)) = g.const_f32(m2_ins[1]) {
+                            for v in &mut w_vals {
+                                *v *= 2.0;
+                            }
+                            let w_prefix = format!("{}_gelu2x", g.val(m2_ins[1]).name);
+                            let new_w = g.add_const_f32(&w_prefix, w_dims, &w_vals);
+                            g.op_mut(m2_id).inputs[1] = new_w;
+                            let op = g.op_mut(m1_id);
+                            op.op_type = "Gelu".to_string();
+                            op.inputs = vec![x_vid];
+                            op.attrs.clear();
+                            for dead_id in [div_id, oid, add_id] {
+                                g.erase_op(dead_id);
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
             // Case (c): m1_other is x, followed by Mul(m1_out, 0.5)
             if m1_other == x_vid {
                 let m1_out = g.op(m1_id).outputs[0];

@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long)]
     std: Option<String>,
 
+    /// Keep INT8 normalized input (disable hardware uint8 CNA_CVT while still using --mean/--std for calibration; matches baseline toolchain v1004)
+    #[arg(long)]
+    int8_input: bool,
+
     /// Activation calibration method for float ONNX inputs (percentile, kl, minmax)
     #[arg(long, value_enum, default_value_t = CalibMethod::Percentile)]
     cal_method: CalibMethod,
@@ -141,6 +145,9 @@ fn main() -> Result<()> {
         input_norm,
         cli.rgb2bgr,
     )?;
+    if cli.int8_input {
+        graph.input_norm = None;
+    }
 
     if cli.dump_ir {
         eprintln!("--- Initial Graph IR ---\n{}", graph.dump());
