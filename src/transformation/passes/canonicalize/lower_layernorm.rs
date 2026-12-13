@@ -73,7 +73,8 @@ impl RewritePattern for LowerLayerNormPattern {
 
         // Native RV1126B (F3) all-FP16 LayerNorm lowering:
         // Avoids INT8 mean truncation, xc^2 underflow, and norm_max crushing.
-        if target.soc == SocKind::Rv1126b && c_dim >= 16 && c_dim % 16 == 0 {
+        // Uses DWConv1x1 for gamma/beta when `c_dim % 16 == 0`, and diagonal 1x1 Conv otherwise.
+        if target.soc == SocKind::Rv1126b && c_dim >= 16 && (c_dim % 16 == 0 || c_dim <= 256) {
             let mut sh16 = x_sh.clone();
             sh16[1] = 16;
 
@@ -263,7 +264,8 @@ impl RewritePattern for LowerLayerNormPattern {
                 vec![norm],
             );
 
-            // 8. y_fp16 = DWConv1x1(norm, gamma_fp32, beta_fp32)
+            // 8. y_fp16 = affine(norm, gamma_fp32, beta_fp32):
+            //    DWConv1x1 when c_dim % 16 == 0, else diagonal group=1 Conv1x1.
             let gamma_f: Vec<f32> = rewriter.graph.tensors[g_tid.0]
                 .const_data
                 .as_deref()
@@ -280,12 +282,31 @@ impl RewritePattern for LowerLayerNormPattern {
                 .collect();
             let g_vals: Vec<f32> = (0..c_dim).map(|c| *gamma_f.get(c).unwrap_or(&1.0)).collect();
             let b_vals: Vec<f32> = (0..c_dim).map(|c| *beta_f.get(c).unwrap_or(&0.0)).collect();
-            let dw_w = add_const_f32(
-                rewriter,
-                format!("{}_ln_dw_w", n.name),
-                vec![c_dim, 1, 1, 1],
-                &g_vals,
-            );
+            let (affine_grp, dw_w) = if c_dim % 16 == 0 {
+                (
+                    c_dim as u32,
+                    add_const_f32(
+                        rewriter,
+                        format!("{}_ln_dw_w", n.name),
+                        vec![c_dim, 1, 1, 1],
+                        &g_vals,
+                    ),
+                )
+            } else {
+                let mut diag = vec![0.0f32; c_dim * c_dim];
+                for c in 0..c_dim {
+                    diag[c * c_dim + c] = g_vals[c];
+                }
+                (
+                    1u32,
+                    add_const_f32(
+                        rewriter,
+                        format!("{}_ln_pw_w", n.name),
+                        vec![c_dim, c_dim, 1, 1],
+                        &diag,
+                    ),
+                )
+            };
             let dw_b = add_const_f32(
                 rewriter,
                 format!("{}_ln_dw_b", n.name),
@@ -297,7 +318,7 @@ impl RewritePattern for LowerLayerNormPattern {
             if out_dtype == DType::Fp16 {
                 rewriter.emit(
                     format!("{}_ln_affine", n.name),
-                    conv1x1(c_dim as u32, ActKind::None),
+                    conv1x1(affine_grp, ActKind::None),
                     vec![norm, dw_w, dw_b],
                     vec![final_out],
                 );
@@ -310,7 +331,7 @@ impl RewritePattern for LowerLayerNormPattern {
                 );
                 rewriter.emit(
                     format!("{}_ln_affine", n.name),
-                    conv1x1(c_dim as u32, ActKind::None),
+                    conv1x1(affine_grp, ActKind::None),
                     vec![norm, dw_w, dw_b],
                     vec![y_fp16],
                 );

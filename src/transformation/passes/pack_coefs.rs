@@ -164,11 +164,19 @@ impl SchedulePass for PackCoefsPass {
                             let x_max = spec.x_max();
                             let bn_off = align_up(bm.len(), 64);
                             conv.bn_offset = bn_off as u32;
-                            bm.resize(bn_off + 64, 0);
+                            let n_groups = (op.io.output_channels as usize).div_ceil(8).max(1);
+                            let total_bn_bytes = n_groups * 64;
+                            bm.resize(bn_off + total_bn_bytes, 0);
                             let sc_f16 = half::f16::from_f32((16384.0 / x_max) as f32)
                                 .to_bits()
                                 .to_le_bytes();
-                            bm[bn_off + 0x20..bn_off + 0x22].copy_from_slice(&sc_f16);
+                            for g in 0..n_groups {
+                                let base = bn_off + g * 64;
+                                for lane in 0..8 {
+                                    bm[base + 0x20 + lane * 2..base + 0x20 + lane * 2 + 2]
+                                        .copy_from_slice(&sc_f16);
+                                }
+                            }
                         }
                         op.packed.biases = Some(bm);
                         continue;

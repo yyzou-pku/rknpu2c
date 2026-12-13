@@ -12,12 +12,14 @@ use anyhow::Result;
 
 #[inline]
 fn nc1hwc2_bytes(h: u32, w: u32, c: u32, dtype: DType) -> usize {
-    let c2 = if dtype == DType::Fp16 {
-        8
+    // RV1126B FP16 I8->FP16 / 2-surface FP16 WDMA writes in pairs of 8-ch surfaces
+    // (16 channels = 2 FP16 surfaces per INT8 surface), so pad odd FP16 c1 to even
+    // to prevent 1-surface scratch buffer overflows into adjacent live tensors.
+    let c1 = if dtype == DType::Fp16 {
+        align_up((c as usize).div_ceil(8), 2)
     } else {
-        FEATURE_ATOMIC_SIZE as usize
+        (c as usize).div_ceil(FEATURE_ATOMIC_SIZE as usize)
     };
-    let c1 = (c as usize).div_ceil(c2);
     (w as usize) * (h as usize) * c1 * (FEATURE_ATOMIC_SIZE as usize)
 }
 

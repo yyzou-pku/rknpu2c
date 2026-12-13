@@ -158,7 +158,7 @@ impl RewritePattern for LowerSoftmaxPattern {
         MatchScope::WholeGraph
     }
 
-    fn rewrite_graph(&self, graph: &mut Graph, _target: &TargetSpec) -> Result<bool> {
+    fn rewrite_graph(&self, graph: &mut Graph, target: &TargetSpec) -> Result<bool> {
         let has_softmax = graph
             .nodes
             .iter()
@@ -191,6 +191,21 @@ impl RewritePattern for LowerSoftmaxPattern {
             }
         };
 
+        let add_f32_const = |graph: &mut Graph, name: String, shape: Vec<usize>, vals: &[f32]| {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            graph.add_tensor(
+                name,
+                shape,
+                crate::ir::graph::DType::Fp32,
+                QuantParam::None,
+                crate::ir::graph::TensorRole::Constant,
+                Some(bytes),
+            )
+        };
+
         for n in old_nodes {
             if !n.dead {
                 if let GraphOp::Softmax { axis } = n.op {
@@ -207,6 +222,319 @@ impl RewritePattern for LowerSoftmaxPattern {
                         let c_dim = x_sh[1];
                         let mut one_sh = x_sh.clone();
                         one_sh[1] = 1;
+
+                        // Native RV1126B (F3) all-FP16 Softmax for 16-aligned channels (uses fast
+                        // FP16 DWConv for Exp): eliminates INT8 1/255 exp underflow and 1/sum(exp)
+                        // quantization error on Transformer attention heads.
+                        if target.soc == crate::target::SocKind::Rv1126b
+                            && c_dim >= 16
+                            && c_dim % 16 == 0
+                        {
+                            let mut sh16 = x_sh.clone();
+                            sh16[1] = 16;
+                            let (x_sc, _x_zp) = graph.tensor_scale_zp(x_tid);
+
+                            // 1. Exact max along C in INT8 (monotonic affine preserves exact argmax).
+                            let m_tid = graph.add_intermediate_like(
+                                format!("{}_sm_max", n.name),
+                                x_tid,
+                                one_sh.clone(),
+                            );
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_max", n.name),
+                                op: GraphOp::ReduceMax { axis: 1 },
+                                inputs: vec![x_tid],
+                                outputs: vec![m_tid],
+                                dead: false,
+                            });
+
+                            // 2. Lift m (C=1 -> C=16) and x to FP16, then d = x - m in FP16.
+                            let m16_w = graph.add_weight_i8(
+                                format!("{}_sm_m16_w", n.name),
+                                vec![16, 1, 1, 1],
+                                vec![ws; 16],
+                                vec![127i8 as u8; 16],
+                            );
+                            let m16_b = graph.add_zero_bias(
+                                format!("{}_sm_m16_b", n.name),
+                                x_sc,
+                                &vec![ws; 16],
+                            );
+                            let m16_i8 = graph.add_intermediate_like(
+                                format!("{}_sm_m16_i8", n.name),
+                                x_tid,
+                                sh16.clone(),
+                            );
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_m16_i8", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::None,
+                                },
+                                inputs: vec![m_tid, m16_w, m16_b],
+                                outputs: vec![m16_i8],
+                                dead: false,
+                            });
+                            let m16_fp16 = graph.add_intermediate(
+                                format!("{}_sm_m16_fp16", n.name),
+                                sh16.clone(),
+                                crate::ir::graph::DType::Fp16,
+                                QuantParam::None,
+                            );
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_m16_to_fp16", n.name),
+                                op: GraphOp::DataConvert {
+                                    dst_dtype: crate::ir::graph::DType::Fp16,
+                                },
+                                inputs: vec![m16_i8],
+                                outputs: vec![m16_fp16],
+                                dead: false,
+                            });
+                            let mut neg_bcast = vec![0.0f32; c_dim * 16];
+                            for oc in 0..c_dim {
+                                neg_bcast[oc * 16] = -1.0;
+                            }
+                            let nb_w = add_f32_const(
+                                graph,
+                                format!("{}_sm_nb_w", n.name),
+                                vec![c_dim, 16, 1, 1],
+                                &neg_bcast,
+                            );
+                            let nb_b = add_f32_const(
+                                graph,
+                                format!("{}_sm_nb_b", n.name),
+                                vec![c_dim],
+                                &vec![0.0f32; c_dim],
+                            );
+                            let m_neg_fp16 = graph.add_intermediate(
+                                format!("{}_sm_m_neg_fp16", n.name),
+                                x_sh.clone(),
+                                crate::ir::graph::DType::Fp16,
+                                QuantParam::None,
+                            );
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_m_neg_fp16", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::None,
+                                },
+                                inputs: vec![m16_fp16, nb_w, nb_b],
+                                outputs: vec![m_neg_fp16],
+                                dead: false,
+                            });
+                            let x_fp16 = if x_dtype == crate::ir::graph::DType::Fp16 {
+                                x_tid
+                            } else {
+                                let t = graph.add_intermediate(
+                                    format!("{}_sm_x_fp16", n.name),
+                                    x_sh.clone(),
+                                    crate::ir::graph::DType::Fp16,
+                                    QuantParam::None,
+                                );
+                                sm_pre.push(GraphNode {
+                                    id: NodeId(0),
+                                    name: format!("{}_sm_x_to_fp16", n.name),
+                                    op: GraphOp::DataConvert {
+                                        dst_dtype: crate::ir::graph::DType::Fp16,
+                                    },
+                                    inputs: vec![x_tid],
+                                    outputs: vec![t],
+                                    dead: false,
+                                });
+                                t
+                            };
+                            let d_fp16 = graph.add_intermediate(
+                                format!("{}_sm_sub_fp16", n.name),
+                                x_sh.clone(),
+                                crate::ir::graph::DType::Fp16,
+                                QuantParam::None,
+                            );
+                            sm_pre.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_sub_fp16", n.name),
+                                op: GraphOp::Add,
+                                inputs: vec![x_fp16, m_neg_fp16],
+                                outputs: vec![d_fp16],
+                                dead: false,
+                            });
+
+                            // 3. e = Exp(d_fp16) in FP16 via DWConv1x1 (c%16==0) or diagonal Conv1x1.
+                            let (exp_grp, exp_w) = if c_dim % 16 == 0 {
+                                (
+                                    c_dim as u32,
+                                    add_f32_const(
+                                        graph,
+                                        format!("{}_sm_exp_w", n.name),
+                                        vec![c_dim, 1, 1, 1],
+                                        &vec![1.0f32; c_dim],
+                                    ),
+                                )
+                            } else {
+                                let mut diag = vec![0.0f32; c_dim * c_dim];
+                                for c in 0..c_dim {
+                                    diag[c * c_dim + c] = 1.0;
+                                }
+                                (
+                                    1u32,
+                                    add_f32_const(
+                                        graph,
+                                        format!("{}_sm_exp_w", n.name),
+                                        vec![c_dim, c_dim, 1, 1],
+                                        &diag,
+                                    ),
+                                )
+                            };
+                            let exp_b = add_f32_const(
+                                graph,
+                                format!("{}_sm_exp_b", n.name),
+                                vec![c_dim],
+                                &vec![0.0f32; c_dim],
+                            );
+                            let e_fp16 = graph.add_intermediate(
+                                format!("{}_sm_exp_fp16", n.name),
+                                x_sh.clone(),
+                                crate::ir::graph::DType::Fp16,
+                                QuantParam::None,
+                            );
+                            graph.tensors[e_fp16.0].qmeta.pre_act_range =
+                                Some(ValueRange::new(-12.0, 0.0));
+                            graph.tensors[e_fp16.0].qmeta.calib_range =
+                                Some(ValueRange::new(0.0, 1.0));
+                            sm_exp.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_exp_fp16", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: exp_grp,
+                                    dilation: [1, 1],
+                                    act: ActKind::Exp,
+                                },
+                                inputs: vec![d_fp16, exp_w, exp_b],
+                                outputs: vec![e_fp16],
+                                dead: false,
+                            });
+
+                            // 4. inv = Recip(sum(e_fp16)) in FP16 -> broadcast to C -> y = e * inv.
+                            let sum_w = add_f32_const(
+                                graph,
+                                format!("{}_sm_sum_w", n.name),
+                                vec![16, c_dim, 1, 1],
+                                &vec![1.0f32; 16 * c_dim],
+                            );
+                            let sum_b = add_f32_const(
+                                graph,
+                                format!("{}_sm_sum_b", n.name),
+                                vec![16],
+                                &vec![0.0f32; 16],
+                            );
+                            let inv16_fp16 = graph.add_intermediate(
+                                format!("{}_sm_inv16_fp16", n.name),
+                                sh16,
+                                crate::ir::graph::DType::Fp16,
+                                QuantParam::None,
+                            );
+                            graph.tensors[inv16_fp16.0].qmeta.pre_act_range =
+                                Some(ValueRange::new(0.0, c_dim as f32));
+                            graph.tensors[inv16_fp16.0].qmeta.calib_range =
+                                Some(ValueRange::new(0.0, 1.0));
+                            sm_inv.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_inv16_fp16", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::recip(1.0),
+                                },
+                                inputs: vec![e_fp16, sum_w, sum_b],
+                                outputs: vec![inv16_fp16],
+                                dead: false,
+                            });
+                            let mut inv_bcast_vals = vec![0.0f32; c_dim * 16];
+                            for oc in 0..c_dim {
+                                inv_bcast_vals[oc * 16] = 1.0;
+                            }
+                            let ib_w = add_f32_const(
+                                graph,
+                                format!("{}_sm_ib_w", n.name),
+                                vec![c_dim, 16, 1, 1],
+                                &inv_bcast_vals,
+                            );
+                            let ib_b = add_f32_const(
+                                graph,
+                                format!("{}_sm_ib_b", n.name),
+                                vec![c_dim],
+                                &vec![0.0f32; c_dim],
+                            );
+                            let inv_fp16 = graph.add_intermediate(
+                                format!("{}_sm_inv_fp16", n.name),
+                                x_sh.clone(),
+                                crate::ir::graph::DType::Fp16,
+                                QuantParam::None,
+                            );
+                            sm_mul.push(GraphNode {
+                                id: NodeId(0),
+                                name: format!("{}_sm_inv_bcast", n.name),
+                                op: GraphOp::Conv {
+                                    stride: [1, 1],
+                                    pads: [0, 0, 0, 0],
+                                    group: 1,
+                                    dilation: [1, 1],
+                                    act: ActKind::None,
+                                },
+                                inputs: vec![inv16_fp16, ib_w, ib_b],
+                                outputs: vec![inv_fp16],
+                                dead: false,
+                            });
+                            let out_dt = graph.tensors[final_out.0].dtype;
+                            if out_dt == crate::ir::graph::DType::Fp16 {
+                                sm_mul.push(GraphNode {
+                                    id: NodeId(0),
+                                    name: format!("{}_sm_mul_fp16", n.name),
+                                    op: GraphOp::Mul,
+                                    inputs: vec![e_fp16, inv_fp16],
+                                    outputs: vec![final_out],
+                                    dead: false,
+                                });
+                            } else {
+                                let y_fp16 = graph.add_intermediate(
+                                    format!("{}_sm_y_fp16", n.name),
+                                    x_sh,
+                                    crate::ir::graph::DType::Fp16,
+                                    QuantParam::None,
+                                );
+                                sm_mul.push(GraphNode {
+                                    id: NodeId(0),
+                                    name: format!("{}_sm_mul_fp16", n.name),
+                                    op: GraphOp::Mul,
+                                    inputs: vec![e_fp16, inv_fp16],
+                                    outputs: vec![y_fp16],
+                                    dead: false,
+                                });
+                                sm_mul.push(GraphNode {
+                                    id: NodeId(0),
+                                    name: format!("{}_sm_to_i8", n.name),
+                                    op: GraphOp::DataConvert { dst_dtype: out_dt },
+                                    inputs: vec![y_fp16],
+                                    outputs: vec![final_out],
+                                    dead: false,
+                                });
+                            }
+                            changed = true;
+                            continue;
+                        }
 
                         let m_tid = graph.add_intermediate_like(format!("{}_sm_max", n.name), x_tid, one_sh.clone());
                         sm_pre.push(GraphNode {
