@@ -225,7 +225,12 @@ pub fn is_tight_rgb_conv(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
 }
 
 pub fn calc_raw_output_size(io: &TensorIoMeta) -> usize {
-    let c1 = (io.output_channels as usize).div_ceil(FEATURE_ATOMIC_SIZE as usize) * 2;
+    let c2 = if io.output_dtype == DType::Fp16 {
+        8
+    } else {
+        FEATURE_ATOMIC_SIZE as usize
+    };
+    let c1 = (io.output_channels as usize).div_ceil(c2);
     (io.output_width as usize) * (io.output_height as usize) * c1 * (FEATURE_ATOMIC_SIZE as usize)
 }
 

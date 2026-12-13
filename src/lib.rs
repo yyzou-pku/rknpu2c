@@ -80,7 +80,7 @@ pub fn compile_graph_to_rknn_mixed(
     let mut sched = ScheduledProgram::from_engine(&eng, graph)?;
     let mut spm = SchedulePassManager::new();
     spm.add(PackCoefsPass { fp16_io });
-    spm.add(BufferAliasPass);
+    spm.add(BufferAliasPass { fp16_io });
     spm.add(TaskSplitPass);
     spm.add(NbufWrbPass);
     spm.add(ArenaLayoutPass { fp16_io });

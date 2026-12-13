@@ -2,6 +2,7 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
+use crate::ir::graph::DType;
 use crate::ir::schedule::{
     calc_raw_output_size, is_tight_rgb_conv, ScheduledOpKind, ScheduledProgram, ScratchBuf,
 };
@@ -9,7 +10,20 @@ use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
 
-pub struct BufferAliasPass;
+#[inline]
+fn nc1hwc2_bytes(h: u32, w: u32, c: u32, dtype: DType) -> usize {
+    let c2 = if dtype == DType::Fp16 {
+        8
+    } else {
+        FEATURE_ATOMIC_SIZE as usize
+    };
+    let c1 = (c as usize).div_ceil(c2);
+    (w as usize) * (h as usize) * c1 * (FEATURE_ATOMIC_SIZE as usize)
+}
+
+pub struct BufferAliasPass {
+    pub fp16_io: bool,
+}
 
 impl SchedulePass for BufferAliasPass {
     fn name(&self) -> &'static str {
@@ -31,71 +45,68 @@ impl SchedulePass for BufferAliasPass {
                 ScheduledOpKind::LutInit { .. } => continue,
                 ScheduledOpKind::Concat(c) => {
                     for k in 0..c.inputs.len() {
-                        let c1 =
-                            (c.channels[k] as usize).div_ceil(FEATURE_ATOMIC_SIZE as usize) * 2;
-                        let sz = (op.io.input_width as usize)
-                            * (op.io.input_height as usize)
-                            * c1
-                            * (FEATURE_ATOMIC_SIZE as usize);
+                        let s = &prog.eng.surfaces[c.inputs[k]];
+                        let sz = nc1hwc2_bytes(
+                            op.io.input_height,
+                            op.io.input_width,
+                            c.channels[k],
+                            s.dtype,
+                        );
                         create_tensor(c.inputs[k], sz);
                     }
                 }
                 ScheduledOpKind::SpatialConcat(sc) => {
-                    let c1 = (op.io.output_channels as usize)
-                        .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                        * 2;
                     for k in 0..sc.inputs.len() {
-                        let sz = (sc.in_widths[k] as usize)
-                            * (sc.in_heights[k] as usize)
-                            * c1
-                            * (FEATURE_ATOMIC_SIZE as usize);
+                        let s = &prog.eng.surfaces[sc.inputs[k]];
+                        let sz = nc1hwc2_bytes(
+                            sc.in_heights[k],
+                            sc.in_widths[k],
+                            op.io.output_channels,
+                            s.dtype,
+                        );
                         create_tensor(sc.inputs[k], sz);
                     }
                 }
                 ScheduledOpKind::Elementwise(ew) => {
-                    let c1 = (op.io.input_channels as usize)
-                        .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                        * 2;
-                    let input_size = (op.io.input_width as usize)
-                        * (op.io.input_height as usize)
-                        * c1
-                        * (FEATURE_ATOMIC_SIZE as usize);
+                    let input_size = nc1hwc2_bytes(
+                        op.io.input_height,
+                        op.io.input_width,
+                        op.io.input_channels,
+                        op.io.input_dtype,
+                    );
                     create_tensor(op.io.input_index, input_size);
                     if !ew.input_b_is_const {
                         let sb = &prog.eng.surfaces[ew.input_b_index];
-                        let bc1 = (sb.dims_nhwc[3] as usize)
-                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                            * 2;
-                        let b_sz = (sb.dims_nhwc[2] as usize)
-                            * (sb.dims_nhwc[1] as usize)
-                            * bc1
-                            * (FEATURE_ATOMIC_SIZE as usize);
+                        let b_sz = nc1hwc2_bytes(
+                            sb.dims_nhwc[1],
+                            sb.dims_nhwc[2],
+                            sb.dims_nhwc[3],
+                            sb.dtype,
+                        );
                         create_tensor(ew.input_b_index, b_sz);
                     }
                 }
                 ScheduledOpKind::AtomTranspose(at) => {
                     for &in_idx in &at.inputs {
                         let s = &prog.eng.surfaces[in_idx];
-                        let c1 = (s.dims_nhwc[3] as usize)
-                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                            * 2;
-                        let sz = (s.dims_nhwc[2] as usize)
-                            * (s.dims_nhwc[1] as usize)
-                            * c1
-                            * (FEATURE_ATOMIC_SIZE as usize);
+                        let sz = nc1hwc2_bytes(
+                            s.dims_nhwc[1],
+                            s.dims_nhwc[2],
+                            s.dims_nhwc[3],
+                            s.dtype,
+                        );
                         create_tensor(in_idx, sz);
                     }
                 }
                 ScheduledOpKind::SpatialScatter2D(sc) => {
                     for &in_idx in &sc.inputs {
                         let s = &prog.eng.surfaces[in_idx];
-                        let c1 = (s.dims_nhwc[3] as usize)
-                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                            * 2;
-                        let sz = (s.dims_nhwc[2] as usize)
-                            * (s.dims_nhwc[1] as usize)
-                            * c1
-                            * (FEATURE_ATOMIC_SIZE as usize);
+                        let sz = nc1hwc2_bytes(
+                            s.dims_nhwc[1],
+                            s.dims_nhwc[2],
+                            s.dims_nhwc[3],
+                            s.dtype,
+                        );
                         create_tensor(in_idx, sz);
                     }
                 }
@@ -104,24 +115,22 @@ impl SchedulePass for BufferAliasPass {
                         (op.io.input_width as usize) * (op.io.input_height as usize) * 3
                     } else {
                         let s = &prog.eng.surfaces[op.io.input_index];
-                        let c1 = (s.dims_nhwc[3] as usize)
-                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                            * 2;
-                        (s.dims_nhwc[2] as usize)
-                            * (s.dims_nhwc[1] as usize)
-                            * c1
-                            * (FEATURE_ATOMIC_SIZE as usize)
+                        nc1hwc2_bytes(
+                            s.dims_nhwc[1],
+                            s.dims_nhwc[2],
+                            s.dims_nhwc[3],
+                            s.dtype,
+                        )
                     };
                     create_tensor(op.io.input_index, input_size);
                     if let Some((wt_idx, _)) = conv.dynamic_weight {
                         let sw = &prog.eng.surfaces[wt_idx];
-                        let wc1 = (sw.dims_nhwc[3] as usize)
-                            .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                            * 2;
-                        let w_sz = (sw.dims_nhwc[2] as usize)
-                            * (sw.dims_nhwc[1] as usize)
-                            * wc1
-                            * (FEATURE_ATOMIC_SIZE as usize);
+                        let w_sz = nc1hwc2_bytes(
+                            sw.dims_nhwc[1],
+                            sw.dims_nhwc[2],
+                            sw.dims_nhwc[3],
+                            sw.dtype,
+                        );
                         create_tensor(wt_idx, w_sz);
                     }
                     if let Some((b_idx, _, _)) = conv.ew_add {
@@ -129,13 +138,12 @@ impl SchedulePass for BufferAliasPass {
                     }
                 }
                 _ => {
-                    let c1 = (op.io.input_channels as usize)
-                        .div_ceil(FEATURE_ATOMIC_SIZE as usize)
-                        * 2;
-                    let input_size = (op.io.input_width as usize)
-                        * (op.io.input_height as usize)
-                        * c1
-                        * (FEATURE_ATOMIC_SIZE as usize);
+                    let input_size = nc1hwc2_bytes(
+                        op.io.input_height,
+                        op.io.input_width,
+                        op.io.input_channels,
+                        op.io.input_dtype,
+                    );
                     create_tensor(op.io.input_index, input_size);
                 }
             }
@@ -146,7 +154,18 @@ impl SchedulePass for BufferAliasPass {
             if matches!(op.kind, ScheduledOpKind::LutInit { .. }) {
                 continue;
             }
-            create_tensor(op.io.output_index, calc_raw_output_size(&op.io));
+            let is_graph_out = prog.eng.outputs.iter().any(|s| s.0 == op.io.output_index);
+            let out_sz = if self.fp16_io && is_graph_out {
+                nc1hwc2_bytes(
+                    op.io.output_height,
+                    op.io.output_width,
+                    op.io.output_channels,
+                    DType::Fp16,
+                )
+            } else {
+                calc_raw_output_size(&op.io)
+            };
+            create_tensor(op.io.output_index, out_sz);
         }
 
         // Per-branch zero-copy Concat buffer aliasing: any branch whose (scale, zp) matches

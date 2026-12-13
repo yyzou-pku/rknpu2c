@@ -350,7 +350,7 @@ pub fn split_tasks_f3(
             } else {
                 grp_bytes
             };
-            if req_wb_bytes > usable_wb_bytes {
+            if req_wb_bytes > usable_wb_bytes || (d > 4 && wt_bytes > usable_wb_bytes) {
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;

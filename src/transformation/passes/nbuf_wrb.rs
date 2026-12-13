@@ -207,6 +207,10 @@ impl SchedulePass for NbufWrbPass {
             let Some(cons_c) = is_eligible_wrb_conv(&prog.ops[next_i]) else {
                 continue;
             };
+            // Guard against Conv+LUT (e.g. GELU/SiLU) -> DWConv WRB hangs on RV1126B.
+            if prod_c.lut_id.is_some() && cons_c.depthwise {
+                continue;
+            }
             let Some(prod_wt_banks) = conv_wt_banks(&prog.ops[i], prod_c) else {
                 continue;
             };
