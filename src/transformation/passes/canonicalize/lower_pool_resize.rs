@@ -295,3 +295,74 @@ impl RewritePattern for ExpandResizeNearestPattern {
         Ok(true)
     }
 }
+
+/// Decompose large stride-1 same-padded `MaxPool(k > 8)` (e.g. SPP 9x9 / 13x13 in PP-YOLOE)
+/// into an exact chain of `<= 7x7` `MaxPool`s, since RV1126B PPU `0x6034` only encodes 3-bit
+/// `kh-1`/`kw-1` (`<= 8`).
+pub struct DecomposeLargeMaxPoolPattern;
+
+impl RewritePattern for DecomposeLargeMaxPoolPattern {
+    fn name(&self) -> &'static str {
+        "DecomposeLargeMaxPool"
+    }
+
+    fn scope(&self) -> MatchScope {
+        MatchScope::Ops(&["MaxPool"])
+    }
+
+    fn match_and_rewrite_op(
+        &self,
+        node_id: NodeId,
+        rewriter: &mut PatternRewriter<'_>,
+        _target: &TargetSpec,
+    ) -> Result<bool> {
+        let n = rewriter.graph.node(node_id).clone();
+        let GraphOp::MaxPool { kernel: [kh, kw], stride: [1, 1], pads: [pt, pl, pb, pr] } = n.op
+        else {
+            return Ok(false);
+        };
+        if kh != kw || kh <= 8 || kh % 2 == 0 {
+            return Ok(false);
+        }
+        let half = (kh - 1) / 2;
+        if pt != half || pl != half || pb != half || pr != half {
+            return Ok(false);
+        }
+        let mut step_ks: Vec<u32> = Vec::new();
+        let mut rem = kh - 1;
+        while rem > 6 {
+            step_ks.push(5);
+            rem -= 4;
+        }
+        if rem > 0 {
+            step_ks.push(rem + 1);
+        }
+        let mut cur_in = n.inputs[0];
+        let final_out = n.outputs[0];
+        let out_shape = rewriter.graph.tensors[final_out.0].shape.clone();
+        for (si, &sk) in step_ks.iter().enumerate() {
+            let sp = (sk - 1) / 2;
+            let cur_out = if si + 1 == step_ks.len() {
+                final_out
+            } else {
+                rewriter.graph.add_intermediate_like(
+                    format!("{}_mp{si}", n.name),
+                    final_out,
+                    out_shape.clone(),
+                )
+            };
+            rewriter.emit(
+                format!("{}_mp{si}", n.name),
+                GraphOp::MaxPool {
+                    kernel: [sk, sk],
+                    stride: [1, 1],
+                    pads: [sp, sp, sp, sp],
+                },
+                vec![cur_in],
+                vec![cur_out],
+            );
+            cur_in = cur_out;
+        }
+        Ok(true)
+    }
+}
