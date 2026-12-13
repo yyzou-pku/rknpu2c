@@ -117,6 +117,9 @@ pub enum ActKind {
     /// Parameterized HardSigmoid: clamp(alpha * x + beta, 0, 1).
     /// Stored as f32::to_bits() so ActKind remains Copy + Eq + Hash.
     HardSigmoid { alpha_bits: u32, beta_bits: u32 },
+    /// Shifted HardSigmoid for algebraic SE-residual fusion `x + x*hs(z) = x*(1 + hs(z))`:
+    /// `1.0 + clamp(alpha * x + beta, 0, 1)` in `[1, 2]`.
+    HardSigmoidPlusOne { alpha_bits: u32, beta_bits: u32 },
     HardSwish,
     Sigmoid,
     /// Clamped activation: clamp(x, min, max) (e.g. ReLU6 = Clip(0, 6)).
@@ -212,6 +215,11 @@ impl ActKind {
                 let b = f32::from_bits(beta_bits) as f64;
                 (a * x + b).clamp(0.0, 1.0)
             }
+            ActKind::HardSigmoidPlusOne { alpha_bits, beta_bits } => {
+                let a = f32::from_bits(alpha_bits) as f64;
+                let b = f32::from_bits(beta_bits) as f64;
+                (a * x + b).clamp(0.0, 1.0) + 1.0
+            }
             ActKind::HardSwish => x * (x / 6.0 + 0.5).clamp(0.0, 1.0),
             ActKind::Sigmoid => 1.0 / (1.0 + (-x).exp()),
             ActKind::Clip { min_bits, max_bits } => {
@@ -276,6 +284,14 @@ impl ActKind {
                 let x_lo = (b / a).abs();
                 let x_max = x_hi.max(x_lo).clamp(1.0, 5.80);
                 Some((x_max, 1.0, 0.0, 0.0))
+            }
+            ActKind::HardSigmoidPlusOne { alpha_bits, beta_bits } => {
+                let a = (f32::from_bits(alpha_bits) as f64).abs().max(1e-6);
+                let b = f32::from_bits(beta_bits) as f64;
+                let x_hi = ((1.0 - b) / a).abs();
+                let x_lo = (b / a).abs();
+                let x_max = x_hi.max(x_lo).clamp(1.0, 5.80);
+                Some((x_max, 2.0, 0.0, 0.0))
             }
             ActKind::HardSwish => Some((3.50, self.eval(3.50), 1.0, 0.0)),
             ActKind::Sigmoid => Some((12.00, 1.0, 0.0, 0.0)),

@@ -342,6 +342,91 @@ impl GraphPass for ActivationFusionPass {
                     changed = true;
                 }
             }
+
+            // Pattern 4:
+            //   s = Conv(..., act=HardSigmoid(a, b))
+            //   t = Mul(x, s)
+            //   y = Add(x, t)   (or Add(t, x))
+            // => s' = Conv(..., act=HardSigmoidPlusOne(a, b)) in [1, 2], y = Mul(x, s')
+            // Eliminates the full-resolution residual Add pass + intermediate buffer completely.
+            let n_nodes2 = graph.nodes.len();
+            for mul_idx in 0..n_nodes2 {
+                let mul_nid = NodeId(mul_idx);
+                if graph.node(mul_nid).dead || !matches!(graph.node(mul_nid).op, GraphOp::Mul) {
+                    continue;
+                }
+                let mul_ins = graph.node(mul_nid).inputs.clone();
+                if mul_ins.len() < 2 {
+                    continue;
+                }
+                let t_tid = graph.node(mul_nid).outputs[0];
+                if graph.outputs.contains(&t_tid) {
+                    continue;
+                }
+                let Some(add_nid) = graph.single_user(t_tid) else {
+                    continue;
+                };
+                if graph.node(add_nid).dead || !matches!(graph.node(add_nid).op, GraphOp::Add) {
+                    continue;
+                }
+                let add_ins = graph.node(add_nid).inputs.clone();
+                if add_ins.len() < 2 {
+                    continue;
+                }
+                // Identify (x_tid, s_tid) such that Add takes (x_tid, t_tid) in either order.
+                let (x_tid, s_tid) = if add_ins[0] == mul_ins[0] && add_ins[1] == t_tid
+                    || add_ins[1] == mul_ins[0] && add_ins[0] == t_tid
+                {
+                    (mul_ins[0], mul_ins[1])
+                } else if add_ins[0] == mul_ins[1] && add_ins[1] == t_tid
+                    || add_ins[1] == mul_ins[1] && add_ins[0] == t_tid
+                {
+                    (mul_ins[1], mul_ins[0])
+                } else {
+                    continue;
+                };
+                if graph.outputs.contains(&s_tid) || graph.single_user(s_tid) != Some(mul_nid) {
+                    continue;
+                }
+                let Some(conv_nid) = graph.tensors[s_tid.0].producer else {
+                    continue;
+                };
+                if graph.node(conv_nid).dead {
+                    continue;
+                }
+                let y_tid = graph.node(add_nid).outputs[0];
+                if graph.tensors[s_tid.0].dtype != crate::ir::graph::DType::Int8
+                    || graph.tensors[t_tid.0].dtype != crate::ir::graph::DType::Int8
+                    || graph.tensors[y_tid.0].dtype != crate::ir::graph::DType::Int8
+                {
+                    continue;
+                }
+                let hs_params = match graph.node(conv_nid).op {
+                    GraphOp::Conv {
+                        act: ActKind::HardSigmoid { alpha_bits, beta_bits },
+                        ..
+                    } => Some((alpha_bits, beta_bits)),
+                    _ => None,
+                };
+                let Some((alpha_bits, beta_bits)) = hs_params else {
+                    continue;
+                };
+                if x_tid == s_tid {
+                    continue;
+                }
+                if let GraphOp::Conv { act, .. } = &mut graph.node_mut(conv_nid).op {
+                    *act = ActKind::HardSigmoidPlusOne { alpha_bits, beta_bits };
+                }
+                graph.tensors[s_tid.0].quant = QuantParam::PerTensor {
+                    scale: 2.0 / 255.0,
+                    zp: -128,
+                };
+                graph.tensors[s_tid.0].qmeta.calib_range =
+                    Some(crate::ir::graph::ValueRange::new(1.0, 2.0));
+                graph.replace_op_output(mul_nid, 0, y_tid);
+                graph.erase_node(add_nid);
+                changed = true;
+            }
             if !changed {
                 break;
             }
