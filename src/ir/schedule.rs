@@ -252,6 +252,10 @@ pub struct ScheduledOp {
     /// When `Some(j)` (`j == i + 1`), tasks of `ops[i]` and `ops[j]` are emitted interleaved
     /// strip-by-strip (`ops[i].tasks[k]` -> NBUF_WRB -> `ops[j].tasks[k]`) with zero DDR traffic.
     pub wrb_strip_partner: Option<usize>,
+    /// When `Some(mp_i)`, an independent immediately-following `MaxPool` (PPU) op is co-issued
+    /// in parallel inside this Conv's (or strip-fused Conv pair's) tasks via combined
+    /// `GLOBAL_OP_EN` (`CNA+CORE+DPU | PPU+PPU_RDMA`) and `IRQ_MASK_DPU | IRQ_MASK_PPU`.
+    pub ppu_coissue_partner: Option<usize>,
 }
 
 impl ScheduledOp {
@@ -262,6 +266,7 @@ impl ScheduledOp {
             packed: PackedBufs::default(),
             tasks: Vec::new(),
             wrb_strip_partner: None,
+            ppu_coissue_partner: None,
         }
     }
 
@@ -334,26 +339,48 @@ impl<'a> ScheduledProgram<'a> {
             + self.tensor_offsets[idx]
     }
 
-    /// Returns `(op_idx, task_idx)` pairs in exact hardware execution order, interleaving
-    /// strip-fused `NBUF_WRB` producer/consumer pairs (`prod[k] -> cons[k]`).
-    pub fn emit_task_schedule(&self) -> Vec<(usize, usize)> {
+    /// Returns `((op_idx, task_idx), Option<(ppu_op_idx, ppu_task_idx)>)` in exact hardware
+    /// execution order, interleaving strip-fused `NBUF_WRB` producer/consumer pairs and
+    /// co-issuing independent `MaxPool` (PPU) tasks in parallel with `Conv` tasks.
+    pub fn emit_task_schedule(&self) -> Vec<((usize, usize), Option<(usize, usize)>)> {
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < self.ops.len() {
-            if let Some(j) = self.ops[i].wrb_strip_partner {
+            let mut group: Vec<(usize, usize)> = if let Some(j) = self.ops[i].wrb_strip_partner {
                 debug_assert_eq!(j, i + 1);
                 debug_assert_eq!(self.ops[i].tasks.len(), self.ops[j].tasks.len());
+                let mut v = Vec::with_capacity(self.ops[i].tasks.len() * 2);
                 for k in 0..self.ops[i].tasks.len() {
-                    out.push((i, k));
-                    out.push((j, k));
+                    v.push((i, k));
+                    v.push((j, k));
                 }
-                i += 2;
+                v
             } else {
-                for k in 0..self.ops[i].tasks.len() {
-                    out.push((i, k));
+                (0..self.ops[i].tasks.len()).map(|k| (i, k)).collect()
+            };
+            let next_i = if let Some(mp_i) = self.ops[i].ppu_coissue_partner {
+                let mp_n = self.ops[mp_i].tasks.len();
+                let g_n = group.len();
+                let mut ppu_slots = vec![None; g_n];
+                for mp_k in 0..mp_n {
+                    let slot = (mp_k * g_n) / mp_n;
+                    ppu_slots[slot] = Some((mp_i, mp_k));
                 }
-                i += 1;
-            }
+                for (primary, co) in group.drain(..).zip(ppu_slots) {
+                    out.push((primary, co));
+                }
+                mp_i + 1
+            } else {
+                for primary in group.drain(..) {
+                    out.push((primary, None));
+                }
+                if self.ops[i].wrb_strip_partner.is_some() {
+                    i + 2
+                } else {
+                    i + 1
+                }
+            };
+            i = next_i;
         }
         out
     }

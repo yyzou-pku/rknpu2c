@@ -60,6 +60,7 @@ pub fn emit_rknn_v1004(
             continue;
         }
         let strip_partner = op.wrb_strip_partner;
+        let ppu_partner = op.ppu_coissue_partner;
         let meta_op_i = strip_partner.unwrap_or(op_i);
         let meta_op = &prog.ops[meta_op_i];
         let emitted_op_idx = op_metas.len();
@@ -160,6 +161,11 @@ pub fn emit_rknn_v1004(
                 })
             }),
         };
+        let op_type = if ppu_partner.is_some() {
+            format!("{op_type}||MaxPool")
+        } else {
+            op_type
+        };
         let meta_task_count = if let Some(j) = strip_partner {
             (op.tasks.len() + prog.ops[j].tasks.len()) as u32
         } else {
@@ -172,7 +178,7 @@ pub fn emit_rknn_v1004(
             out_tensor,
         });
 
-        let step_tasks: Vec<(usize, usize)> = if let Some(j) = strip_partner {
+        let base_tasks: Vec<(usize, usize)> = if let Some(j) = strip_partner {
             let mut v = Vec::with_capacity(op.tasks.len() * 2);
             for k in 0..op.tasks.len() {
                 v.push((op_i, k));
@@ -182,8 +188,18 @@ pub fn emit_rknn_v1004(
         } else {
             (0..op.tasks.len()).map(|k| (op_i, k)).collect()
         };
+        let mut step_tasks: Vec<((usize, usize), Option<(usize, usize)>)> =
+            base_tasks.into_iter().map(|t| (t, None)).collect();
+        if let Some(mp_i) = ppu_partner {
+            let mp_n = prog.ops[mp_i].tasks.len();
+            let g_n = step_tasks.len();
+            for mp_k in 0..mp_n {
+                let slot = (mp_k * g_n) / mp_n;
+                step_tasks[slot].1 = Some((mp_i, mp_k));
+            }
+        }
 
-        for (cur_op_i, task_k) in step_tasks {
+        for ((cur_op_i, task_k), coissue) in step_tasks {
             let cur_op = &prog.ops[cur_op_i];
             let task = &cur_op.tasks[task_k];
             let ctx = EmitCtx {
@@ -221,7 +237,7 @@ pub fn emit_rknn_v1004(
                 weight_addr,
                 bias_addr: cur_op.packed.bias_arena_off,
             };
-            let en_mask: u32 = match &cur_op.kind {
+            let mut en_mask: u32 = match &cur_op.kind {
                 ScheduledOpKind::MaxPool(_)
                 | ScheduledOpKind::SpatialCrop2D(_)
                 | ScheduledOpKind::SpatialScatter2D(_) => GLOBAL_OP_PPU_RDMA,
@@ -231,7 +247,7 @@ pub fn emit_rknn_v1004(
                 ScheduledOpKind::Conv(_) => GLOBAL_OP_CONV_ALL,
                 _ => GLOBAL_OP_DPU_RDMA,
             };
-            let imask: u32 = if matches!(
+            let mut imask: u32 = if matches!(
                 cur_op.kind,
                 ScheduledOpKind::MaxPool(_)
                     | ScheduledOpKind::SpatialCrop2D(_)
@@ -265,6 +281,39 @@ pub fn emit_rknn_v1004(
                 addrs
             };
             let mut regs = emit_regcmd_f3(&cur_op.io, &cur_op.kind, task, &task_addrs, &ctx);
+            if let Some((mp_i, mp_k)) = coissue {
+                let mp_op = &prog.ops[mp_i];
+                let mp_task = &mp_op.tasks[mp_k];
+                let mp_addrs = RegCmdAddrs {
+                    input_addr: prog.tensor_addr(mp_op.io.input_index),
+                    input_b_addr: 0,
+                    output_addr: prog.tensor_addr(mp_op.io.output_index),
+                    weight_addr: 0,
+                    bias_addr: 0,
+                };
+                let mp_ctx = EmitCtx {
+                    luts: &prog.eng.luts,
+                    fp16_io,
+                    is_last_op: false,
+                };
+                let mut mp_regs =
+                    emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &mp_addrs, &mp_ctx);
+                // Strip primary trailing GLOBAL_OP_EN, append PPU regs (keeping its trailing
+                // GLOBAL_OP_EN placeholder which the loop below rewrites with combined en_mask).
+                let pop_open = |v: &mut Vec<u64>| {
+                    if let Some(&last) = v.last() {
+                        let tgt = ((last >> 48) & 0xffff) as u32;
+                        let reg = (last & 0xffff) as u32;
+                        if tgt == TARGET_GLOBAL && reg == REG_GLOBAL_OP_EN {
+                            v.pop();
+                        }
+                    }
+                };
+                pop_open(&mut regs);
+                regs.append(&mut mp_regs);
+                en_mask |= GLOBAL_OP_PPU_RDMA;
+                imask |= IRQ_MASK_PPU;
+            }
             let raw_u64 = regs.len();
             let packed = prog.task_packed[g] as usize;
             regs.resize(packed, 0);
@@ -316,7 +365,13 @@ pub fn emit_rknn_v1004(
             td[32..40].copy_from_slice(&(prog.task_offs[g] as u64).to_le_bytes());
             g += 1;
         }
-        op_i = if strip_partner.is_some() { op_i + 2 } else { op_i + 1 };
+        op_i = if let Some(mp_i) = ppu_partner {
+            mp_i + 1
+        } else if strip_partner.is_some() {
+            op_i + 2
+        } else {
+            op_i + 1
+        };
     }
 
     // Assemble contiguous Misc and Weights buffers

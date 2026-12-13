@@ -508,9 +508,112 @@ impl SchedulePass for NbufWrbPass {
             i = cons_idx + 1;
         }
 
-        if linked > 0 || strip_linked > 0 {
+        // Pass 3: Multi-Engine Hardware Co-Issue (`CNA+CORE+DPU || PPU`).
+        // When an independent `MaxPool` (PPU-only) immediately follows a `Conv` (or strip-fused
+        // `Conv -> Conv` pair) with `conv_tasks >= mp_tasks`, pack each PPU task into a Conv
+        // task with combined `GLOBAL_OP_EN` (`0x7d`/`0x7f`) and `IRQ_MASK_DPU | IRQ_MASK_PPU`
+        // so both engines execute simultaneously with zero standalone PPU latency.
+        let mut ppu_coissued = 0usize;
+        let mut idx = 0usize;
+        while idx < num_ops {
+            let strip_j = prog.ops[idx].wrb_strip_partner;
+            let next_after = if let Some(j) = strip_j { j + 1 } else { idx + 1 };
+            if next_after < num_ops
+                && matches!(prog.ops[idx].kind, ScheduledOpKind::Conv(_))
+                && matches!(prog.ops[next_after].kind, ScheduledOpKind::MaxPool(_))
+            {
+                let mp_in = prog.ops[next_after].io.input_index;
+                let mp_out = prog.ops[next_after].io.output_index;
+                let dep_on_conv = mp_in == prog.ops[idx].io.output_index
+                    || strip_j.is_some_and(|j| mp_in == prog.ops[j].io.output_index)
+                    || mp_out == prog.ops[idx].io.input_index
+                    || strip_j.is_some_and(|j| mp_out == prog.ops[j].io.input_index);
+                let conv_tasks = prog.ops[idx].tasks.len()
+                    + strip_j.map_or(0, |j| prog.ops[j].tasks.len());
+                let mp_tasks = prog.ops[next_after].tasks.len();
+                if !dep_on_conv && mp_tasks > 0 && conv_tasks >= mp_tasks {
+                    // Re-tile MaxPool along HEIGHT (keeping full `hw_max_ow` width bursts to
+                    // preserve DDR burst efficiency) so `mp_tasks` closely matches `conv_tasks`
+                    // and each PPU task finishes within its partner Conv task's window.
+                    if conv_tasks >= mp_tasks * 2 {
+                        if let ScheduledOpKind::MaxPool(pool) = &prog.ops[next_after].kind {
+                            let io = &prog.ops[next_after].io;
+                            let full_iw = io.input_width;
+                            let full_ih = io.input_height;
+                            let full_ow = io.output_width;
+                            let full_oh = io.output_height;
+                            let kw = if pool.kw > 0 { pool.kw } else { 5 };
+                            let kh = if pool.kh > 0 { pool.kh } else { 5 };
+                            let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
+                            let sy = if pool.stride_y > 0 { pool.stride_y } else { 1 };
+                            let p_left = pool.pad_left;
+                            let p_right = pool.pad_right;
+                            let p_top = pool.pad_top;
+                            let p_bottom = pool.pad_bottom;
+                            let buffered_rows = kh.saturating_sub(1).max(1);
+                            let hw_max_ow = (64 / buffered_rows).max(1);
+                            let w_tiles = full_ow.div_ceil(hw_max_ow).max(1) as usize;
+                            let h_splits = (conv_tasks / w_tiles).max(1) as u32;
+                            if h_splits > 1 && full_oh >= h_splits * 4 {
+                                let tile_oh = full_oh.div_ceil(h_splits);
+                                let mut fine_tasks = Vec::new();
+                                let mut y0 = 0u32;
+                                while y0 < full_oh {
+                                    let oh = tile_oh.min(full_oh - y0);
+                                    let pad_t = if y0 == 0 { p_top } else { 0 };
+                                    let pad_b = if y0 + oh >= full_oh { p_bottom } else { 0 };
+                                    let raw_y0 = (y0 * sy) as i32 - p_top as i32;
+                                    let in_y0 = raw_y0.max(0) as u32;
+                                    let raw_y1 = ((y0 + oh - 1) * sy + kh) as i32 - p_top as i32;
+                                    let in_y1 = full_ih.min(raw_y1.max(1) as u32);
+                                    let ih = in_y1 - in_y0;
+                                    let mut x0 = 0u32;
+                                    while x0 < full_ow {
+                                        let ow = hw_max_ow.min(full_ow - x0);
+                                        let pad_l = if x0 == 0 { p_left } else { 0 };
+                                        let pad_r = if x0 + ow >= full_ow { p_right } else { 0 };
+                                        let raw_x0 = (x0 * sx) as i32 - p_left as i32;
+                                        let in_x0 = raw_x0.max(0) as u32;
+                                        let raw_x1 =
+                                            ((x0 + ow - 1) * sx + kw) as i32 - p_left as i32;
+                                        let in_x1 = full_iw.min(raw_x1.max(1) as u32);
+                                        let iw = in_x1 - in_x0;
+                                        fine_tasks.push(crate::backend::task_split::SplitTask {
+                                            num: fine_tasks.len() as u32,
+                                            input_offset: (in_y0 * full_iw + in_x0) * 16,
+                                            output_offset: (y0 * full_ow + x0) * 16,
+                                            input_height: ih,
+                                            output_height: oh,
+                                            input_banks: iw,
+                                            weights_banks: ow,
+                                            pad_left: pad_l,
+                                            pad_right: pad_r,
+                                            pad_top: pad_t,
+                                            pad_bottom: pad_b,
+                                            ..Default::default()
+                                        });
+                                        x0 += ow;
+                                    }
+                                    y0 += oh;
+                                }
+                                if !fine_tasks.is_empty() && fine_tasks.len() <= conv_tasks {
+                                    prog.ops[next_after].tasks = fine_tasks;
+                                }
+                            }
+                        }
+                    }
+                    prog.ops[idx].ppu_coissue_partner = Some(next_after);
+                    ppu_coissued += 1;
+                    idx = next_after + 1;
+                    continue;
+                }
+            }
+            idx = next_after;
+        }
+
+        if linked > 0 || strip_linked > 0 || ppu_coissued > 0 {
             eprintln!(
-                "[nbuf_wrb] Linked {linked} single-task + {strip_linked} strip-fused Conv->Conv edge(s) via RV1126B NBUF_WRB (saved {} KiB scratch)",
+                "[nbuf_wrb] Linked {linked} single-task + {strip_linked} strip-fused Conv->Conv edge(s) + {ppu_coissued} Conv||MaxPool multi-engine co-issue(s) via RV1126B (saved {} KiB scratch)",
                 saved_scratch_bytes / 1024
             );
         }

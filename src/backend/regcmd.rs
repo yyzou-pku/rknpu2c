@@ -875,15 +875,17 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
 fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
     let iw = if task.input_banks > 0 { task.input_banks } else { io.input_width };
     let ow = if task.weights_banks > 0 { task.weights_banks } else { io.output_width };
-    let (ih, oh, ic, oc) = (io.input_height, io.output_height, io.input_channels, io.output_channels);
+    let ih = if task.input_height > 0 { task.input_height } else { io.input_height };
+    let oh = if task.output_height > 0 { task.output_height } else { io.output_height };
+    let (ic, oc) = (io.input_channels, io.output_channels);
     let kw = if pool.kw > 0 { pool.kw } else { 5 };
     let kh = if pool.kh > 0 { pool.kh } else { 5 };
     let sy = if pool.stride_y > 0 { pool.stride_y } else { 1 };
     let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
     let pv = (pool.pad_val as u32) & 0x7ffff;
-    let out_plane = oh * io.output_width * 16;
+    let out_plane = io.output_height * io.output_width * 16;
     let in_line = io.input_width * 16;
-    let in_plane = ih * io.input_width * 16;
+    let in_plane = io.input_height * io.input_width * 16;
     r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
     r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
     r_ppu(regs, 0x600c, iw - 1);
