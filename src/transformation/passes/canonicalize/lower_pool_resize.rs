@@ -264,7 +264,9 @@ impl RewritePattern for ExpandResizeNearestPattern {
         let GraphOp::ResizeNearest { scale_h, scale_w } = n.op else {
             return Ok(false);
         };
-        if !(scale_h == scale_w && scale_h > 2 && scale_h.is_power_of_two()) {
+        // RV1126B DPU supports 2x, 4x, and 8x nearest-neighbor upsampling natively in a single pass;
+        // only decompose larger power-of-two scales (> 8) into chained 2x steps.
+        if !(scale_h == scale_w && scale_h > 8 && scale_h.is_power_of_two()) {
             return Ok(false);
         }
         let steps = scale_h.trailing_zeros() as usize;

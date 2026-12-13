@@ -1343,6 +1343,16 @@ fn emit_atom_transpose(
 
 fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
     let (iw, ih, ow) = (io.input_width, io.input_height, io.output_width);
+    let scale = (ow / iw.max(1)).max(2);
+    debug_assert!(matches!(scale, 2 | 4 | 8), "unsupported native Resize scale {scale}");
+    let rep = scale - 1;
+    let wdma_burst = ((16 / scale) - 1) << 8;
+    let bs_ow_cfg = 0x0002_0000 | (rep * 0x111);
+    let (dup_map_lo, dup_map_hi) = match scale {
+        4 => (0x0000_16dbu32, 0x0u32),
+        8 => (0x0000_1fffu32, 0x2u32),
+        _ => (RDMA_RESIZE_DUPLICATE_MAP, 0x0u32),
+    };
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
     r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
     r_dpu(regs, 0x400c, DPU_FEAT_FLY_WDMA);
@@ -1352,16 +1362,16 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     r_dpu(regs, 0x401c, ow);
     r_dpu(regs, 0x4020, ow - 1);
     r_dpu(regs, 0x4024, ih - 1);
-    r_dpu(regs, 0x4028, (ow << 16) | ow);
+    r_dpu(regs, 0x4028, ((rep * ow) << 16) | (rep * ow));
     r_dpu(regs, 0x402c, 0x0000_000f);
-    r_dpu(regs, 0x4030, (0x000f << 16) | DPU_WDMA_RESIZE);
+    r_dpu(regs, 0x4030, (0x000f << 16) | wdma_burst);
     r_dpu(regs, 0x4034, ((ih - 1) << 16) | (ow - 1));
     r_dpu(regs, 0x4038, DPU_BS_CFG_BYPASS);
     r_dpu(regs, 0x403c, 0);
     r_dpu(regs, 0x4044, DPU_BS_MUL_CFG_BYPASS);
     r_dpu(regs, 0x4048, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x404c, DPU_CLIP_MAX_I32);
-    r_dpu(regs, 0x4050, DPU_BS_OW_CFG_RESIZE);
+    r_dpu(regs, 0x4050, bs_ow_cfg);
     r_dpu(regs, 0x4058, DPU_CLIP_MIN_I32);
     r_dpu(regs, 0x405c, DPU_CLIP_MAX_I32);
     r_dpu(regs, 0x4060, DPU_BN_CFG_BYPASS_F3);
@@ -1379,7 +1389,7 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     r_dpu(regs, 0x40ac, 0);
     r_dpu(regs, 0x40b0, DPU_OUT_CVT_SCALE_ID);
     r_dpu(regs, 0x40b4, 0);
-    r_dpu(regs, 0x40b8, ow);
+    r_dpu(regs, 0x40b8, rep * ow);
     r_dpu(regs, 0x40bc, 0);
     r_dpu(regs, 0x40c0, DPU_F3_EXT_40C0_STANDALONE);
     r_dpu(regs, 0x40c8, 0);
@@ -1394,8 +1404,9 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     r_rdma(regs, 0x5038, 0);
     r_rdma(regs, 0x5040, 0);
     r_rdma(regs, 0x5044, RDMA_FEAT_FLY_RESIZE);
-    r_rdma(regs, 0x5048, RDMA_RESIZE_DUPLICATE_MAP);
-    for r in [0x504c, 0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
+    r_rdma(regs, 0x5048, dup_map_lo);
+    r_rdma(regs, 0x504c, dup_map_hi);
+    for r in [0x5064, 0x506c, 0x5078, 0x507c] { r_rdma(regs, r, 0); }
     emit_global_op_en(regs, GLOBAL_OP_DPU_RDMA);
 }
 
