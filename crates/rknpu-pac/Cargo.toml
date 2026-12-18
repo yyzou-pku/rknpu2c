@@ -1,0 +1,8 @@
+[package]
+name = "rknpu-pac"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Safe Rust Peripheral Access Crate (PAC) and RegCmd builder/disassembler generated from CMSIS-SVD for Rockchip RKNPU"
+
+[build-dependencies]
+svd-parser = "0.14"

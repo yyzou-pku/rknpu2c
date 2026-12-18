@@ -302,8 +302,7 @@ pub fn emit_rknn_v1004(
                 // GLOBAL_OP_EN placeholder which the loop below rewrites with combined en_mask).
                 let pop_open = |v: &mut Vec<u64>| {
                     if let Some(&last) = v.last() {
-                        let tgt = ((last >> 48) & 0xffff) as u32;
-                        let reg = (last & 0xffff) as u32;
+                        let (tgt, reg, _) = rknpu_pac::f3::unpack_word(last);
                         if tgt == TARGET_GLOBAL && reg == REG_GLOBAL_OP_EN {
                             v.pop();
                         }
@@ -330,8 +329,7 @@ pub fn emit_rknn_v1004(
             };
 
             for e in 0..raw_u64 {
-                let etgt = ((regs[e] >> 48) & 0xffff) as u32;
-                let ereg = (regs[e] & 0xffff) as u32;
+                let (etgt, ereg, _) = rknpu_pac::f3::unpack_word(regs[e]);
                 let is_open = etgt == TARGET_GLOBAL && ereg == REG_GLOBAL_OP_EN;
                 if !is_open {
                     continue;
@@ -340,10 +338,10 @@ pub fn emit_rknn_v1004(
                     e + 3 < packed,
                     "task {g} regcmd buffer too small for PC chaining (e={e}, packed={packed})"
                 );
-                regs[e] = ((TARGET_PC as u64) << 48) | ((next_addr as u64) << 16) | (REG_PC_BASE_ADDR as u64);
-                regs[e + 1] = ((TARGET_PC as u64) << 48) | ((next_amt as u64) << 16) | (REG_PC_REG_AMOUNTS as u64);
-                regs[e + 2] = (TARGET_PC_SYNC as u64) << 48;
-                regs[e + 3] = ((TARGET_GLOBAL as u64) << 48) | ((en_mask as u64) << 16) | (REG_GLOBAL_OP_EN as u64);
+                regs[e] = rknpu_pac::f3::pack_word(TARGET_PC, REG_PC_BASE_ADDR, next_addr);
+                regs[e + 1] = rknpu_pac::f3::pack_word(TARGET_PC, REG_PC_REG_AMOUNTS, next_amt);
+                regs[e + 2] = rknpu_pac::f3::pack_word(TARGET_PC_SYNC, 0, 0);
+                regs[e + 3] = rknpu_pac::f3::pack_word(TARGET_GLOBAL, REG_GLOBAL_OP_EN, en_mask);
                 break;
             }
 

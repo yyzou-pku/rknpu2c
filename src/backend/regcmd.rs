@@ -9,23 +9,18 @@ use crate::ir::schedule::{
     ScheduledOpKind, SpatialConcatDesc, SpatialSliceDesc, TensorIoMeta,
 };
 
-// ---------------------------------------------------------------------------
-// Hardware target IDs & global command opcodes
-// ---------------------------------------------------------------------------
-pub(crate) const TARGET_PC_SYNC: u32 = 0x0041;
-pub(crate) const TARGET_GLOBAL: u32 = 0x0081;
-pub(crate) const TARGET_PC: u32 = 0x0101;
-const TARGET_CNA: u32 = 0x0201;
-pub(crate) const TARGET_NBUF_WRB: u32 = 0x0401;
-const TARGET_CORE: u32 = 0x0801;
-const TARGET_DPU: u32 = 0x1001;
-const TARGET_DPU_RDMA: u32 = 0x2001;
-const TARGET_PPU: u32 = 0x4001;
-const TARGET_PPU_RDMA: u32 = 0x8001;
+use rknpu_pac::f3::{self as pac, RegCmdBuf};
 
-pub(crate) const REG_GLOBAL_OP_EN: u32 = 0x0008;
-pub(crate) const REG_PC_BASE_ADDR: u32 = 0x0010;
-pub(crate) const REG_PC_REG_AMOUNTS: u32 = 0x0014;
+// ---------------------------------------------------------------------------
+// Hardware target IDs & global command opcodes (sourced from rknpu-pac::f3)
+// ---------------------------------------------------------------------------
+pub(crate) use pac::{
+    TARGET_CNA, TARGET_DPU, TARGET_DPU_RDMA, TARGET_GLOBAL, TARGET_PC, TARGET_PC_SYNC,
+};
+
+pub(crate) const REG_GLOBAL_OP_EN: u32 = pac::global::operation_enable::ADDR;
+pub(crate) const REG_PC_BASE_ADDR: u32 = pac::pc::base_address::ADDR;
+pub(crate) const REG_PC_REG_AMOUNTS: u32 = pac::pc::register_amounts::ADDR;
 
 /// Global op-enable bitmasks (`GLOBAL_OP_EN 0x0808`).
 pub(crate) const GLOBAL_OP_DPU_RDMA: u32 = (1 << 4) | (1 << 3); // 0x18: DPU + DPU_RDMA
@@ -175,7 +170,6 @@ const RDMA_FEAT_CONV_DW: u32 = 0x4000_0012; // [F3-EXT] CORE input, conv_mode=1 
 const RDMA_FEAT_CONV_FP16: u32 = 0x4001_0050; // [F3-EXT] CORE input, proc/in=FP16
 
 const RDMA_RESIZE_DUPLICATE_MAP: u32 = 0x0000_1249; // 2x2 pixel duplication pattern
-const PPU_OP_MODE_MAXPOOL_I8: u32 = 0x0011; // 0x6024 PPU_OPERATION_MODE_CFG: [1:0]=MaxPool, [4]=PPU_RDMA, [7:5]=INT8
 const PPU_RDMA_MISC_I8: u32 = 0x0000_0040;
 
 #[inline]
@@ -189,20 +183,12 @@ pub(crate) fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {
 
 #[inline]
 fn emit_raw(regs: &mut Vec<u64>, target: u32, reg: u32, val: u32) {
-    regs.push(((target as u64) << 48) | ((val as u64) << 16) | (reg as u64));
+    regs.push(pac::pack_word(target, reg, val));
 }
 
 #[inline]
 fn r_cna(regs: &mut Vec<u64>, reg: u32, val: u32) {
     emit_raw(regs, TARGET_CNA, reg, val);
-}
-#[inline]
-fn r_wrb(regs: &mut Vec<u64>, reg: u32, val: u32) {
-    emit_raw(regs, TARGET_NBUF_WRB, reg, val);
-}
-#[inline]
-fn r_core(regs: &mut Vec<u64>, reg: u32, val: u32) {
-    emit_raw(regs, TARGET_CORE, reg, val);
 }
 #[inline]
 fn r_dpu(regs: &mut Vec<u64>, reg: u32, val: u32) {
@@ -213,20 +199,12 @@ fn r_rdma(regs: &mut Vec<u64>, reg: u32, val: u32) {
     emit_raw(regs, TARGET_DPU_RDMA, reg, val);
 }
 #[inline]
-fn r_ppu(regs: &mut Vec<u64>, reg: u32, val: u32) {
-    emit_raw(regs, TARGET_PPU, reg, val);
-}
-#[inline]
-fn r_ppu_rdma(regs: &mut Vec<u64>, reg: u32, val: u32) {
-    emit_raw(regs, TARGET_PPU_RDMA, reg, val);
-}
-#[inline]
 fn emit_pc_sync(regs: &mut Vec<u64>) {
-    emit_raw(regs, TARGET_PC_SYNC, 0x0000, 0x0000);
+    RegCmdBuf::new(regs).pc_sync();
 }
 #[inline]
 fn emit_global_op_en(regs: &mut Vec<u64>, mask: u32) {
-    emit_raw(regs, TARGET_GLOBAL, REG_GLOBAL_OP_EN, mask);
+    RegCmdBuf::new(regs).global().operation_enable_raw(mask);
 }
 
 #[inline]
@@ -886,40 +864,64 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
     let out_plane = io.output_height * io.output_width * 16;
     let in_line = io.input_width * 16;
     let in_plane = io.input_height * io.input_width * 16;
-    r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
-    r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
-    r_ppu(regs, 0x600c, iw - 1);
-    r_ppu(regs, 0x6010, ih - 1);
-    r_ppu(regs, 0x6014, ic - 1);
-    r_ppu(regs, 0x6018, ow - 1);
-    r_ppu(regs, 0x601c, oh - 1);
-    r_ppu(regs, 0x6020, oc - 1);
-    r_ppu(regs, 0x6024, (((io.output_width - ow) & 0x1fff) << 16) | PPU_OP_MODE_MAXPOOL_I8);
-    r_ppu(
-        regs,
-        0x6034,
-        (((sy - 1) & 0xf) << 20) | (((sx - 1) & 0xf) << 16) | (((kh - 1) & 0x7) << 8) | ((kw - 1) & 0x7),
-    );
-    r_ppu(regs, 0x6038, 0);
-    r_ppu(regs, 0x603c, 0);
-    r_ppu(
-        regs,
-        0x6040,
-        ((task.pad_bottom & 7) << 12) | ((task.pad_right & 7) << 8) | ((task.pad_top & 7) << 4) | (task.pad_left & 7),
-    );
-    for r in [0x6044, 0x6048, 0x604c, 0x6050, 0x6054, 0x6058, 0x605c] { r_ppu(regs, r, pv); }
-    r_ppu(regs, 0x6070, addrs.output_addr + task.output_offset);
-    r_ppu(regs, 0x607c, out_plane);
-    r_ppu(regs, 0x6084, out_plane);
-    r_ppu(regs, 0x60dc, 0);
-    r_ppu_rdma(regs, 0x700c, iw - 1);
-    r_ppu_rdma(regs, 0x7010, ih - 1);
-    r_ppu_rdma(regs, 0x7014, ic - 1);
-    r_ppu_rdma(regs, 0x701c, addrs.input_addr + task.input_offset);
-    r_ppu_rdma(regs, 0x7024, in_line);
-    r_ppu_rdma(regs, 0x7028, in_plane);
-    r_ppu_rdma(regs, 0x7030, PPU_RDMA_MISC_I8);
-    emit_global_op_en(regs, GLOBAL_OP_PPU_RDMA);
+    let mut cmd = RegCmdBuf::new(regs);
+    cmd.ppu().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
+    cmd.ppu_rdma().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
+    cmd.ppu()
+        .data_cube_in_width(|w| w.bits12_0(iw - 1))
+        .data_cube_in_height(|w| w.bits12_0(ih - 1))
+        .data_cube_in_channel(|w| w.bits12_0(ic - 1))
+        .data_cube_out_width(|w| w.bits12_0(ow - 1))
+        .data_cube_out_height(|w| w.bits12_0(oh - 1))
+        .data_cube_out_channel(|w| w.bits12_0(oc - 1))
+        .operation_mode_cfg(|w| {
+            w.pool_mode(1)
+                .rdma_en(true)
+                .in_precision(0)
+                .ow_skip(io.output_width - ow)
+        })
+        .pooling_kernel_cfg(|w| {
+            w.kw_m1(kw - 1)
+                .kh_m1(kh - 1)
+                .stride_x_m1(sx - 1)
+                .stride_y_m1(sy - 1)
+        })
+        .recip_kernel_width_raw(0)
+        .recip_kernel_height_raw(0)
+        .pooling_padding_cfg(|w| {
+            w.pad_left(task.pad_left)
+                .pad_top(task.pad_top)
+                .pad_right(task.pad_right)
+                .pad_bottom(task.pad_bottom)
+        })
+        .padding_value_1(|w| w.bits18_0(pv))
+        .padding_value_2(|w| w.bits18_0(pv))
+        .padding_value_3(|w| w.bits18_0(pv))
+        .padding_value_4(|w| w.bits18_0(pv))
+        .padding_value_5(|w| w.bits18_0(pv))
+        .padding_value_6(|w| w.bits18_0(pv))
+        .padding_value_7(|w| w.bits18_0(pv))
+        .dst_base_addr_raw(addrs.output_addr + task.output_offset)
+        .dst_surf_stride_raw(out_plane)
+        .data_format_raw(out_plane)
+        .misc_ctrl_raw(0);
+    cmd.ppu_rdma()
+        .cube_in_width(|w| w.bits12_0(iw - 1))
+        .cube_in_height(|w| w.bits12_0(ih - 1))
+        .cube_in_channel(|w| w.bits12_0(ic - 1))
+        .src_base_addr_raw(addrs.input_addr + task.input_offset)
+        .src_line_stride_raw(in_line)
+        .src_surf_stride_raw(in_plane)
+        .rdma_cfg_raw(PPU_RDMA_MISC_I8);
+    cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
 }
 
 fn emit_spatial_crop_2d(
@@ -936,33 +938,49 @@ fn emit_spatial_crop_2d(
     let in_line = full_iw * 16;
     let in_plane = full_ih * full_iw * 16;
     let out_plane = ch * cw * 16;
-    r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
-    r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
-    r_ppu(regs, 0x600c, sw - 1);
-    r_ppu(regs, 0x6010, ch - 1);
-    r_ppu(regs, 0x6014, c - 1);
-    r_ppu(regs, 0x6018, sw - 1);
-    r_ppu(regs, 0x601c, ch - 1);
-    r_ppu(regs, 0x6020, c - 1);
-    r_ppu(regs, 0x6024, (((cw - sw) & 0x1fff) << 16) | PPU_OP_MODE_MAXPOOL_I8);
-    r_ppu(regs, 0x6034, 0);
-    r_ppu(regs, 0x6038, 0);
-    r_ppu(regs, 0x603c, 0);
-    r_ppu(regs, 0x6040, 0);
-    for r in [0x6044, 0x6048, 0x604c, 0x6050] { r_ppu(regs, r, 0); }
-    for r in [0x6054, 0x6058, 0x605c] { r_ppu(regs, r, 0); }
-    r_ppu(regs, 0x6070, addrs.output_addr + task.output_offset);
-    r_ppu(regs, 0x607c, out_plane);
-    r_ppu(regs, 0x6084, out_plane);
-    r_ppu(regs, 0x60dc, 0);
-    r_ppu_rdma(regs, 0x700c, sw - 1);
-    r_ppu_rdma(regs, 0x7010, ch - 1);
-    r_ppu_rdma(regs, 0x7014, c - 1);
-    r_ppu_rdma(regs, 0x701c, addrs.input_addr + in_off);
-    r_ppu_rdma(regs, 0x7024, in_line);
-    r_ppu_rdma(regs, 0x7028, in_plane);
-    r_ppu_rdma(regs, 0x7030, PPU_RDMA_MISC_I8);
-    emit_global_op_en(regs, GLOBAL_OP_PPU_RDMA);
+    let mut cmd = RegCmdBuf::new(regs);
+    cmd.ppu().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
+    cmd.ppu_rdma().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
+    cmd.ppu()
+        .data_cube_in_width(|w| w.bits12_0(sw - 1))
+        .data_cube_in_height(|w| w.bits12_0(ch - 1))
+        .data_cube_in_channel(|w| w.bits12_0(c - 1))
+        .data_cube_out_width(|w| w.bits12_0(sw - 1))
+        .data_cube_out_height(|w| w.bits12_0(ch - 1))
+        .data_cube_out_channel(|w| w.bits12_0(c - 1))
+        .operation_mode_cfg(|w| w.pool_mode(1).rdma_en(true).in_precision(0).ow_skip(cw - sw))
+        .pooling_kernel_cfg_raw(0)
+        .recip_kernel_width_raw(0)
+        .recip_kernel_height_raw(0)
+        .pooling_padding_cfg_raw(0)
+        .padding_value_1_raw(0)
+        .padding_value_2_raw(0)
+        .padding_value_3_raw(0)
+        .padding_value_4_raw(0)
+        .padding_value_5_raw(0)
+        .padding_value_6_raw(0)
+        .padding_value_7_raw(0)
+        .dst_base_addr_raw(addrs.output_addr + task.output_offset)
+        .dst_surf_stride_raw(out_plane)
+        .data_format_raw(out_plane)
+        .misc_ctrl_raw(0);
+    cmd.ppu_rdma()
+        .cube_in_width(|w| w.bits12_0(sw - 1))
+        .cube_in_height(|w| w.bits12_0(ch - 1))
+        .cube_in_channel(|w| w.bits12_0(c - 1))
+        .src_base_addr_raw(addrs.input_addr + in_off)
+        .src_line_stride_raw(in_line)
+        .src_surf_stride_raw(in_plane)
+        .rdma_cfg_raw(PPU_RDMA_MISC_I8);
+    cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
 }
 
 fn emit_spatial_scatter_2d(
@@ -982,33 +1000,54 @@ fn emit_spatial_scatter_2d(
     let in_line = tw * 16;
     let in_plane = th * tw * 16;
     let out_plane = full_oh * full_ow * 16;
-    r_ppu(regs, 0x6004, S_POINTER_PP_GRP0);
-    r_ppu_rdma(regs, 0x7004, S_POINTER_PP_GRP0);
-    r_ppu(regs, 0x600c, sw - 1);
-    r_ppu(regs, 0x6010, th - 1);
-    r_ppu(regs, 0x6014, c - 1);
-    r_ppu(regs, 0x6018, sw - 1);
-    r_ppu(regs, 0x601c, th - 1);
-    r_ppu(regs, 0x6020, c - 1);
-    r_ppu(regs, 0x6024, (((full_ow - sw) & 0x1fff) << 16) | PPU_OP_MODE_MAXPOOL_I8);
-    r_ppu(regs, 0x6034, 0);
-    r_ppu(regs, 0x6038, 0);
-    r_ppu(regs, 0x603c, 0);
-    r_ppu(regs, 0x6040, 0);
-    for r in [0x6044, 0x6048, 0x604c, 0x6050] { r_ppu(regs, r, 0); }
-    for r in [0x6054, 0x6058, 0x605c] { r_ppu(regs, r, 0); }
-    r_ppu(regs, 0x6070, addrs.output_addr + out_off);
-    r_ppu(regs, 0x607c, out_plane);
-    r_ppu(regs, 0x6084, out_plane);
-    r_ppu(regs, 0x60dc, 0);
-    r_ppu_rdma(regs, 0x700c, sw - 1);
-    r_ppu_rdma(regs, 0x7010, th - 1);
-    r_ppu_rdma(regs, 0x7014, c - 1);
-    r_ppu_rdma(regs, 0x701c, addrs.input_addr + task.input_offset);
-    r_ppu_rdma(regs, 0x7024, in_line);
-    r_ppu_rdma(regs, 0x7028, in_plane);
-    r_ppu_rdma(regs, 0x7030, PPU_RDMA_MISC_I8);
-    emit_global_op_en(regs, GLOBAL_OP_PPU_RDMA);
+    let mut cmd = RegCmdBuf::new(regs);
+    cmd.ppu().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
+    cmd.ppu_rdma().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
+    cmd.ppu()
+        .data_cube_in_width(|w| w.bits12_0(sw - 1))
+        .data_cube_in_height(|w| w.bits12_0(th - 1))
+        .data_cube_in_channel(|w| w.bits12_0(c - 1))
+        .data_cube_out_width(|w| w.bits12_0(sw - 1))
+        .data_cube_out_height(|w| w.bits12_0(th - 1))
+        .data_cube_out_channel(|w| w.bits12_0(c - 1))
+        .operation_mode_cfg(|w| {
+            w.pool_mode(1)
+                .rdma_en(true)
+                .in_precision(0)
+                .ow_skip(full_ow - sw)
+        })
+        .pooling_kernel_cfg_raw(0)
+        .recip_kernel_width_raw(0)
+        .recip_kernel_height_raw(0)
+        .pooling_padding_cfg_raw(0)
+        .padding_value_1_raw(0)
+        .padding_value_2_raw(0)
+        .padding_value_3_raw(0)
+        .padding_value_4_raw(0)
+        .padding_value_5_raw(0)
+        .padding_value_6_raw(0)
+        .padding_value_7_raw(0)
+        .dst_base_addr_raw(addrs.output_addr + out_off)
+        .dst_surf_stride_raw(out_plane)
+        .data_format_raw(out_plane)
+        .misc_ctrl_raw(0);
+    cmd.ppu_rdma()
+        .cube_in_width(|w| w.bits12_0(sw - 1))
+        .cube_in_height(|w| w.bits12_0(th - 1))
+        .cube_in_channel(|w| w.bits12_0(c - 1))
+        .src_base_addr_raw(addrs.input_addr + task.input_offset)
+        .src_line_stride_raw(in_line)
+        .src_surf_stride_raw(in_plane)
+        .rdma_cfg_raw(PPU_RDMA_MISC_I8);
+    cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
 }
 
 fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
@@ -1499,7 +1538,11 @@ fn emit_conv_normal(
     let out_offset = if io.output_signed { io.output_zp } else { io.output_zp - 0x80 };
 
     r_cna(regs, 0x1004, S_POINTER_PP_GRP0);
-    r_core(regs, 0x3004, S_POINTER_PP_GRP0);
+    RegCmdBuf::new(regs).core().s_pointer(|w| {
+        w.pointer_pp_en(true)
+            .executer_pp_en(true)
+            .pointer_pp_mode(true)
+    });
     r_dpu(regs, 0x4004, S_POINTER_PP_GRP0);
     r_rdma(regs, 0x5004, S_POINTER_PP_GRP0);
 
@@ -1552,10 +1595,12 @@ fn emit_conv_normal(
         r_cna(regs, 0x1144, 0);
         r_cna(regs, 0x118c, ((in_units - 1) << 16) | (in_units - 1));
 
-        r_core(regs, 0x3018, CORE_MISC_CFG_FP16_1CH);
-        r_core(regs, 0x301c, ((win_orows - 1) << 16) | (ow - 1));
-        r_core(regs, 0x3020, oc - 1);
-        r_core(regs, 0x3024, 0);
+        RegCmdBuf::new(regs)
+            .core()
+            .misc_cfg_raw(CORE_MISC_CFG_FP16_1CH)
+            .dataout_size_0(|w| w.bits28_16(win_orows - 1).bits12_0(ow - 1))
+            .dataout_size_1(|w| w.bits12_0(oc - 1))
+            .clip_truncate_raw(0);
 
         r_dpu(regs, 0x400c, DPU_FEAT_CONV_NORMAL);
         r_dpu(regs, 0x4010, DPU_FMT_FP16_TO_FP16);
@@ -1707,10 +1752,17 @@ fn emit_conv_normal(
         r_cna(regs, 0x1144, 0);
         r_cna(regs, 0x118c, ((inw - 1) << 16) | (full_inh - 1));
 
-        r_core(regs, 0x3018, if dw { 0x1000_020a } else { 0x1000_0200 });
-        r_core(regs, 0x301c, (dpu_lines << 16) | (ow - 1));
-        r_core(regs, 0x3020, oc - 1);
-        r_core(regs, 0x3024, 0);
+        RegCmdBuf::new(regs)
+            .core()
+            .misc_cfg(|w| {
+                w.dw_en(dw)
+                    .bit3(dw)
+                    .proc_precision(pac::core::misc_cfg::Precision::Fp16)
+                    .bit28(true)
+            })
+            .dataout_size_0(|w| w.bits28_16(dpu_lines).bits12_0(ow - 1))
+            .dataout_size_1(|w| w.bits12_0(oc - 1))
+            .clip_truncate_raw(0);
 
         r_dpu(regs, 0x400c, if dw { DPU_FEAT_CONV_DW } else { DPU_FEAT_CONV_NORMAL });
         r_dpu(regs, 0x4010, DPU_FMT_FP16_TO_FP16);
@@ -2069,25 +2121,25 @@ fn emit_conv_normal(
         } else {
             CORE_MISC_CFG_NORMAL
         };
-        r_core(regs, 0x3018, core_cfg);
-        r_core(regs, 0x301c, (dpu_lines << 16) | (ow - 1));
-        r_core(regs, 0x3020, oc - 1);
-        r_core(regs, 0x3024, 0);
+        RegCmdBuf::new(regs)
+            .core()
+            .misc_cfg_raw(core_cfg)
+            .dataout_size_0(|w| w.bits28_16(dpu_lines).bits12_0(ow - 1))
+            .dataout_size_1(|w| w.bits12_0(oc - 1))
+            .clip_truncate_raw(0);
 
         if let Some(wo) = conv.wrb_out {
             let out_eps = cna_entries_per_slice(ow, oc);
             let start_entry = wo.start_bank * 1024;
             let end_bank = wo.start_bank + wo.bank_num - 1;
-            // 0x2810[0] = conv_mode (1 for DWConv), 0x2810[1] = single_surf_flag (oc <= 16).
-            let wrb_misc = 0x0001_0000
-                | if dw { 0x1 } else { 0 }
-                | if oc <= 16 { 0x2 } else { 0 };
-            r_wrb(regs, 0x2804, S_POINTER_PP_GRP0);
-            r_wrb(regs, 0x2810, wrb_misc);
-            r_wrb(regs, 0x2814, ((win_orows - 1) << 16) | (ow - 1));
-            r_wrb(regs, 0x2818, (start_entry << 16) | (oc - 1));
-            r_wrb(regs, 0x281c, (out_eps << 16) | ow);
-            r_wrb(regs, 0x2820, (wo.bank_num << 11) | (end_bank << 3));
+            RegCmdBuf::new(regs)
+                .nbuf_wrb()
+                .s_pointer(|w| w.bit1(true).bit2(true).bit3(true))
+                .wrb_cfg(|w| w.conv_mode(dw).bit1(oc <= 16).wrb_en(true))
+                .wrb_bank_cfg(|w| w.bits28_16(win_orows - 1).bits12_0(ow - 1))
+                .wrb_start_entry(|w| w.start_entry(start_entry).bits12_0(oc - 1))
+                .wrb_stride(|w| w.entries_per_line(out_eps).line_width(ow))
+                .wrb_limit_entry(|w| w.bank_num(wo.bank_num).end_bank(end_bank));
         }
 
         let out_fp16 = ctx.fp16_io && ctx.is_last_op;
@@ -2547,5 +2599,185 @@ mod tests {
         assert_eq!(r1050, 0x0001_4000);
         assert_eq!(off, [-128, -128, -128]);
         assert_eq!(r1070, 0x0080_8080); // [128, 128, 128]
+    }
+
+    fn fnv1a_words(words: &[u64]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &w in words {
+            for b in w.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn regcmd_pac_coverage_and_bit_exact_golden() {
+        use crate::ir::engine::SurfaceLayout;
+        use crate::ir::graph::{ActKind, DType};
+        use crate::ir::schedule::{
+            ConvDesc, PoolDesc, SpatialCrop2DDesc, SpatialScatter2DDesc, WrbInSpec, WrbOutSpec,
+        };
+
+        let addrs = RegCmdAddrs {
+            input_addr: 0x0010_0000,
+            input_b_addr: 0x0020_0000,
+            output_addr: 0x0030_0000,
+            weight_addr: 0x0040_0000,
+            bias_addr: 0x0050_0000,
+        };
+        let ctx = EmitCtx { luts: &[], fp16_io: false, is_last_op: false };
+        let base_task = SplitTask {
+            num: 0,
+            input_banks: 4,
+            weights_banks: 4,
+            input_width: 32,
+            output_width: 32,
+            input_height: 16,
+            output_height: 16,
+            staged_rows: 16,
+            cbuf_reuse_row: 0,
+            cbuf_input_row_start: 0,
+            pad_top: 1,
+            pad_bottom: 1,
+            pad_left: 1,
+            pad_right: 1,
+            input_offset: 0,
+            output_offset: 0,
+        };
+        let i8_io = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: 32,
+            input_height: 16,
+            input_channels: 32,
+            output_width: 32,
+            output_height: 16,
+            output_channels: 32,
+            input_dtype: DType::Int8,
+            output_dtype: DType::Int8,
+            input_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            input_signed: true,
+            output_signed: true,
+            input_scale: 0.05,
+            input_zp: -10,
+            output_scale: 0.04,
+            output_zp: -5,
+        };
+
+        // 1. MaxPool 3x3 s2 pad=1
+        let mut pool_io = i8_io;
+        pool_io.output_width = 16;
+        pool_io.output_height = 8;
+        let mut pool_task = base_task.clone();
+        pool_task.input_banks = 32;
+        pool_task.weights_banks = 16;
+        pool_task.output_height = 8;
+        let w_pool = emit_regcmd_f3(
+            &pool_io,
+            &ScheduledOpKind::MaxPool(PoolDesc {
+                kw: 3, kh: 3, stride_y: 2, stride_x: 2,
+                pad_top: 1, pad_bottom: 1, pad_left: 1, pad_right: 1, pad_val: -128,
+            }),
+            &pool_task,
+            &addrs,
+            &ctx,
+        );
+
+        // 2. SpatialCrop2D & SpatialScatter2D
+        let crop_task = SplitTask { input_banks: 0, ..base_task.clone() };
+        let w_crop = emit_regcmd_f3(
+            &i8_io,
+            &ScheduledOpKind::SpatialCrop2D(SpatialCrop2DDesc { x0: 4, y0: 2, w: 16, h: 8 }),
+            &crop_task,
+            &addrs,
+            &ctx,
+        );
+        let w_scatter = emit_regcmd_f3(
+            &i8_io,
+            &ScheduledOpKind::SpatialScatter2D(SpatialScatter2DDesc {
+                inputs: vec![], tile_w: 16, tile_h: 8, grid_w: 2, grid_h: 2,
+            }),
+            &crop_task,
+            &addrs,
+            &ctx,
+        );
+
+        // 3. INT8 Conv with NBUF_WRB output
+        let w_conv_wrb = emit_regcmd_f3(
+            &i8_io,
+            &ScheduledOpKind::Conv(ConvDesc {
+                is_deconv: false, depthwise: false, pads: [1, 1, 1, 1], act: ActKind::Relu,
+                weights_width: 3, weights_height: 3, stride_y: 1, stride_x: 1,
+                weights_scale: 0.02, bn_offset: 0, lut_id: None, ew_add: None,
+                in_ch_offset: 0, in_byte_offset: 0, dynamic_weight: None,
+                wrb_out: Some(WrbOutSpec { start_bank: 4, bank_num: 2, wt_start_bank: 6 }),
+                wrb_in: None, input_norm: None,
+            }),
+            &base_task,
+            &addrs,
+            &ctx,
+        );
+
+        // 4. INT8 DWConv with NBUF_WRB input
+        let w_dw_wrb = emit_regcmd_f3(
+            &i8_io,
+            &ScheduledOpKind::Conv(ConvDesc {
+                is_deconv: false, depthwise: true, pads: [1, 1, 1, 1], act: ActKind::None,
+                weights_width: 3, weights_height: 3, stride_y: 1, stride_x: 1,
+                weights_scale: 0.02, bn_offset: 0, lut_id: None, ew_add: None,
+                in_ch_offset: 0, in_byte_offset: 0, dynamic_weight: None,
+                wrb_out: None,
+                wrb_in: Some(WrbInSpec { start_bank: 4, bank_num: 2, wt_start_bank: 6 }),
+                input_norm: None,
+            }),
+            &base_task,
+            &addrs,
+            &ctx,
+        );
+
+        // 5. FP16 Conv
+        let mut fp16_io = i8_io;
+        fp16_io.input_dtype = DType::Fp16;
+        fp16_io.output_dtype = DType::Fp16;
+        fp16_io.input_layout = SurfaceLayout::Nc1hwc2 { c2: 8 };
+        fp16_io.output_layout = SurfaceLayout::Nc1hwc2 { c2: 8 };
+        let w_conv_fp16 = emit_regcmd_f3(
+            &fp16_io,
+            &ScheduledOpKind::Conv(ConvDesc {
+                is_deconv: false, depthwise: false, pads: [1, 1, 1, 1], act: ActKind::Relu,
+                weights_width: 3, weights_height: 3, stride_y: 1, stride_x: 1,
+                weights_scale: 1.0, bn_offset: 0, lut_id: None, ew_add: None,
+                in_ch_offset: 0, in_byte_offset: 0, dynamic_weight: None,
+                wrb_out: None, wrb_in: None, input_norm: None,
+            }),
+            &base_task,
+            &addrs,
+            &ctx,
+        );
+
+        // Verify 100% SVD disassembler coverage (zero UNKNOWN words!)
+        for (name, words) in [
+            ("pool", &w_pool),
+            ("crop", &w_crop),
+            ("scatter", &w_scatter),
+            ("conv_wrb", &w_conv_wrb),
+            ("dw_wrb", &w_dw_wrb),
+            ("conv_fp16", &w_conv_fp16),
+        ] {
+            for (i, &w) in words.iter().enumerate() {
+                let txt = rknpu_pac::f3::disasm_word(w);
+                assert!(!txt.starts_with("UNKNOWN"), "{name}[{i}] unknown register: {txt}");
+            }
+        }
+
+        assert_eq!(fnv1a_words(&w_pool), 0xdcbbc0bb58eac7d0, "MaxPool RegCmd drift");
+        assert_eq!(fnv1a_words(&w_crop), 0x22b31f665ed04891, "SpatialCrop2D RegCmd drift");
+        assert_eq!(fnv1a_words(&w_scatter), 0x5da5b22b3c5f8c74, "SpatialScatter2D RegCmd drift");
+        assert_eq!(fnv1a_words(&w_conv_wrb), 0xf2078028c14585ba, "Conv+WRB RegCmd drift");
+        assert_eq!(fnv1a_words(&w_dw_wrb), 0x785898b0006768e8, "DWConv+WRB RegCmd drift");
+        assert_eq!(fnv1a_words(&w_conv_fp16), 0x489b8bcd86a0551d, "FP16 Conv RegCmd drift");
     }
 }
