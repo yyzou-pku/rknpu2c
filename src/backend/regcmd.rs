@@ -11,17 +11,6 @@ use crate::ir::schedule::{
 
 use rknpu_pac::f3::{self as pac, RegCmdBuf};
 
-/// Untouched RV1126B `[F3-EXT]` `DPU_RDMA.ERDMA_CFG` (`0x5034`) presets containing `bits6_4 = 4`
-/// (hardcoded constant `4` in `PTQ` offset`, kept verbatim pending hardware naming).
-mod f3_presets {
-    pub(super) const RDMA_ERDMA_DISABLE_CONV: u32 = 0x0000_0041;
-    pub(super) const RDMA_ERDMA_I8_PIX_F3: u32 = 0x4000_0044;
-    pub(super) const RDMA_ERDMA_I8_CH_F3: u32 = 0x0000_0044;
-    pub(super) const RDMA_ERDMA_I8_CH_BY_PIX_F3: u32 = 0x8000_0044;
-    pub(super) const RDMA_ERDMA_FP16_PIX_F3: u32 = 0x4000_0048;
-}
-use f3_presets::*;
-
 #[inline]
 pub(crate) fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {
     const ATOMICS_PER_UNIT: u32 = 4;
@@ -333,7 +322,12 @@ fn emit_fp16_to_i8(
             .bn_coeff_addr_raw(0);
     }
     if dual_surf {
-        cmd.dpu_rdma().erdma_cfg_raw(RDMA_ERDMA_FP16_PIX_F3);
+        cmd.dpu_rdma().erdma_cfg(|w| {
+            w.erdma_disable(false)
+                .erdma_data_mode(1)
+                .bits6_4(4)
+                .erdma_data_size(2)
+        });
         cmd.dpu_rdma().ew_base_addr_raw(erdma_addr);
         cmd.dpu_rdma().ew_surf_stride_raw(surf * 2);
         cmd.dpu_rdma().feature_mode_cfg(|w| w.in_precision(2).comb_use(1).proc_precision(2).feat_rdma_en(true).flying_mode(true));
@@ -447,10 +441,10 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
         crate::ir::engine::EwOpKind::Max => 0x0002_c0e0, // FP16 EW Max (ALU op=max)
         _ => 0x0002_c0c0,                                // FP16 EW Add
     };
-    let (erdma_cfg, erdma_stride) = match ew.broadcast {
-        EwBroadcast::PerPixel => (RDMA_ERDMA_FP16_PIX_F3, surf_stride),
-        EwBroadcast::PerChannel => (0x0000_0048, 1),
-        EwBroadcast::PerChannelByPixel => (0x8000_0048, surf_stride),
+    let (erdma_mode, erdma_stride) = match ew.broadcast {
+        EwBroadcast::PerPixel => (1u32, surf_stride),
+        EwBroadcast::PerChannel => (0u32, 1),
+        EwBroadcast::PerChannelByPixel => (2u32, surf_stride),
     };
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * 2 * surf_stride;
     let b_addr = match ew.broadcast {
@@ -511,7 +505,12 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
         .nrdma_cfg_raw(0)
         .bn_base_addr_raw(0)
         .bn_coeff_addr_raw(0);
-    cmd.dpu_rdma().erdma_cfg_raw(erdma_cfg);
+    cmd.dpu_rdma().erdma_cfg(|w| {
+        w.erdma_disable(false)
+            .erdma_data_mode(erdma_mode)
+            .bits6_4(4)
+            .erdma_data_size(2)
+    });
     cmd.dpu_rdma().ew_base_addr_raw(b_addr);
     cmd.dpu_rdma().ew_surf_stride_raw(erdma_stride);
     cmd.dpu_rdma().feature_mode_cfg(|w| w.in_precision(2).proc_precision(2).feat_rdma_en(true).flying_mode(true));
@@ -549,10 +548,10 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     };
     let out_ratio = common_scale / ((io.output_scale as f64) * 16384.0);
     let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31);
-    let (erdma_cfg, erdma_stride) = match ew.broadcast {
-        EwBroadcast::PerPixel => (RDMA_ERDMA_I8_PIX_F3, surf_stride),
-        EwBroadcast::PerChannel => (RDMA_ERDMA_I8_CH_F3, 1),
-        EwBroadcast::PerChannelByPixel => (RDMA_ERDMA_I8_CH_BY_PIX_F3, surf_stride),
+    let (erdma_mode, erdma_stride) = match ew.broadcast {
+        EwBroadcast::PerPixel => (1u32, surf_stride),
+        EwBroadcast::PerChannel => (0u32, 1),
+        EwBroadcast::PerChannelByPixel => (2u32, surf_stride),
     };
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
     let b_addr = match ew.broadcast {
@@ -621,7 +620,12 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu_rdma().nrdma_cfg_raw(0);
     cmd.dpu_rdma().bn_base_addr_raw(0);
     cmd.dpu_rdma().bn_coeff_addr_raw(0);
-    cmd.dpu_rdma().erdma_cfg_raw(erdma_cfg);
+    cmd.dpu_rdma().erdma_cfg(|w| {
+        w.erdma_disable(false)
+            .erdma_data_mode(erdma_mode)
+            .bits6_4(4)
+            .erdma_data_size(1)
+    });
     cmd.dpu_rdma().ew_base_addr_raw(b_addr);
     cmd.dpu_rdma().ew_surf_stride_raw(erdma_stride);
     cmd.dpu_rdma().feature_mode_cfg(|w| w.feat_rdma_en(true).flying_mode(true));
@@ -703,12 +707,17 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu_rdma().nrdma_cfg_raw(0);
     cmd.dpu_rdma().bn_base_addr_raw(0);
     cmd.dpu_rdma().bn_coeff_addr_raw(0);
-    let (erdma_cfg, erdma_stride) = match ew.broadcast {
-        EwBroadcast::PerPixel => (RDMA_ERDMA_I8_PIX_F3, surf_stride),
-        EwBroadcast::PerChannel => (RDMA_ERDMA_I8_CH_F3, 1),
-        EwBroadcast::PerChannelByPixel => (RDMA_ERDMA_I8_CH_BY_PIX_F3, surf_stride),
+    let (erdma_mode, erdma_stride) = match ew.broadcast {
+        EwBroadcast::PerPixel => (1u32, surf_stride),
+        EwBroadcast::PerChannel => (0u32, 1),
+        EwBroadcast::PerChannelByPixel => (2u32, surf_stride),
     };
-    cmd.dpu_rdma().erdma_cfg_raw(erdma_cfg);
+    cmd.dpu_rdma().erdma_cfg(|w| {
+        w.erdma_disable(false)
+            .erdma_data_mode(erdma_mode)
+            .bits6_4(4)
+            .erdma_data_size(1)
+    });
     cmd.dpu_rdma().ew_base_addr_raw(b_addr);
     cmd.dpu_rdma().ew_surf_stride_raw(erdma_stride);
     cmd.dpu_rdma().feature_mode_cfg(|w| w.feat_rdma_en(true).flying_mode(true));
@@ -2228,8 +2237,13 @@ fn emit_conv_normal(
         if ew_add.is_some() {
             let surf_mult = if dw { 4u32 } else { 2u32 };
             let notch = ow * (surf_mult * full_oh - win_orows);
-            let erdma_surf_bits = if dw { 2u32 << 28 } else { 1u32 << 28 };
-            cmd.dpu_rdma().erdma_cfg_raw(RDMA_ERDMA_I8_PIX_F3 | erdma_surf_bits);
+            cmd.dpu_rdma().erdma_cfg(|w| {
+                w.erdma_disable(false)
+                    .erdma_data_mode(1)
+                    .bits29_28(if dw { 2 } else { 1 })
+                    .bits6_4(4)
+                    .erdma_data_size(1)
+            });
             cmd.dpu_rdma().ew_base_addr_raw(addrs.input_b_addr + task.output_offset);
             cmd.dpu_rdma().ew_surf_stride_raw(ow * full_oh);
             cmd.dpu_rdma().feature_mode_cfg(|w| w.core_in_en(true).mrdma_disable(true).feat_rdma_en(true).conv_mode(dw as u32));
@@ -2240,7 +2254,7 @@ fn emit_conv_normal(
             cmd.dpu_rdma().f3_rdma_ext2_raw(0);
             cmd.dpu_rdma().f3_rdma_ext3_raw(0);
         } else {
-            cmd.dpu_rdma().erdma_cfg_raw(RDMA_ERDMA_DISABLE_CONV);
+            cmd.dpu_rdma().erdma_cfg(|w| w.erdma_disable(true).bits6_4(4));
             cmd.dpu_rdma().ew_base_addr_raw(0);
             cmd.dpu_rdma().ew_surf_stride_raw(0);
             cmd.dpu_rdma().feature_mode_cfg(|w| w.core_in_en(true).mrdma_disable(true).conv_mode(dw as u32));
