@@ -20,151 +20,257 @@ pub(crate) const REG_GLOBAL_OP_EN: u32 = pac::global::operation_enable::ADDR;
 pub(crate) const REG_PC_BASE_ADDR: u32 = pac::pc::base_address::ADDR;
 pub(crate) const REG_PC_REG_AMOUNTS: u32 = pac::pc::register_amounts::ADDR;
 
-/// Global op-enable bitmasks (`GLOBAL_OP_EN 0x0808`).
-pub(crate) const GLOBAL_OP_DPU_RDMA: u32 = (1 << 4) | (1 << 3); // 0x18: DPU + DPU_RDMA
-pub(crate) const GLOBAL_OP_CONV_ALL: u32 = (1 << 4) | (1 << 3) | (1 << 2) | (1 << 0); // 0x1d: CNA + CORE + DPU + DPU_RDMA
-pub(crate) const GLOBAL_OP_PPU_RDMA: u32 = (1 << 6) | (1 << 5); // 0x60: PPU + PPU_RDMA
-pub(crate) const GLOBAL_OP_NBUF_WRB: u32 = 1 << 1; // 0x02: NBUF_WRB (SUB_2800)
+/// Global op-enable bitmasks (`GLOBAL.OPERATION_ENABLE`, `0x0008`).
+pub(crate) const GLOBAL_OP_DPU_RDMA: u32 = pac::global::operation_enable::W::reset()
+    .with_dpu_en(true)
+    .with_dpu_rdma_en(true)
+    .raw();
+pub(crate) const GLOBAL_OP_CONV_ALL: u32 = pac::global::operation_enable::W::reset()
+    .with_cna_en(true)
+    .with_core_en(true)
+    .with_dpu_en(true)
+    .with_dpu_rdma_en(true)
+    .raw();
+pub(crate) const GLOBAL_OP_PPU_RDMA: u32 = pac::global::operation_enable::W::reset()
+    .with_ppu_en(true)
+    .with_ppu_rdma_en(true)
+    .raw();
+pub(crate) const GLOBAL_OP_NBUF_WRB: u32 = pac::global::operation_enable::W::reset()
+    .with_nbuf_wrb_en(true)
+    .raw();
 
-/// Task completion IRQ masks (`PC_INTERRUPT_MASK`) & clear mask (`0x0024[16:0]`).
+/// Task completion IRQ masks (`PC.INTERRUPT_MASK`) & clear mask (`0x0024[16:0]`).
 pub(crate) const IRQ_MASK_DPU: u32 = 0x0300; // DPU completion IRQ bits [9:8]
 pub(crate) const IRQ_MASK_PPU: u32 = 0x0C00; // PPU + PPU_RDMA completion IRQ bits [11:10]
 pub(crate) const PC_INT_CLEAR_ALL: u32 = 0x1_FFFF;
 
 // ---------------------------------------------------------------------------
-// CNA & CORE constants (V2 + F3 extensions)
+// Decoded PAC const builders & numeric limits (compile-time checked)
 // ---------------------------------------------------------------------------
-const CNA_CONV_CON1_NORMAL: u32 = 0x0000_0000;
-const CNA_CONV_CON1_DW: u32 = 0x0000_0001;
-const CNA_CONV_CON1_FC_FP16_1CH: u32 = 0x2020_8122; // [F3-EXT] tight 1ch FP16 first-conv
-const CNA_CONV_CON1_FC_RGB_I8: u32 = 0x2000_a006; // [F3-EXT] tight 3ch INT8 RGB first-conv
-const CNA_CONV_CON1_FC_4X4_RGB: u32 = 0x2000_a002; // [F3-EXT] tight 3ch 4x4 s4 first-conv
-
-/// `0x1010` `CNA_CONV_CON2` `[13:0]` `feature_grains` (CBUF pre-buffer row count).
+/// `CNA.CONV_CON2` `[13:0]` `feature_grains` (CBUF pre-buffer row count).
 const CNA_FEATURE_GRAINS_NORMAL: u32 = 0x0000_0fff;
 const CNA_FEATURE_GRAINS_FC: u32 = 0x0000_3fff;
 
-/// `0x1018` `REG_0x1018` (F3 CBUF bank partition & input row reuse flag).
-const CNA_BANK_PART_NORMAL: u32 = 0x4000_0404;
-const CNA_BANK_PART_SPLIT_OR_DW: u32 = 0x4000_0505;
-const CNA_BANK_PART_REUSE_FLAG: u32 = 0x8000_0000;
+/// `CNA.CBUF_BANK_CFG` (`0x1018`) bank partition presets.
+const CNA_BANK_PART_NORMAL: u32 = pac::cna::cbuf_bank_cfg::W::reset()
+    .with_bits30_28(4)
+    .with_bits15_8(4)
+    .with_bits7_0(4)
+    .raw();
+const CNA_BANK_PART_SPLIT_OR_DW: u32 = pac::cna::cbuf_bank_cfg::W::reset()
+    .with_bits30_28(4)
+    .with_bits15_8(5)
+    .with_bits7_0(5)
+    .raw();
+const CNA_BANK_PART_REUSE_FLAG: u32 = pac::cna::cbuf_bank_cfg::W::reset()
+    .with_reuse_flag(true)
+    .raw();
 
-/// `0x1038` `CNA_CBUF_CON0` (`[7:0]` data_bank, `[30]` data_reuse, `[31]` weight_reuse).
-const CNA_CBUF_CON0_BASE: u32 = 0x0000_0007;
-const CNA_CBUF_CON0_DATA_REUSE: u32 = 0x4000_0000;
-const CNA_CBUF_CON0_WT_REUSE: u32 = 0x8000_0000;
+/// `CNA.CBUF_CON0` (`0x1038`) & `CNA.CBUF_WT_ADDR` (`0x1040`).
+const CNA_CBUF_CON0_BASE: u32 = pac::cna::cbuf_con0::W::reset().with_data_bank(7).raw();
+const CNA_CBUF_CON0_WT_REUSE: u32 = pac::cna::cbuf_con0::W::reset().with_weight_reuse(true).raw();
+const CNA_CBUF_ADDR_NORMAL: u32 = pac::cna::cbuf_wt_addr::W::reset().with_wt_start_bank(4).raw();
+const CNA_CBUF_ADDR_SPLIT_OR_DW: u32 = pac::cna::cbuf_wt_addr::W::reset().with_wt_start_bank(5).raw();
 
-/// `0x1040` `REG_0x1040` (`[29:26]` CBUF weight start bank = `data_banks`).
-const CNA_CBUF_ADDR_NORMAL: u32 = 0x1000_0000;
-const CNA_CBUF_ADDR_SPLIT_OR_DW: u32 = 0x1400_0000;
+/// `CNA.DMA_CON0` (`0x108c`): Burst16 for both feature and weight DMA.
+const CNA_DMA_BURST16: u32 = pac::cna::dma_con0::W::reset()
+    .with_weight_burst_len(15)
+    .with_data_burst_len(15)
+    .raw();
 
-/// `0x108C` `CNA_DMA_CON0` (`[9:0]=15` data Burst16, `[25:16]=15` weight Burst16).
-const CNA_DMA_BURST16: u32 = 0x000f_000f;
+/// `CORE.MISC_CFG` (`0x3018`).
+const CORE_MISC_CFG_NORMAL: u32 = pac::core::misc_cfg::W::reset()
+    .with_bit28(true)
+    .with_qd_en(true)
+    .raw();
+const CORE_MISC_CFG_DW: u32 = pac::core::misc_cfg::W::reset()
+    .with_bit28(true)
+    .with_bit3(true)
+    .with_dw_en(true)
+    .raw();
+const CORE_MISC_CFG_FC_4X4: u32 = pac::core::misc_cfg::W::reset()
+    .with_bit28(true)
+    .with_bit7(true)
+    .with_qd_en(true)
+    .raw();
+const CORE_MISC_CFG_FP16_1CH: u32 = pac::core::misc_cfg::W::reset()
+    .with_bit28(true)
+    .with_proc_precision(pac::core::misc_cfg::Precision::Fp16)
+    .with_bit7(true)
+    .raw();
 
-const CORE_MISC_CFG_BASE: u32 = 0x1000_0000;
-const CORE_MISC_CFG_NORMAL: u32 = CORE_MISC_CFG_BASE | 0x01;
-const CORE_MISC_CFG_DW: u32 = CORE_MISC_CFG_BASE | 0x0a;
-const CORE_MISC_CFG_FC_4X4: u32 = CORE_MISC_CFG_BASE | 0x81;
-const CORE_MISC_CFG_FP16_1CH: u32 = CORE_MISC_CFG_BASE | 0x0280; // 0x1000_0280
+/// `DPU.FEATURE_MODE_CFG` (`0x400c`).
+const DPU_FEAT_FLY_WDMA: u32 = pac::dpu::feature_mode_cfg::W::reset()
+    .with_output_mode(2)
+    .with_bit0(true)
+    .raw();
+const DPU_FEAT_CONV_NORMAL: u32 = pac::dpu::feature_mode_cfg::W::reset()
+    .with_tp_en(true)
+    .with_output_mode(2)
+    .raw();
+const DPU_FEAT_CONV_NORMAL_WRB: u32 = pac::dpu::feature_mode_cfg::W::reset()
+    .with_tp_en(true)
+    .with_output_mode(1)
+    .raw();
+const DPU_FEAT_CONV_DW: u32 = pac::dpu::feature_mode_cfg::W::reset()
+    .with_tp_en(true)
+    .with_conv_mode(1)
+    .with_output_mode(2)
+    .raw();
+const DPU_FEAT_CONV_DW_WRB: u32 = pac::dpu::feature_mode_cfg::W::reset()
+    .with_tp_en(true)
+    .with_conv_mode(1)
+    .with_output_mode(1)
+    .raw();
 
-// ---------------------------------------------------------------------------
-// DPU constants (V2 + F3 extensions)
-// ---------------------------------------------------------------------------
-/// `0x400c` `DPU_FEATURE_MODE_CFG`.
-const DPU_FEAT_FLY_WDMA: u32 = (1 << 2) | (1 << 0); // 0x0000_0005: MRDMA flying -> WDMA
-const DPU_FEAT_CONV_NORMAL: u32 = 0x4000_0004; // [F3-EXT] CORE -> WDMA, conv_mode=0
-const DPU_FEAT_CONV_NORMAL_WRB: u32 = 0x4000_0002; // [F3-EXT] CORE -> NBUF_WRB (0x2800), conv_mode=0
-const DPU_FEAT_CONV_DW: u32 = 0x4000_000c; // [F3-EXT] CORE -> WDMA, conv_mode=1 (DW in F3)
-const DPU_FEAT_CONV_DW_WRB: u32 = 0x4000_000a; // [F3-EXT] CORE -> NBUF_WRB (0x2800), conv_mode=1 (DW in F3)
+/// `DPU.DATA_FORMAT` (`0x4010`).
+const DPU_FMT_I8_TO_I8: u32 = pac::dpu::data_format::W::reset().raw();
+const DPU_FMT_FP16_TO_I8: u32 = pac::dpu::data_format::W::reset()
+    .with_bits2_0(pac::dpu::data_format::DpuPrecision::Fp16)
+    .raw();
+const DPU_FMT_I8_TO_FP16: u32 = pac::dpu::data_format::W::reset()
+    .with_bits31_29(pac::dpu::data_format::DpuPrecision::Fp16)
+    .raw();
+const DPU_FMT_FP16_TO_FP16: u32 = pac::dpu::data_format::W::reset()
+    .with_bits31_29(pac::dpu::data_format::DpuPrecision::Fp16)
+    .with_bits2_0(pac::dpu::data_format::DpuPrecision::Fp16)
+    .raw();
 
-/// `0x4010` `DPU_DATA_FORMAT`.
-const DPU_FMT_I8_TO_I8: u32 = 0x0000_0000;
-const DPU_FMT_FP16_TO_I8: u32 = 0x0000_0002; // [2:0]=2 (proc=FP16), [31:29]=0 (out=INT8)
-const DPU_FMT_I8_TO_FP16: u32 = 0x4000_0000; // [2:0]=0 (proc=INT8), [31:29]=2 (out=FP16)
-const DPU_FMT_FP16_TO_FP16: u32 = 0x4000_0002; // [2:0]=2 (proc=FP16), [31:29]=2 (out=FP16)
+/// `DPU.WDMA_SIZE_0` (`0x4030`) low-16-bit burst/atom config.
+const DPU_WDMA_BURST16: u32 = pac::dpu::wdma_size_0::W::reset()
+    .with_wdma_burst_len(15)
+    .raw();
+const DPU_WDMA_RESIZE: u32 = pac::dpu::wdma_size_0::W::reset()
+    .with_wdma_burst_len(7)
+    .raw();
+const DPU_WDMA_CONV_NORMAL: u32 = pac::dpu::wdma_size_0::W::reset()
+    .with_wdma_burst_len(7)
+    .with_bit4(true)
+    .raw();
+const DPU_WDMA_CONV_DW: u32 = pac::dpu::wdma_size_0::W::reset()
+    .with_wdma_burst_len(3)
+    .with_bit4(true)
+    .raw();
 
-/// `0x4030` `DPU_WDMA_SIZE_0` low-16-bit burst/atom config (`[F3-EXT]`).
-const DPU_WDMA_BURST16: u32 = 0x0f00; // standalone DPU ops
-const DPU_WDMA_RESIZE: u32 = 0x0700; // 2x2 nearest resize
-const DPU_WDMA_CONV_NORMAL: u32 = 0x0710; // normal conv
-const DPU_WDMA_CONV_DW: u32 = 0x0310; // depthwise conv
+/// `DPU.BS_CFG` (`0x4038`) & `DPU.BS_MUL_CFG` (`0x4044`) standard bypass/ext configs.
+const DPU_BS_CFG_BYPASS: u32 = pac::dpu::bs_cfg::W::reset()
+    .with_bs_mul_bypass(true)
+    .with_bs_alu_src(true)
+    .with_bs_alu_bypass(true)
+    .with_bs_bypass(true)
+    .raw();
+const DPU_BS_MUL_CFG_BYPASS: u32 = pac::dpu::bs_mul_cfg::W::reset()
+    .with_bs_mul_bypass_ext(true)
+    .raw();
+const DPU_BS_MUL_CFG_EXT: u32 = pac::dpu::bs_mul_cfg::W::reset()
+    .with_bs_mul_bypass_ext(false)
+    .with_bs_mul_prelu(true)
+    .raw();
 
-/// `0x4038` `DPU_BS_CFG`.
-const DPU_BS_CFG_BYPASS: u32 = (1 << 6) | (1 << 4) | (1 << 1) | (1 << 0); // 0x0000_0053
-const DPU_BS_CFG_SCALAR_BRDMA: u32 = 0x0010_0012; // [F3-EXT] Add/Mul/Concat scalar BRDMA
-const DPU_BS_CFG_CONV_NORMAL: u32 = 0x0012_0080; // [F3-EXT] per-ch ALU+MUL from BRDMA
-const DPU_BS_CFG_CONV_DW: u32 = 0x0010_0092; // [F3-EXT] DW/FP16 conv BS config
+/// Signed 32-bit clip bounds (`0x4048..0x40a8`).
+const DPU_CLIP_MIN_I32: u32 = i32::MIN as u32;
+const DPU_CLIP_MAX_I32: u32 = i32::MAX as u32;
 
-/// `0x4044` `DPU_BS_MUL_CFG` & `0x4050` `DPU_BS_OW_CFG`.
-const DPU_BS_MUL_CFG_BYPASS: u32 = 0x0000_0002;
-const DPU_BS_MUL_CFG_EXT: u32 = 0x0000_0001;
-const DPU_BS_OW_CFG_BYPASS_F3: u32 = 0x0002_0000; // [F3-EXT] od_bypass=1
-const DPU_BS_OW_CFG_FP16_1CH: u32 = 0x0002_1111; // [F3-EXT]
-const DPU_BS_OW_CFG_CONV_ALIGN32: u32 = 0x8001_1111; // [F3-EXT]
-const DPU_BS_OW_CFG_CONV_ALIGN16: u32 = 0x8001_1011; // [F3-EXT]
-const DPU_BS_OW_CFG_CONV_DW_BASE: u32 = 0x0001_3033; // [F3-EXT]
-const DPU_BS_OW_CFG_RESIZE: u32 = 0x0002_0111; // [F3-EXT]
+/// `DPU.OUT_CVT_SCALE` (`0x40b0`) flags.
+const DPU_OUT_CVT_SCALE_EN: u32 = pac::dpu::out_cvt_scale::W::from_raw(0)
+    .with_bit16(true)
+    .raw();
+const DPU_OUT_CVT_SCALE_ID: u32 = pac::dpu::out_cvt_scale::W::from_raw(0)
+    .with_bit16(true)
+    .with_bits15_0(1)
+    .raw();
 
-/// Signed 32-bit clip bounds (`0x4048..0x40a8`, `[F3-EXT]`).
-const DPU_CLIP_MIN_I32: u32 = 0x8000_0000;
-const DPU_CLIP_MAX_I32: u32 = 0x7fff_ffff;
+/// `DPU` LUT (`0x4100..0x4194`) standard access & domain configs.
+const DPU_LUT_WRITE_LE: u32 = pac::dpu::lut_access_cfg::W::from_raw(0)
+    .with_lut_access_type(true)
+    .with_lut_table_id(false)
+    .raw();
+const DPU_LUT_WRITE_LO: u32 = pac::dpu::lut_access_cfg::W::from_raw(0)
+    .with_lut_access_type(true)
+    .with_lut_table_id(true)
+    .raw();
+const DPU_LUT_CFG_INIT_F3: u32 = pac::dpu::lut_cfg::W::from_raw(0)
+    .with_lut_table_mask(0xff)
+    .raw();
+const DPU_LUT_CFG_EXPAND_F3: u32 = pac::dpu::lut_cfg::W::from_raw(0)
+    .with_lut_mode(2)
+    .with_lut_oflow_priority(true)
+    .with_lut_uflow_priority(true)
+    .raw();
+const DPU_LUT_INFO_SHIFT5: u32 = pac::dpu::lut_info::W::from_raw(0)
+    .with_lut_lo_index_select(5)
+    .with_lut_le_index_select(5)
+    .raw();
+const DPU_LUT_DOMAIN_MIN: u32 = (-16384i32) as u32;
+const DPU_LUT_DOMAIN_MAX: u32 = 16384u32;
 
-/// `0x4060` `DPU_BN_CFG` (`[F3-EXT]`).
-const DPU_BN_CFG_BYPASS_F3: u32 = 0x0000_0903;
-const DPU_BN_CFG_RELU_F3: u32 = 0x0000_0902;
-const DPU_BN_CFG_LUT_F3: u32 = 0x0000_0020;
+/// `DPU_RDMA` & `PPU_RDMA` decoded standard configs.
+const RDMA_BRDMA_ALU_MUL_TRT: u32 = pac::dpu_rdma::brdma_cfg::W::reset()
+    .with_brdma_data_use(0b1101)
+    .raw();
+const RDMA_NRDMA_ALU_MUL_TRT: u32 = pac::dpu_rdma::nrdma_cfg::W::reset()
+    .with_nrdma_data_use(0b1101)
+    .raw();
+const RDMA_ERDMA_DISABLE: u32 = pac::dpu_rdma::erdma_cfg::W::reset()
+    .with_erdma_disable(true)
+    .raw();
+const RDMA_FEAT_FLY_I8: u32 = pac::dpu_rdma::feature_mode_cfg::W::reset()
+    .with_bit3(true)
+    .with_flying_mode(true)
+    .raw();
+const PPU_RDMA_MISC_I8: u32 = pac::ppu_rdma::rdma_cfg::W::reset().with_bits6_4(4).raw();
 
-/// `0x407c` `DPU_EW_CFG` (`[V2 + F3-EXT]`).
-const DPU_EW_CFG_BYPASS_F3: u32 = 0x0100_41c1;
-const DPU_EW_CFG_LUT_F3: u32 = 0x0100_4140; // clears [0] ew_bypass & [7] ew_lut_bypass
-const DPU_EW_CFG_ADD_F3: u32 = 0x8002_c0c0; // EW ALU Add, [31]=1 Add-first
-const DPU_EW_CFG_MAX_F3: u32 = 0x8000_c0c0; // EW ALU Max, [31]=1
-const DPU_EW_CFG_MUL_F3: u32 = 0x810f_4094; // EW MUL, [31]=1 Add-first
+/// Untouched RV1126B `[F3-EXT]` register presets containing undocumented F3 bits
+/// (kept verbatim pending dedicated silicon bitfield investigation).
+mod f3_presets {
+    pub(super) const CNA_CONV_CON1_FC_FP16_1CH: u32 = 0x2020_8122; // tight 1ch FP16 first-conv
+    pub(super) const CNA_CONV_CON1_FC_RGB_I8: u32 = 0x2000_a006; // tight 3ch INT8 RGB first-conv
+    pub(super) const CNA_CONV_CON1_FC_4X4_RGB: u32 = 0x2000_a002; // tight 3ch 4x4 s4 first-conv
 
-/// `0x40b0` `DPU_OUT_CVT_SCALE` flags.
-const DPU_OUT_CVT_SCALE_EN: u32 = 1 << 16; // 0x0001_0000 (FP32->FP16 / F3 standalone scale enable)
-const DPU_OUT_CVT_SCALE_ID: u32 = DPU_OUT_CVT_SCALE_EN | 1; // 0x0001_0001
+    pub(super) const DPU_BS_CFG_SCALAR_BRDMA: u32 = 0x0010_0012; // Add/Mul/Concat scalar BRDMA
+    pub(super) const DPU_BS_CFG_CONV_NORMAL: u32 = 0x0012_0080; // per-ch ALU+MUL from BRDMA
+    pub(super) const DPU_BS_CFG_CONV_DW: u32 = 0x0010_0092; // DW/FP16 conv BS config
 
-/// F3 DPU extension defaults (`0x40c0`, `0x40d0`).
-const DPU_F3_EXT_40C0_STANDALONE: u32 = 0x0444_0000;
-const DPU_F3_EXT_40C0_CONV: u32 = 0x0444_0100;
-const DPU_F3_EXT_40D0_DEFAULT: u32 = 0x0040_ffff;
+    pub(super) const DPU_BS_OW_CFG_BYPASS_F3: u32 = 0x0002_0000; // od_bypass=1
+    pub(super) const DPU_BS_OW_CFG_FP16_1CH: u32 = 0x0002_1111;
+    pub(super) const DPU_BS_OW_CFG_CONV_ALIGN32: u32 = 0x8001_1111;
+    pub(super) const DPU_BS_OW_CFG_CONV_ALIGN16: u32 = 0x8001_1011;
+    pub(super) const DPU_BS_OW_CFG_CONV_DW_BASE: u32 = 0x0001_3033;
 
-/// DPU LUT (`0x4100..0x4194`, V2 + F3 extensions).
-const DPU_LUT_WRITE_LE: u32 = (1 << 17) | (0 << 16); // 0x0002_0000
-const DPU_LUT_WRITE_LO: u32 = (1 << 17) | (1 << 16); // 0x0003_0000
-const DPU_LUT_CFG_INIT_F3: u32 = 0x00ff_0000;
-const DPU_LUT_CFG_EXPAND_F3: u32 = (2 << 24) | (1 << 2) | (1 << 1); // 0x0200_0006
-const DPU_LUT_INFO_SHIFT5: u32 = (5 << 16) | (5 << 8); // 0x0005_0500 (step 2^5 = 32)
-const DPU_LUT_DOMAIN_MIN: u32 = (-16384i32) as u32; // 0xffff_c000
-const DPU_LUT_DOMAIN_MAX: u32 = 16384u32; // 0x0000_4000
+    pub(super) const DPU_BN_CFG_BYPASS_F3: u32 = 0x0000_0903;
+    pub(super) const DPU_BN_CFG_RELU_F3: u32 = 0x0000_0902;
+    pub(super) const DPU_BN_CFG_LUT_F3: u32 = 0x0000_0020;
 
-// ---------------------------------------------------------------------------
-// DPU_RDMA & PPU constants (V2 + F3 extensions)
-// ---------------------------------------------------------------------------
-const RDMA_BRDMA_ALU_MUL_TRT: u32 = 0x0000_001a; // [4:1]=0b1101: ALU+MUL+TRT
-const RDMA_BRDMA_FP16_BIAS: u32 = 0x0000_0100; // [F3-EXT]
-const RDMA_BRDMA_CONV_NORMAL: u32 = 0x0000_0710; // [F3-EXT]
-const RDMA_BRDMA_CONV_DW: u32 = 0x0000_0510; // [F3-EXT]
-const RDMA_NRDMA_ALU_MUL_TRT: u32 = 0x0000_001a; // [4:1]=0b1101: ALU+MUL+TRT
+    pub(super) const DPU_EW_CFG_BYPASS_F3: u32 = 0x0100_41c1;
+    pub(super) const DPU_EW_CFG_LUT_F3: u32 = 0x0100_4140; // clears [0] ew_bypass & [7] ew_lut_bypass
+    pub(super) const DPU_EW_CFG_ADD_F3: u32 = 0x8002_c0c0; // EW ALU Add, [31]=1 Add-first
+    pub(super) const DPU_EW_CFG_MAX_F3: u32 = 0x8000_c0c0; // EW ALU Max, [31]=1
+    pub(super) const DPU_EW_CFG_MUL_F3: u32 = 0x810f_4094; // EW MUL, [31]=1 Add-first
 
-const RDMA_ERDMA_DISABLE: u32 = 0x0000_0001;
-const RDMA_ERDMA_DISABLE_CONV: u32 = 0x0000_0041; // [F3-EXT] disabled with [6:4]=4
-const RDMA_ERDMA_I8_PIX_F3: u32 = 0x4000_0044; // [F3-EXT] per-pixel 8-bit
-const RDMA_ERDMA_I8_CH_F3: u32 = 0x0000_0044; // [F3-EXT] per-channel 8-bit
-const RDMA_ERDMA_I8_CH_BY_PIX_F3: u32 = 0x8000_0044; // [F3-EXT] per-channel-by-pixel 8-bit ([1,1,H,W] -> [1,C,H,W])
-const RDMA_ERDMA_FP16_PIX_F3: u32 = 0x4000_0048; // [F3-EXT] per-pixel 16-bit FP16
+    pub(super) const DPU_F3_EXT_40C0_STANDALONE: u32 = 0x0444_0000;
+    pub(super) const DPU_F3_EXT_40C0_CONV: u32 = 0x0444_0100;
+    pub(super) const DPU_F3_EXT_40D0_DEFAULT: u32 = 0x0040_ffff;
 
-const RDMA_FEAT_FLY_I8: u32 = 0x0000_0009; // [0]=flying_mode, [3]=F3 3D feature-map RDMA enable
-const RDMA_FEAT_FLY_FP16_SINGLE: u32 = 0x0001_0049; // flying FP16 single-surface (oc <= 8)
-const RDMA_FEAT_FLY_FP16_COMB: u32 = 0x0001_0149; // flying FP16 comb_use (8+8 -> 16ch)
-const RDMA_FEAT_FLY_RESIZE: u32 = 0x0002_0009; // [F3-EXT] 2x2 nearest resize
-const RDMA_FEAT_CONV_NORMAL: u32 = 0x4000_0010; // [F3-EXT] CORE input, mrdma_disable=1
-const RDMA_FEAT_CONV_DW: u32 = 0x4000_0012; // [F3-EXT] CORE input, conv_mode=1 (DW)
-const RDMA_FEAT_CONV_FP16: u32 = 0x4001_0050; // [F3-EXT] CORE input, proc/in=FP16
+    pub(super) const RDMA_BRDMA_FP16_BIAS: u32 = 0x0000_0100;
+    pub(super) const RDMA_BRDMA_CONV_NORMAL: u32 = 0x0000_0710;
+    pub(super) const RDMA_BRDMA_CONV_DW: u32 = 0x0000_0510;
 
-const RDMA_RESIZE_DUPLICATE_MAP: u32 = 0x0000_1249; // 2x2 pixel duplication pattern
-const PPU_RDMA_MISC_I8: u32 = 0x0000_0040;
+    pub(super) const RDMA_ERDMA_DISABLE_CONV: u32 = 0x0000_0041;
+    pub(super) const RDMA_ERDMA_I8_PIX_F3: u32 = 0x4000_0044;
+    pub(super) const RDMA_ERDMA_I8_CH_F3: u32 = 0x0000_0044;
+    pub(super) const RDMA_ERDMA_I8_CH_BY_PIX_F3: u32 = 0x8000_0044;
+    pub(super) const RDMA_ERDMA_FP16_PIX_F3: u32 = 0x4000_0048;
+
+    pub(super) const RDMA_FEAT_FLY_FP16_SINGLE: u32 = 0x0001_0049;
+    pub(super) const RDMA_FEAT_FLY_FP16_COMB: u32 = 0x0001_0149;
+    pub(super) const RDMA_FEAT_FLY_RESIZE: u32 = 0x0002_0009;
+    pub(super) const RDMA_FEAT_CONV_NORMAL: u32 = 0x4000_0010;
+    pub(super) const RDMA_FEAT_CONV_DW: u32 = 0x4000_0012;
+    pub(super) const RDMA_FEAT_CONV_FP16: u32 = 0x4001_0050;
+
+    pub(super) const RDMA_RESIZE_DUPLICATE_MAP: u32 = 0x0000_1249;
+}
+use f3_presets::*;
 
 #[inline]
 pub(crate) fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {

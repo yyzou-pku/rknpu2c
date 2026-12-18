@@ -327,6 +327,7 @@ fn emit_register_mod(
 
     for field in reg.fields() {
         let f_snake = to_snake(&field.name);
+        let f_bare = f_snake.strip_prefix("r#").unwrap_or(&f_snake);
         let off = field.bit_range.offset;
         let width = field.bit_range.width;
         let mask = mask_for_width(width);
@@ -344,11 +345,30 @@ fn emit_register_mod(
             writeln!(s, "                self").unwrap();
             writeln!(s, "            }}").unwrap();
             writeln!(s, "            #[inline]").unwrap();
+            writeln!(s, "            pub const fn with_{f_bare}(mut self, val: {ename}) -> Self {{").unwrap();
+            writeln!(s, "                let v = val as u32;").unwrap();
+            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((v & {mask:#x}) << {off});").unwrap();
+            writeln!(s, "                self").unwrap();
+            writeln!(s, "            }}").unwrap();
+            writeln!(s, "            #[inline]").unwrap();
             writeln!(s, "            pub fn {f_snake}_bits(&mut self, val: u32) -> &mut Self {{").unwrap();
             if width < 32 {
                 writeln!(
                     s,
                     "                debug_assert!(val <= {mask:#x}, \"{}.{}.{}: value {{val:#x}} exceeds {width}-bit max {mask:#x}\");",
+                    p.name, reg.name, field.name
+                )
+                .unwrap();
+            }
+            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val & {mask:#x}) << {off});").unwrap();
+            writeln!(s, "                self").unwrap();
+            writeln!(s, "            }}").unwrap();
+            writeln!(s, "            #[inline]").unwrap();
+            writeln!(s, "            pub const fn with_{f_bare}_bits(mut self, val: u32) -> Self {{").unwrap();
+            if width < 32 {
+                writeln!(
+                    s,
+                    "                assert!(val <= {mask:#x}, \"{}.{}.{}: value exceeds {width}-bit max\");",
                     p.name, reg.name, field.name
                 )
                 .unwrap();
@@ -362,6 +382,11 @@ fn emit_register_mod(
             writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val as u32) << {off});").unwrap();
             writeln!(s, "                self").unwrap();
             writeln!(s, "            }}").unwrap();
+            writeln!(s, "            #[inline]").unwrap();
+            writeln!(s, "            pub const fn with_{f_bare}(mut self, val: bool) -> Self {{").unwrap();
+            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val as u32) << {off});").unwrap();
+            writeln!(s, "                self").unwrap();
+            writeln!(s, "            }}").unwrap();
         } else {
             writeln!(s, "            #[inline]").unwrap();
             writeln!(s, "            pub fn {f_snake}(&mut self, val: u32) -> &mut Self {{").unwrap();
@@ -369,6 +394,19 @@ fn emit_register_mod(
                 writeln!(
                     s,
                     "                debug_assert!(val <= {mask:#x}, \"{}.{}.{}: value {{val:#x}} exceeds {width}-bit max {mask:#x}\");",
+                    p.name, reg.name, field.name
+                )
+                .unwrap();
+            }
+            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val & {mask:#x}) << {off});").unwrap();
+            writeln!(s, "                self").unwrap();
+            writeln!(s, "            }}").unwrap();
+            writeln!(s, "            #[inline]").unwrap();
+            writeln!(s, "            pub const fn with_{f_bare}(mut self, val: u32) -> Self {{").unwrap();
+            if width < 32 {
+                writeln!(
+                    s,
+                    "                assert!(val <= {mask:#x}, \"{}.{}.{}: value exceeds {width}-bit max\");",
                     p.name, reg.name, field.name
                 )
                 .unwrap();
