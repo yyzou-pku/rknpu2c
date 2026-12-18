@@ -679,10 +679,43 @@
               <bitWidth>2</bitWidth>
             </field>
             <field>
-              <name>ch_group_mode</name>
-              <description>Channel group/block mode (F2/F3)</description>
+              <name>weight_precision</name>
+              <description>Weight precision for mixed-precision weight_expand (F2/F3; 0: INT8, 1: INT16, 2: FP16, 3: BF16, 6: INT4, 7: TF32)</description>
               <bitOffset>20</bitOffset>
               <bitWidth>3</bitWidth>
+              <enumeratedValues>
+                <name>Precision</name>
+                <enumeratedValue>
+                  <name>INT8</name>
+                  <description>8-bit signed integer</description>
+                  <value>0</value>
+                </enumeratedValue>
+                <enumeratedValue>
+                  <name>INT16</name>
+                  <description>16-bit signed integer</description>
+                  <value>1</value>
+                </enumeratedValue>
+                <enumeratedValue>
+                  <name>FP16</name>
+                  <description>IEEE 754 half-precision float</description>
+                  <value>2</value>
+                </enumeratedValue>
+                <enumeratedValue>
+                  <name>BF16</name>
+                  <description>bfloat16</description>
+                  <value>3</value>
+                </enumeratedValue>
+                <enumeratedValue>
+                  <name>INT4</name>
+                  <description>4-bit signed integer</description>
+                  <value>6</value>
+                </enumeratedValue>
+                <enumeratedValue>
+                  <name>TF32</name>
+                  <description>TensorFloat-32</description>
+                  <value>7</value>
+                </enumeratedValue>
+              </enumeratedValues>
             </field>
             <field>
               <name>tail_unaligned</name>

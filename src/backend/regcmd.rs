@@ -1469,7 +1469,7 @@ fn emit_conv_normal(
             | ((task.pad_left & 0x3f) << 8)
             | (task.pad_top & 0x3f);
 
-        cmd.cna().conv_con1(|w| w.conv_mode(pac::cna::conv_con1::ConvMode::FirstConvF3).in_precision(pac::cna::conv_con1::Precision::Fp16).proc_precision(pac::cna::conv_con1::Precision::Fp16).conv_en(true).ch_group_mode(2).cbuf_enh_en(true));
+        cmd.cna().conv_con1(|w| w.conv_mode(pac::cna::conv_con1::ConvMode::FirstConvF3).in_precision(pac::cna::conv_con1::Precision::Fp16).proc_precision(pac::cna::conv_con1::Precision::Fp16).conv_en(true).weight_precision(pac::cna::conv_con1::Precision::Fp16).cbuf_enh_en(true));
         cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));
         cmd.cna().conv_con3(|w| {
             if is_deconv {
