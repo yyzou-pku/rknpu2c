@@ -3,12 +3,8 @@
 //! arenas, I/O FFI metadata, and writes the final RKNN v1004 binary container.
 
 use crate::backend::coefs::align_up;
-use crate::backend::regcmd::{
-    emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs, GLOBAL_OP_CONV_ALL,
-    GLOBAL_OP_DPU_RDMA, GLOBAL_OP_NBUF_WRB, GLOBAL_OP_PPU_RDMA, IRQ_MASK_DPU, IRQ_MASK_PPU,
-    PC_INT_CLEAR_ALL, REG_GLOBAL_OP_EN, REG_PC_BASE_ADDR, REG_PC_REG_AMOUNTS, TARGET_GLOBAL,
-    TARGET_PC, TARGET_PC_SYNC,
-};
+use crate::backend::regcmd::{emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs};
+use rknpu_pac::f3 as pac;
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
 use crate::ir::graph::{ActKind, GraphOp, TensorRole};
@@ -237,26 +233,6 @@ pub fn emit_rknn_v1004(
                 weight_addr,
                 bias_addr: cur_op.packed.bias_arena_off,
             };
-            let mut en_mask: u32 = match &cur_op.kind {
-                ScheduledOpKind::MaxPool(_)
-                | ScheduledOpKind::SpatialCrop2D(_)
-                | ScheduledOpKind::SpatialScatter2D(_) => GLOBAL_OP_PPU_RDMA,
-                ScheduledOpKind::Conv(c) if c.wrb_out.is_some() => {
-                    GLOBAL_OP_CONV_ALL | GLOBAL_OP_NBUF_WRB
-                }
-                ScheduledOpKind::Conv(_) => GLOBAL_OP_CONV_ALL,
-                _ => GLOBAL_OP_DPU_RDMA,
-            };
-            let mut imask: u32 = if matches!(
-                cur_op.kind,
-                ScheduledOpKind::MaxPool(_)
-                    | ScheduledOpKind::SpatialCrop2D(_)
-                    | ScheduledOpKind::SpatialScatter2D(_)
-            ) {
-                IRQ_MASK_PPU
-            } else {
-                IRQ_MASK_DPU
-            };
             let task_addrs = if let ScheduledOpKind::Concat(c) = &cur_op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(c.inputs[task.num as usize]),
@@ -281,6 +257,19 @@ pub fn emit_rknn_v1004(
                 addrs
             };
             let mut regs = emit_regcmd_f3(&cur_op.io, &cur_op.kind, task, &task_addrs, &ctx);
+            let read_open_mask = |v: &[u64]| -> u32 {
+                v.last()
+                    .map(|&w| {
+                        let (tgt, reg, val) = pac::unpack_word(w);
+                        if tgt == pac::TARGET_GLOBAL && reg == pac::global::operation_enable::ADDR {
+                            val
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0)
+            };
+            let mut en_mask = read_open_mask(&regs);
             if let Some((mp_i, mp_k)) = coissue {
                 let mp_op = &prog.ops[mp_i];
                 let mp_task = &mp_op.tasks[mp_k];
@@ -300,19 +289,15 @@ pub fn emit_rknn_v1004(
                     emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &mp_addrs, &mp_ctx);
                 // Strip primary trailing GLOBAL_OP_EN, append PPU regs (keeping its trailing
                 // GLOBAL_OP_EN placeholder which the loop below rewrites with combined en_mask).
-                let pop_open = |v: &mut Vec<u64>| {
-                    if let Some(&last) = v.last() {
-                        let (tgt, reg, _) = rknpu_pac::f3::unpack_word(last);
-                        if tgt == TARGET_GLOBAL && reg == REG_GLOBAL_OP_EN {
-                            v.pop();
-                        }
-                    }
-                };
-                pop_open(&mut regs);
+                if read_open_mask(&regs) != 0 {
+                    regs.pop();
+                }
+                en_mask |= read_open_mask(&mp_regs);
                 regs.append(&mut mp_regs);
-                en_mask |= GLOBAL_OP_PPU_RDMA;
-                imask |= IRQ_MASK_PPU;
             }
+            let en_r = pac::global::operation_enable::R::new(en_mask);
+            let imask: u32 =
+                (if en_r.dpu_en() { 0x0300 } else { 0 }) | (if en_r.ppu_en() { 0x0C00 } else { 0 });
             let raw_u64 = regs.len();
             let packed = prog.task_packed[g] as usize;
             regs.resize(packed, 0);
@@ -329,8 +314,9 @@ pub fn emit_rknn_v1004(
             };
 
             for e in 0..raw_u64 {
-                let (etgt, ereg, _) = rknpu_pac::f3::unpack_word(regs[e]);
-                let is_open = etgt == TARGET_GLOBAL && ereg == REG_GLOBAL_OP_EN;
+                let (etgt, ereg, _) = pac::unpack_word(regs[e]);
+                let is_open =
+                    etgt == pac::TARGET_GLOBAL && ereg == pac::global::operation_enable::ADDR;
                 if !is_open {
                     continue;
                 }
@@ -338,10 +324,16 @@ pub fn emit_rknn_v1004(
                     e + 3 < packed,
                     "task {g} regcmd buffer too small for PC chaining (e={e}, packed={packed})"
                 );
-                regs[e] = rknpu_pac::f3::pack_word(TARGET_PC, REG_PC_BASE_ADDR, next_addr);
-                regs[e + 1] = rknpu_pac::f3::pack_word(TARGET_PC, REG_PC_REG_AMOUNTS, next_amt);
-                regs[e + 2] = rknpu_pac::f3::pack_word(TARGET_PC_SYNC, 0, 0);
-                regs[e + 3] = rknpu_pac::f3::pack_word(TARGET_GLOBAL, REG_GLOBAL_OP_EN, en_mask);
+                regs[e] =
+                    pac::pack_word(pac::TARGET_PC, pac::pc::base_address::ADDR, next_addr);
+                regs[e + 1] =
+                    pac::pack_word(pac::TARGET_PC, pac::pc::register_amounts::ADDR, next_amt);
+                regs[e + 2] = pac::pack_word(pac::TARGET_PC_SYNC, 0, 0);
+                regs[e + 3] = pac::pack_word(
+                    pac::TARGET_GLOBAL,
+                    pac::global::operation_enable::ADDR,
+                    en_mask,
+                );
                 break;
             }
 
@@ -356,7 +348,7 @@ pub fn emit_rknn_v1004(
             td[4..8].copy_from_slice(&(emitted_op_idx as u32).to_le_bytes());
             td[8..12].copy_from_slice(&en_mask.to_le_bytes());
             td[12..16].copy_from_slice(&imask.to_le_bytes());
-            td[16..20].copy_from_slice(&PC_INT_CLEAR_ALL.to_le_bytes());
+            td[16..20].copy_from_slice(&0x1_FFFFu32.to_le_bytes());
             td[20..24].copy_from_slice(&0u32.to_le_bytes());
             td[24..28].copy_from_slice(&regcfg_amount.to_le_bytes());
             td[28..32].copy_from_slice(&0u32.to_le_bytes());

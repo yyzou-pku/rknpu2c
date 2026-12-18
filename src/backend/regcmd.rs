@@ -11,39 +11,6 @@ use crate::ir::schedule::{
 
 use rknpu_pac::f3::{self as pac, RegCmdBuf};
 
-// ---------------------------------------------------------------------------
-// Hardware target IDs & global command opcodes (sourced from rknpu-pac::f3)
-// ---------------------------------------------------------------------------
-pub(crate) use pac::{TARGET_GLOBAL, TARGET_PC, TARGET_PC_SYNC};
-
-pub(crate) const REG_GLOBAL_OP_EN: u32 = pac::global::operation_enable::ADDR;
-pub(crate) const REG_PC_BASE_ADDR: u32 = pac::pc::base_address::ADDR;
-pub(crate) const REG_PC_REG_AMOUNTS: u32 = pac::pc::register_amounts::ADDR;
-
-/// Global op-enable bitmasks (`GLOBAL.OPERATION_ENABLE`, `0x0008`).
-pub(crate) const GLOBAL_OP_DPU_RDMA: u32 = pac::global::operation_enable::W::reset()
-    .with_dpu_en(true)
-    .with_dpu_rdma_en(true)
-    .raw();
-pub(crate) const GLOBAL_OP_CONV_ALL: u32 = pac::global::operation_enable::W::reset()
-    .with_cna_en(true)
-    .with_core_en(true)
-    .with_dpu_en(true)
-    .with_dpu_rdma_en(true)
-    .raw();
-pub(crate) const GLOBAL_OP_PPU_RDMA: u32 = pac::global::operation_enable::W::reset()
-    .with_ppu_en(true)
-    .with_ppu_rdma_en(true)
-    .raw();
-pub(crate) const GLOBAL_OP_NBUF_WRB: u32 = pac::global::operation_enable::W::reset()
-    .with_nbuf_wrb_en(true)
-    .raw();
-
-/// Task completion IRQ masks (`PC.INTERRUPT_MASK`) & clear mask (`0x0024[16:0]`).
-pub(crate) const IRQ_MASK_DPU: u32 = 0x0300; // DPU completion IRQ bits [9:8]
-pub(crate) const IRQ_MASK_PPU: u32 = 0x0C00; // PPU + PPU_RDMA completion IRQ bits [11:10]
-pub(crate) const PC_INT_CLEAR_ALL: u32 = 0x1_FFFF;
-
 /// Untouched RV1126B `[F3-EXT]` register presets containing undocumented F3 bits
 /// (kept verbatim pending dedicated silicon bitfield investigation).
 mod f3_presets {
