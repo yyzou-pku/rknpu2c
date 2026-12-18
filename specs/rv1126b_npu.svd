@@ -2103,16 +2103,16 @@
         </register>
         <register>
           <name>DATAOUT_SIZE_1</name>
-          <description>CORE accumulator clip/truncate shift control 1</description>
+          <description>CORE output feature channel count minus 1 (16-bit on F3, verified up to 18710ch)</description>
           <addressOffset>0x0020</addressOffset>
           <size>32</size>
           <resetValue>0x00000000</resetValue>
           <fields>
             <field>
-              <name>bits12_0</name>
-              <description>CORE bits12 0 bitfield [12:0]</description>
+              <name>dataout_channel</name>
+              <description>Output feature channels minus 1 [15:0]</description>
               <bitOffset>0</bitOffset>
-              <bitWidth>13</bitWidth>
+              <bitWidth>16</bitWidth>
             </field>
           </fields>
         </register>
@@ -2510,16 +2510,16 @@
         </register>
         <register>
           <name>DATA_CUBE_CHANNEL</name>
-          <description>DPU input cube channel count minus 1</description>
+          <description>DPU input cube channel count minus 1 (16-bit on F3)</description>
           <addressOffset>0x002C</addressOffset>
           <size>32</size>
           <resetValue>0x00000000</resetValue>
           <fields>
             <field>
-              <name>bits12_0</name>
-              <description>DPU bits12 0 bitfield [12:0]</description>
+              <name>channel</name>
+              <description>Input cube channels minus 1 [15:0]</description>
               <bitOffset>0</bitOffset>
-              <bitWidth>13</bitWidth>
+              <bitWidth>16</bitWidth>
             </field>
           </fields>
         </register>
@@ -4010,16 +4010,16 @@
         </register>
         <register>
           <name>DATA_CUBE_CHANNEL</name>
-          <description>DPU_RDMA input channels minus 1</description>
+          <description>DPU_RDMA input channels minus 1 (16-bit on F3)</description>
           <addressOffset>0x0014</addressOffset>
           <size>32</size>
           <resetValue>0x00000000</resetValue>
           <fields>
             <field>
-              <name>bits12_0</name>
-              <description>DPU_RDMA bits12 0 bitfield [12:0]</description>
+              <name>channel</name>
+              <description>Input channels minus 1 [15:0]</description>
               <bitOffset>0</bitOffset>
-              <bitWidth>13</bitWidth>
+              <bitWidth>16</bitWidth>
             </field>
           </fields>
         </register>
