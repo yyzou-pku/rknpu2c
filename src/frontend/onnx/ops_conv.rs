@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Convolution, matrix multiplication, and pooling ONNX -> `Graph IR` importers.
 
 use super::ctx::ImportCtx;

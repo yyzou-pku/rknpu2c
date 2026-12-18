@@ -1,6 +1,6 @@
-//! Pure backend codegen emitter: serializes a fully scheduled `ScheduledProgram`
-//! into chained 64-bit RegCmd streams, 40-byte task descriptors, contiguous Misc/Weights
-//! arenas, I/O FFI metadata, and writes the final RKNN v1004 binary container.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Backend codegen emitter: serializes a scheduled `ScheduledProgram` into RegCmd
+//! streams, task descriptors, memory arenas, and the output RKNN v1004 container.
 
 use crate::backend::coefs::align_up;
 use crate::backend::regcmd::{emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs};
@@ -21,9 +21,9 @@ pub fn emit_rknn_v1004(
     out_rknn: &Path,
     fp16_io: bool,
 ) -> Result<()> {
-    if !matches!(target.soc, SocKind::Rv1126b | SocKind::Rk3576) {
+    if !matches!(target.soc, SocKind::Rv1126b) {
         bail!(
-            "Pure Rust backend currently targets RKNPU F2/F3 (rv1126b, rk3576); got {}",
+            "Backend currently targets RV1126B (RKNPU F3); got {}",
             target.name
         );
     }

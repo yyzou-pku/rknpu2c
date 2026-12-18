@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Modular MLIR-style multi-level pass managers:
 //! - Level 1 (`GraphPass` / `GraphPassManager`): logical Graph IR rewrites
 //! - Level 2 (`EnginePass` / `EnginePassManager`): hardware Engine IR rewrites

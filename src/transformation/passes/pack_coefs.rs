@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Mid-end pass: pack Conv/Deconv weights, biases, scalar BRDMA records, and LUT BN tables.
 
 use crate::backend::coefs::{

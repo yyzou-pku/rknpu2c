@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Engine-level LUT affinity scheduling & canonicalization pass:
 //! - Reorders ready compute nodes in dependency-preserving topological order to cluster
 //!   consumers of the same `LutId` (minimizing expensive mid-graph `LutInit` SRAM reloads).

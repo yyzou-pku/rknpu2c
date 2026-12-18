@@ -2,10 +2,11 @@
 name = "verify-gen"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 description = "Host-side test suite generator for RV1126B NPU on-board correctness and performance verification"
 
 [dependencies]
-rknpu2c-open = { path = "../.." }
+rknpu2c = { path = "../.." }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 prost = "0.13"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! General compile-time constant folding pass (`ConstantFoldPass`).
 
 use crate::ir::onnx::OnnxGraph;

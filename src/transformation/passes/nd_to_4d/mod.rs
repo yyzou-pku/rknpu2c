@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Level 1 `NdTo4dPass`: Logical rank canonicalization & Reshape simplification on `Graph IR`.
 //!
 //! Runs as the first pass of `GraphPassManager` (before `CanonicalizePass`), ensuring:

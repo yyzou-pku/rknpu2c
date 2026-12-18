@@ -13,6 +13,7 @@ target/
 models/
 ref_rknn_convert/
 local/
+docs/
 *.rknn
 *.onnx
 *.npy

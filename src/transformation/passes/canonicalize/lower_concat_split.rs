@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Channel-axis `Concat` and `Split` canonicalization patterns:
 //! - `LowerConcatPattern` (`WholeGraph`):
 //!   1. Pad consumer `Conv(group=1)` weights for unaligned channel `Concat` (zero-copy NC1HWC2).

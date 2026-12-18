@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Minimal zero-copy parser for Rockchip RKNN v0x1004 containers and task relocation.
 
 use std::error::Error;

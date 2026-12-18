@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Lower high-level semantic macro `GraphOp`s (`L2Norm`, `ChannelSubsample`,
 //! `MaxSigmoidAttn`, `DflHead`) into standard `GraphOp`s before downstream canonicalization.
 

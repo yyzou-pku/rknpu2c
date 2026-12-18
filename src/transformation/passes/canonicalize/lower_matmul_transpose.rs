@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Dynamic `MatMul` and `Transpose` lowering patterns:
 //! - `LowerMatMulPattern` (`Ops(&["MatMul"])`): optional `Transpose` + 16-ch `DynamicConv1x1` + balanced `Add` tree.
 //! - `LowerTransposePattern` (`Ops(&["Transpose"])`): 4x4 stride-4 `BlockTranspose4x4` + DPU `AtomTranspose`.

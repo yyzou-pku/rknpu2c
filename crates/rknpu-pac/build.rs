@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Build script: parses pure CMSIS-SVD files in `../../specs/` with `svd-parser`
 //! (`ValidateLevel::Strict`) and generates 100% Safe Rust `RegCmdBuf` PAC + disassembler modules.
 

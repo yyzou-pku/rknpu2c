@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Minimal synchronous RKNN v0x1004 runtime backed by `/dev/rknpu`.
 
 use std::ops::Deref;

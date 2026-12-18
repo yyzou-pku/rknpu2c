@@ -1,17 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
-//! rknpu2c-open CLI: Offline ONNX-to-RKNN compiler for Rockchip RKNPU.
+//! CLI entry point for the open-source Rockchip NPU compiler (`rknpu2c`).
 
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
-use rknpu2c_open::compile_graph_to_rknn_mixed;
-use rknpu2c_open::frontend::onnx::load_onnx_to_graph_with_diag;
-use rknpu2c_open::frontend::quantize::CalibMethod;
-use rknpu2c_open::target::TargetSpec;
+use rknpu2c::compile_graph_to_rknn_mixed;
+use rknpu2c::frontend::onnx::load_onnx_to_graph_with_diag;
+use rknpu2c::frontend::quantize::CalibMethod;
+use rknpu2c::target::TargetSpec;
 
 #[derive(Parser, Debug)]
-#[command(name = "rknpu2c-open", version, about = "Offline ONNX-to-RKNN compiler for Rockchip RKNPU")]
+#[command(name = "rknpu2c", version, about = "Open-source ONNX-to-RKNN compiler for Rockchip NPU")]
 struct Cli {
     /// Input ONNX model (float or pre-quantized QDQ)
     input: PathBuf,
@@ -19,7 +20,7 @@ struct Cli {
     /// Output RKNN v1004 model path
     output: PathBuf,
 
-    /// Target Rockchip SoC (rv1126b, rk3576, rk3588)
+    /// Target Rockchip SoC (currently supported: rv1126b)
     #[arg(long, default_value = "rv1126b")]
     soc: String,
 
@@ -43,11 +44,11 @@ struct Cli {
     #[arg(long)]
     std: Option<String>,
 
-    /// Keep INT8 normalized input (disable hardware uint8 CNA_CVT while still using --mean/--std for calibration; matches baseline toolchain v1004)
+    /// Keep INT8 normalized input (disable hardware uint8 CNA_CVT while still using --mean/--std for calibration)
     #[arg(long)]
     int8_input: bool,
 
-    /// Activation calibration method for float ONNX inputs (percentile, kl, minmax)
+    /// Activation calibration method for float ONNX inputs (percentile, kl, mse, minmax)
     #[arg(long, value_enum, default_value_t = CalibMethod::Percentile)]
     cal_method: CalibMethod,
 
@@ -87,7 +88,7 @@ struct Cli {
     #[arg(long)]
     fp16_layers: Option<String>,
 
-    /// Automatically promote the most quantization-sensitive layers to FP16 (`Auto_Hybrid`)
+    /// Automatically promote the most quantization-sensitive layers to FP16
     #[arg(long)]
     auto_hybrid: bool,
 

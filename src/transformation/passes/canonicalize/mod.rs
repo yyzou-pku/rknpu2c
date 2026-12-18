@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Modular Graph IR canonicalization passes built on [`PatternRewritePass`].
 //!
 //! Replaces the legacy monolithic `CanonicalizePass` with focused, scope-declared rewrite passes:

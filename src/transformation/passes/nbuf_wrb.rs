@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! RV1126B (`RKNPU F3`) NBUF_WRB (`SUB_2800`) on-chip Conv-to-Conv write-back pass.
 //!
 //! Eliminates intermediate DDR write + read round-trips for adjacent single-task INT8

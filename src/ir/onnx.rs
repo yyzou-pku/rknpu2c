@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Lightweight SSA IR over ONNX `GraphProto` (`OnnxGraph`) for pre-quantization FP32 graph
 //! optimizations (`OnnxPassManager`) with lossless `GraphProto <-> OnnxGraph` round-trip.
 //!
@@ -7,8 +8,6 @@
 //! - Unified constant pool (`OnnxValue.constant`) and `ValueInfoProto` metadata preservation.
 //! - Lossless round-trip back to standard `proto::GraphProto` so optimized float graphs can be
 //!   fed directly to `tract-onnx`, `onnxruntime`, or exported for numerical equivalence checks.
-
-#![allow(dead_code)]
 
 use crate::frontend::onnx::proto;
 use std::collections::{HashMap, HashSet};

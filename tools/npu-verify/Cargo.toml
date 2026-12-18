@@ -2,6 +2,7 @@
 name = "npu-verify"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 description = "Minimal standalone RV1126B /dev/rknpu runner for accuracy verification and hardware profiling"
 
 [dependencies]

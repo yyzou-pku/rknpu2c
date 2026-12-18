@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Cleanup pass: Identity/Dropout removal, Constant->Initializer, +/-inf clamping, opset-9 upgrade.
 
 use crate::frontend::onnx::proto;
@@ -74,8 +75,8 @@ impl OnnxPass for CleanupPass {
     fn run(&self, g: &mut OnnxGraph) -> bool {
         let mut changed = false;
 
-        // 1. Clamp +/-inf in FP32 initializers to +/-10000.0 (matches RKNPU cleanup, prevents
-        //    FP16/INT8 calibration overflow in attention masks).
+        // 1. Clamp +/-inf in FP32 initializers to +/-10000.0 (prevents FP16/INT8 calibration
+        //    overflow in attention masks).
         for v in g.values.iter_mut().skip(1) {
             if let Some(tp) = v.constant.as_mut() {
                 if tp.data_type() == 1 {

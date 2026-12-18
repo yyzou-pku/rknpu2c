@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Layout optimization passes: `TransposeMeshPass`, `LayoutSimplifyPass`, and dead-code elimination.
 
 use crate::frontend::onnx::proto;

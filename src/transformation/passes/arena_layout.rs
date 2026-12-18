@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Mid-end pass: contiguous 4-arena DDR layout (RegCmd, Misc, Weights, Scratch)
 //! with linear-scan best-fit liveness reuse for Scratch buffers > 16 MB.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Conv/MatMul affine folding (`ConvAffineFoldPass`) and standalone BN lowering (`StandaloneBnLowerPass`).
 
 use crate::frontend::onnx::proto;

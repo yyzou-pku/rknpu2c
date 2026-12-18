@@ -1,39 +1,42 @@
-# rknpu2c-open
+# rknpu2c
 
-Pure-Rust offline ONNX-to-RKNN (v1004) compiler targeting Rockchip RKNPU (`rv1126b` F3 primary, `rk3576` F2, `rk3588` V2). Zero Python / C++ runtime dependencies (`#![forbid(unsafe_code)]`).
+Open-source offline ONNX-to-RKNN (`v1004`) compiler for Rockchip NPU (currently targeting **RV1126B / RKNPU F3**, `#![forbid(unsafe_code)]`).
 
 ## Build, Test & Compile
-- Build compiler: `cargo build --release` (requires system `protoc` for `prost-build`)
-- Unit tests: `cargo test`
+- Build compiler: `cargo build --release` (requires `protoc` for `prost-build`)
+- Run unit tests: `cargo test --workspace`
 - Compile ONNX -> RKNN:
   ```bash
-  ./target/release/rknpu2c-open <in.onnx> <out.rknn> \
-    [--soc rv1126b] [--fp16-io] [--cal cal.npy] \
-    [--cal-method percentile|kl|minmax] [--input-shape 1,3,640,640] \
-    [--save-qdq out_qdq.onnx] [--dump-ir]
+  ./target/release/rknpu2c <in.onnx> <out.rknn> \
+    [--soc rv1126b] [--fp16-io] [--cal <path>] \
+    [--cal-method percentile|kl|mse|minmax] [--equalize] [--ibc] \
+    [--auto-hybrid] [--hybrid-ratio 0.25] [--fp16-layers <names>] \
+    [--mean 123.675,116.28,103.53 --std 58.395,57.12,57.375] \
+    [--input-shape 1,3,640,640] [--save-qdq out_qdq.onnx] [--dump-ir]
   ```
-- Float `.onnx` inputs are statically calibrated and quantized in-process in pure Rust via `tract-onnx` (default: 2048-bin 99.99% Percentile QDQ; also supports `kl` and `minmax`), with single-use `Concat` branch `(scale, zp)` unification for zero-copy aliasing. Pre-quantized QDQ `.onnx` inputs bypass calibration directly.
+- Float `.onnx` inputs are statically calibrated and quantized in-process via `tract-onnx` (Percentile, two-stage KL, PPQ 2D MSE + weight MSE clipping, CLE + AIMET High Bias Folding + NNCF SmoothQuant, isolated FastBiasCorrection, and perturbation-based mixed-precision ranking). Pre-quantized QDQ `.onnx` inputs bypass calibration directly.
 
-## Architecture & Docs
-- 3-tier MLIR-style IR & pass pipeline:
-  - `Frontend` (`src/frontend/`): ONNX import, Conv+BN / Conv+Bias folding, pure-Rust static calibration & QDQ quantization.
-  - `Graph IR` (`src/ir/graph.rs`) -> `Canonicalize` (`src/pass/canonicalize.rs`, e.g. padded-branch `Concat` + zero-weight `Conv` expansion, GAP-to-DWConv).
-  - `Engine IR` (`src/ir/engine.rs`) -> `LowerToEngine` (`src/pass/lower_engine.rs`, including `Conv+Act`, `ConvTranspose+Act`, and `Conv+Add` DPU EW fusion) -> `LutCanonicalize` (`src/pass/lut_canonicalize.rs`).
-  - `Schedule IR` (`src/ir/schedule.rs`) -> `BufferAlias` (per-branch zero-copy `Concat`) -> `TaskSplit` (RV1126B dynamic 4..6 data-bank CBUF split, 64-px PPU MaxPool strip) -> `PackCoefs` -> `ArenaLayout` (best-fit scratch liveness reuse for >= 1 MB, pinned graph inputs) -> pure backend emit (`src/backend/emit.rs`, `src/backend/regcmd.rs`).
-- Hardware & design docs:
-- Keep `src/` free of Mesa/DRM/TFLite compatibility layers and fake device shims.
-- Write all repository documentation, design plans, and code comments in English.
+## Architecture
+- **Frontend (`src/frontend/`)**:
+  - `passes/`: fixed-point FP32 ONNX graph optimization (`cleanup`, `const_fold`, `conv_affine`, `elemwise`, `fuse_ops`, `pad_fusion`, `layout`).
+  - `equalize.rs`: Cross-Layer Weight Equalization (CLE), High Bias Folding (HBF), and SmoothQuant.
+  - `quantize.rs`: static PTQ calibrator, quantization parameter optimizer, isolated FastBiasCorrection, and end-to-end perturbation sensitivity ranker.
+  - `onnx/`: QDQ ONNX loader (`prost` -> `Graph IR`).
+- **Multi-Level IR (`src/ir/`) & Transformations (`src/transformation/`)**:
+  - `Graph IR` (`src/ir/graph.rs`) -> `NdTo4dPass` -> `Canonicalize` (`lower_layernorm`, `lower_softmax`, `lower_matmul_transpose`, `lower_concat_split`, `lower_pool_resize`, `lower_reduce_elemwise`, `lower_macro_ops`) -> `ActivationFusionPass` -> `MixedPrecisionPass` (`FP16` / `INT8` boundary `DataConvert`).
+  - `Engine IR` (`src/ir/engine.rs`) -> `lower_graph_to_engine` -> `LayoutPropagationPass` -> `LutCanonicalizePass`.
+  - `Schedule IR` (`src/ir/schedule.rs`) -> `BufferAliasPass` -> `TaskSplitPass` -> `NbufWrbPass` (on-chip `NBUF_WRB` & multi-engine co-issue) -> `PackCoefsPass` -> `ArenaLayoutPass`.
+- **PAC & Hardware Backend (`specs/`, `crates/rknpu-pac/`, `src/backend/`)**:
+  - `specs/rv1126b_npu.svd` -> `crates/rknpu-pac` (`rknpu_pac::f3` typed register builders & disassembler).
+  - `src/backend/`: `coefs.rs`, `task_split.rs`, `regcmd.rs`, `rknn_export.rs`, `emit.rs`.
 
-## On-Board Verification & Benchmarking
-- **Host test generator (`tools/verify-gen`)**:
-  - Build: `cargo build --release --manifest-path tools/verify-gen/Cargo.toml`
-  - Generates 24 built-in unit-op micro-tests (`--out-dir <dir>`) plus arbitrary real-model prefix slices (`--skip-unit-ops --model PATH:N,C,H,W:STEP [--cal-npy ...] [--input-f32 ...]`) with both QDQ and FP32 reference outputs.
-- **Board runner (`tools/npu-verify`, standalone `aarch64` crate)**:
-  - Target RV1126B board: `root@<board-ip>` (hostname `<rv1126b-board>`), deployed at `/tmp/npu-verify` (persistent backup at `/root/npu-verify`).
-  - Commands: `npu-verify inspect <model.rknn>`, `npu-verify run <model.rknn> --input <in.f32> [--ref-f32 <ref.f32>] [--profile-ops]`, `npu-verify suite <bundle_dir>`.
-- **hardware reference export (local gitignored `ref_convert/`)**:
-  - `./ref_convertrun_mac.sh <in.onnx> -o <out.rknn> --shape N,C,H,W [--cal-npy <cal.npy>]`
-  - Runs Rockchip `baseline toolchain` (`v1004`) in a `linux/amd64` Docker container via Colima + `qemu-x86_64` (Rosetta 2 hits `SIGILL` in `sparse_weight`).
-- **Verification rules**:
-  - Keep the board NPU governor at default `rknpu_ondemand`; never overclock, modify the kernel, or rebuild Buildroot.
-  - Every codegen, quantization, or pass change must pass `cargo test`, **24/24 unit ops** on RV1126B (`npu-verify suite`), and real-model accuracy/latency checks (`models/ppocrv6/PP-OCRv6_small_det.onnx`, `models/ppocrv6/PP-OCRv6_small_rec_backbone.onnx`, `models/rknn_model_zoo/`) with zero hardware timeouts.
+## Engineering Conventions
+- `#![forbid(unsafe_code)]` across the compiler and PAC crates.
+- All register encoding goes through typed `rknpu-pac` builders generated from CMSIS-SVD (`specs/`); whenever a new hardware bitfield is verified on silicon, update `specs/rv1126b_npu.svd`.
+- Keep `src/` self-contained and free of DRM/Mesa/TFLite shims.
+- Write all repository code, SVD descriptions, docs, and commit messages in English.
+
+## On-Board Verification Tools
+- **Host test generator (`tools/verify-gen`)**: builds unit-op micro-tests and model prefix slices with FP32/QDQ references (`cargo build --release --manifest-path tools/verify-gen/Cargo.toml`).
+- **Board runner (`tools/npu-verify`, standalone `aarch64` crate)**: runs compiled `.rknn` models directly on an RV1126B board (`inspect`, `run`, `suite`, `--profile-ops`, `--compare-ops`).
+- Every codegen, quantization, or pass change should pass `cargo test --workspace`, `cargo check --bins`, and on-board RV1126B accuracy/stability verification with zero hardware timeouts.

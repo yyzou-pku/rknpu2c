@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Minimal Linux DMA-BUF heap allocator with Rockchip partial cache sync.
 
 use nix::fcntl::{open, OFlag};

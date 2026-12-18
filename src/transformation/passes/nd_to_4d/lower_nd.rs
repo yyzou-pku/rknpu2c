@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! General N-D Tensor View & Layout Lowering (`lower_nd_views`).
 //!
 //! Lowers arbitrary N-D `Graph IR` (6D Swin/TinyViT window grids, 5D packed QKV, 4D multi-head

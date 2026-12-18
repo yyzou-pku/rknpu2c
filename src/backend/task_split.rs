@@ -1,4 +1,5 @@
-//! Pure Rust RV1126B / RK3576 (F2/F3) CBUF banking and row-window task splitter.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! RV1126B (RKNPU F3) CBUF banking and row-window task splitter.
 
 use crate::backend::coefs::align_up;
 use crate::ir::schedule::{
@@ -302,7 +303,7 @@ pub fn split_tasks_f3(
 
     let is_f3 = target.soc == SocKind::Rv1126b;
     // RV1126B (F3) CBUF uses 64B entries (1024 entries per 64 KiB bank), matching `0x103c[29:16]`
-    // (`cna_entries_per_slice`). Earlier V2/RK3588 uses 128B entries (512 per bank).
+    // (`cna_entries_per_slice`).
     let cbuf_entries_per_bank = if is_f3 { 1024u32 } else { 512u32 };
     let cbuf_banks = target.cbuf_banks as u32;
     let is_fp16_conv = io.input_dtype == crate::ir::graph::DType::Fp16
@@ -426,8 +427,8 @@ pub fn split_tasks_f3(
     }
 
     if is_fc_3x3_rgb(io, conv) {
-        // Tight 3-channel RGB 3x3 stride-2 first-conv (matches RV1126B official CBUF budget:
-        // fc_blocks = in_w / 16 + 1, max 5120 entries per window).
+        // Tight 3-channel RGB 3x3 stride-2 first-conv CBUF budget:
+        // fc_blocks = in_w / 16 + 1, max 5120 entries per window.
         let fc_blocks = io.input_width / FEATURE_ATOMIC_SIZE + 1;
         let max_iwin = (5120u32 / fc_blocks.max(1)).max(4);
         let full_oh = io.output_height;

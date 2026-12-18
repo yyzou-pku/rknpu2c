@@ -1,4 +1,5 @@
-//! Pure Rust RV1126B / RK3576 (RKNPU F2/F3) 64-bit RegCmd hardware emitter.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! RV1126B (RKNPU F3) 64-bit RegCmd hardware command stream emitter.
 
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
@@ -72,19 +73,22 @@ fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
     cmd.dpu().lut_access_cfg_raw(0);
     cmd.dpu().lut_access_data_raw(0);
     cmd.dpu().lut_cfg(|w| w.lut_mode(2).lut_oflow_priority(true).lut_uflow_priority(true));
-    cmd.dpu().lut_info(|w| w.lut_lo_index_select(5).lut_le_index_select(5));
     cmd.dpu()
-        .lut_lo_start_0_raw((-16384i32) as u32)
-        .lut_lo_start_1_raw((-16384i32) as u32)
-        .lut_lo_start_2_raw((-16384i32) as u32)
-        .lut_lo_start_3_raw((-16384i32) as u32);
-    cmd.dpu().lut_le_start_raw(0);
-    cmd.dpu().lut_le_end_raw(0);
+        .lut_info(|w| w.lut_lo_index_select(spec.lo_shift as u32).lut_le_index_select(spec.le_shift as u32));
+    let lo_s = spec.lo_start as u32;
+    let lo_e = spec.lo_end as u32;
     cmd.dpu()
-        .lut_lo_end_0_raw(16384u32)
-        .lut_lo_end_1_raw(16384u32)
-        .lut_lo_end_2_raw(16384u32)
-        .lut_lo_end_3_raw(16384u32);
+        .lut_lo_start_0_raw(lo_s)
+        .lut_lo_start_1_raw(lo_s)
+        .lut_lo_start_2_raw(lo_s)
+        .lut_lo_start_3_raw(lo_s);
+    cmd.dpu().lut_le_start_raw(spec.le_start as u32);
+    cmd.dpu().lut_le_end_raw(spec.le_end as u32);
+    cmd.dpu()
+        .lut_lo_end_0_raw(lo_e)
+        .lut_lo_end_1_raw(lo_e)
+        .lut_lo_end_2_raw(lo_e)
+        .lut_lo_end_3_raw(lo_e);
     cmd.dpu().lut_uflow_slope_01_raw(0);
     cmd.dpu().lut_uflow_slope_23_raw(0);
     cmd.dpu().lut_uflow_shift_raw(0);
@@ -1869,7 +1873,7 @@ fn emit_conv_normal(
             cmd.cna().dcomp_amount1_raw(0);
             cmd.cna().feat_size_ext_raw((((inw / 16) - 1) << 16) | ((inw / 16) - 1));
         } else if fc_3x3 {
-            // Tight 3-channel RGB 3x3 stride-2 first-conv.
+            // Tight 3-channel RGB 3x3 stride-2 first-conv hardware mode on RV1126B F3.
             let oc_pad = align_up(oc as usize, 32) as u32;
             let fc_blocks = inw / FEATURE_ATOMIC_SIZE + 1;
             let fc_units = (inw * 3) / FEATURE_ATOMIC_SIZE;
@@ -2523,7 +2527,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_cna_cvt_matches_official_rknn_2_5_0() {
+    fn encode_cna_cvt_hardware_encoding() {
         // PP-OCRv6 det: ImageNet BGR mean/std
         let (r1048, r104c, r1050, off, r1070) = encode_cna_cvt(
             [123.675, 116.28, 103.53],
@@ -2737,6 +2741,12 @@ mod tests {
         let lut = LutSpec {
             le_table: [0i16; 513],
             lo_table: [1i16; 513],
+            lo_start: -16384,
+            le_start: 0,
+            le_end: 0,
+            lo_end: 16384,
+            le_shift: 5,
+            lo_shift: 5,
             x_max_bits: 6.0f64.to_bits(),
             y_max_bits: 6.0f64.to_bits(),
             uflow_scale: 0,

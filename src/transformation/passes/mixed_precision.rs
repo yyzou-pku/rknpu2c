@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Level 1 `MixedPrecisionPass`: promotes selected Graph nodes to FP16 and inserts
 //! deduplicated `GraphOp::DataConvert` (`Int8 <-> Fp16`) ops at precision boundaries.
 
@@ -109,7 +110,7 @@ impl GraphPass for MixedPrecisionPass {
             return Ok(false);
         }
 
-        // 1. Identify nodes to promote to FP16 (explicit list + optional Auto_Hybrid sensitivity solver).
+        // 1. Identify nodes to promote to FP16 (explicit list + optional sensitivity-driven solver).
         let mut fp16_nodes: HashSet<NodeId> = HashSet::new();
         let mut orig_quant: HashMap<TensorId, (DType, QuantParam)> = HashMap::new();
         let mut eligible_nodes: Vec<(NodeId, TensorId)> = Vec::new();
@@ -144,7 +145,7 @@ impl GraphPass for MixedPrecisionPass {
             }
         }
 
-        // Auto_Hybrid solver: rank eligible layers by quantization sensitivity
+        // Auto-hybrid solver: rank eligible layers by quantization sensitivity
         // (combining isolated `1 - self_cos` and cumulative `1 - cum_cos`, weighted by `euc_dist`)
         // and promote top `ceil(eligible * hybrid_ratio)` layers that show measurable drop.
         if self.auto_hybrid && !eligible_nodes.is_empty() && self.hybrid_ratio > 0.0 {

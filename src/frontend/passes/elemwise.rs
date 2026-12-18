@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Elementwise algebraic simplification, activation collapse, Concat flattening, and parallel Conv merge.
 
 use crate::ir::onnx::{OnnxGraph, ValueId};

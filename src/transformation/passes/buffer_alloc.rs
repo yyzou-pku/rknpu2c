@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Mid-end pass: scratch buffer sizing and zero-copy Concat buffer aliasing.
 
 use crate::backend::coefs::align_up;

@@ -1,6 +1,6 @@
 # RV1126B On-Board Verification Tools
 
-These two standalone crates are kept separate from the main `rknpu2c-open` compiler crate because they target different architectures:
+These two standalone crates are kept separate from the main `rknpu2c` compiler crate because they target different architectures:
 
 - **`tools/verify-gen/` (host: macOS / x86_64 Linux)** — Generates test suites (`.rknn`, `.in.f32`, `.fp32.f32`, `.qdq.f32`, `manifest.json`) covering all RKNPU F3 unit ops and layer-by-layer prefixes of real ONNX models.
 - **`tools/npu-verify/` (board: `aarch64` Linux RV1126B)** — Minimal standalone `/dev/rknpu` + `/dev/dma_heap/system` runner with zero compiler or `.so` dependencies. Supports ad-hoc single-model execution (`run`), batch suite verification (`suite`), and metadata inspection (`inspect`).
@@ -33,7 +33,7 @@ scp -r /tmp/rv1126b_suite root@<board>:/tmp/
 
 ## 3. Run on RV1126B
 
-### Single `.rknn` run (any RKNN v1004 model: ours or official)
+### Single `.rknn` run (any RKNN v1004 model)
 
 ```bash
 # Inspect header, task count, and I/O tensor layouts (also works on macOS)
@@ -51,7 +51,7 @@ scp -r /tmp/rv1126b_suite root@<board>:/tmp/
 /tmp/npu-verify run model.rknn --profile-tasks --top 20
 
 # Per-operator feature-map dump & 3-way (FP32 vs QDQ vs RV1126B NPU) accuracy analysis (no ADB)
-# Step 1 (host): rknpu2c-open model.onnx model.rknn --cal cal.npy --diag-quant --diag-out diag.json --dump-taps taps/
+# Step 1 (host): rknpu2c model.onnx model.rknn --cal cal.npy --diag-quant --diag-out diag.json --dump-taps taps/
 # Step 2 (board):
 /root/npu-verify run /userdata/model.rknn --input /userdata/in.f32 --compare-ops /userdata/taps --warmup 0 --iters 1 --top 15
 /root/npu-verify run /userdata/model.rknn --input /userdata/in.f32 --dump-ops /userdata/npu_ops --warmup 0 --iters 1

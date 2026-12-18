@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 //! Host-side RV1126B NPU verification suite generator.
 //!
@@ -21,12 +22,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tract_onnx::prelude::*;
 
-use rknpu2c_open::compile_graph_to_rknn;
-use rknpu2c_open::frontend::onnx::{load_qdq_proto_to_graph, proto};
-use rknpu2c_open::frontend::quantize::{
+use rknpu2c::compile_graph_to_rknn;
+use rknpu2c::frontend::onnx::{load_qdq_proto_to_graph, proto};
+use rknpu2c::frontend::quantize::{
     make_f32_tensor, make_value_info, prepare_static_onnx, quantize_float_onnx, CalibMethod,
 };
-use rknpu2c_open::target::TargetSpec;
+use rknpu2c::target::TargetSpec;
 
 #[derive(Parser, Debug)]
 #[command(name = "verify-gen", about = "Generate RV1126B on-board NPU verification suite")]
@@ -35,7 +36,7 @@ struct Cli {
     #[arg(long, default_value = "verify_suite")]
     out_dir: PathBuf,
 
-    /// Target SoC (rv1126b, rk3576)
+    /// Target SoC (currently supported: rv1126b)
     #[arg(long, default_value = "rv1126b")]
     soc: String,
 

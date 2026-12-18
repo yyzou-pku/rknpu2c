@@ -1,4 +1,5 @@
-//! Pure Rust RV1126B / RK3576 (RKNPU F2/F3) weight, bias, and requant coefficient packing.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! RV1126B (RKNPU F3) weight, bias, and requantization coefficient packing.
 //!
 //! Consumes native ONNX `[OC, IC_per_group, KH, KW]` weight buffers directly (zero transpose).
 
@@ -84,7 +85,7 @@ impl<'a> ConvCoefParams<'a> {
     }
 }
 
-/// Packs ONNX OIHW weights into RV1126B / RK3576 (F2/F3) CBUF weight buffer.
+/// Packs ONNX OIHW weights into the RV1126B (RKNPU F3) CBUF weight layout.
 pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     let wt_sub: u8 = if p.wt_signed { 0 } else { 0x80 };
     let pad_sub: u8 = if p.wt_signed { 0 } else { 0x80 };
@@ -164,7 +165,7 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     let is_firstconv = is_fc_4x4_check || is_fc_3x3_check;
     if is_firstconv {
         let is_fc_4x4 = is_fc_4x4_check;
-        // Official RV1126B 3ch 3x3 s2 first-conv pads OC to a multiple of 32 (e.g. 24 -> 32, 0x600B).
+        // RV1126B 3-channel 3x3 stride-2 first-conv pads OC to a multiple of 32 (e.g. 24 -> 32).
         let oc_n = if is_fc_4x4 {
             align_up(p.out_ch, 2)
         } else {

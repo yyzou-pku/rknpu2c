@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Activation & affine-DWConv fusion pass:
 //! - Conv + Sigmoid + Mul -> Conv(act = Silu)
 //! - Conv + Relu / Gelu / HardSigmoid / HardSwish / Sigmoid / Tanh / Clip / LeakyRelu -> Conv(act = ...)
@@ -343,7 +344,7 @@ impl GraphPass for ActivationFusionPass {
                 }
             }
 
-            // Pattern 4:
+            // Pattern 4: Algebraic SE-residual fusion (`x + x * act(se) -> x * (act(se) + 1)`):
             //   s = Conv(..., act=HardSigmoid(a, b))
             //   t = Mul(x, s)
             //   y = Add(x, t)   (or Add(t, x))

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Level 3 IR (Schedule IR): Scheduled hardware ops, packed coefficient buffers,
 //! split CBUF tasks, and 4-arena DDR layout built 1-to-1 from `EngineGraph`.
 

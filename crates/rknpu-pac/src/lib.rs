@@ -1,11 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
-//! Pure-Safe Rust Peripheral Access Crate (PAC) for Rockchip RKNPU architectures.
+//! Peripheral Access Crate (PAC) for Rockchip NPU register definitions.
 //!
-//! Each supported NPU generation is generated from its own pure CMSIS-SVD file under `specs/`
-//! into an independent module (`f3`, future `f4`/`v2`) so one compiler binary can target
-//! multiple NPU generations without `#[cfg]` entanglement.
+//! Each supported NPU generation is generated from its CMSIS-SVD description under `specs/`
+//! into an independent module so one compiler binary can target multiple NPU generations.
 
-/// Rockchip RV1126B / RK3576 (RKNPU F2/F3, `FIRH`) generated from `specs/rv1126b_npu.svd`.
+/// Rockchip RV1126B (`RKNPU F3`) register definitions generated from `specs/rv1126b_npu.svd`.
 #[allow(dead_code, clippy::all)]
 pub mod f3 {
     include!(concat!(env!("OUT_DIR"), "/f3.rs"));

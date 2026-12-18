@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 //! Tensor layout packing/unpacking (NCHW f32 <-> NPU native) and numerical metrics.
 

@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
-//! rknpu2c-open library: 3-tier MLIR-style ONNX-to-RKNN compiler for Rockchip RKNPU.
+//! Open-source ONNX-to-RKNN compiler library for Rockchip NPU.
 
 pub mod backend;
 pub mod frontend;
@@ -144,5 +145,41 @@ mod tests {
         let out_path = std::env::var("M1_OUT_RKNN")
             .expect("set M1_OUT_RKNN to output .rknn path");
         compile_graph_to_rknn(&mut g, &target, Path::new(&out_path), false, false).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_rv1126b_le_lut_silicon_test() {
+        use crate::ir::graph::{ActKind, GraphOp, ValueRange};
+        let mut g = Graph::default();
+        let x = g.add_tensor("x".into(), vec![1, 16, 1, 16], DType::Fp16, QuantParam::None, TensorRole::Input, None);
+        let mut w_vals = vec![0.0f32; 16 * 16];
+        for c in 0..16 {
+            w_vals[c * 16 + c] = 1.0;
+        }
+        let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = vec![0.0f32; 16].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wt = g.add_tensor("w".into(), vec![16, 16, 1, 1], DType::Fp32, QuantParam::None, TensorRole::Constant, Some(w_bytes));
+        let bt = g.add_tensor("b".into(), vec![16], DType::Fp32, QuantParam::None, TensorRole::Constant, Some(b_bytes));
+        let y = g.add_tensor("y".into(), vec![1, 16, 1, 16], DType::Fp16, QuantParam::None, TensorRole::Output, None);
+        g.tensors[y.0].qmeta.pre_act_range = Some(ValueRange::new(0.0, 100.0));
+        g.tensors[y.0].qmeta.calib_range = Some(ValueRange::new(0.0, 32.0));
+        g.inputs.push(x);
+        g.outputs.push(y);
+        g.add_node(
+            "rsqrt_probe".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                dilation: [1, 1],
+                group: 1,
+                act: ActKind::rsqrt(1e-5),
+            },
+            vec![x, wt, bt],
+            vec![y],
+        );
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let out_path = std::env::var("LE_OUT_RKNN").expect("set LE_OUT_RKNN");
+        compile_graph_to_rknn(&mut g, &target, Path::new(&out_path), true, false).unwrap();
     }
 }

@@ -1,4 +1,5 @@
-//! Pure Rust QDQ ONNX loader using `prost`-generated protobuf types, modularized into:
+// SPDX-License-Identifier: AGPL-3.0-only
+//! QDQ ONNX loader using `prost`-generated protobuf types, modularized into:
 //! - `proto_util`: protobuf decoding & attribute/tensor extraction helpers
 //! - `ctx`: shared `ImportCtx` state & deduplicated graph-building helpers
 //! - `ops_conv`: `Conv`, `ConvTranspose`, `Gemm`, `MatMul`, `Einsum`, pooling ops

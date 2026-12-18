@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared state (`ImportCtx`) and deduplicated helpers for QDQ ONNX -> `Graph IR` ingestion.
 
 use super::proto;

@@ -1043,7 +1043,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rknpu2c-open"
+name = "rknpu2c"
 version = "0.1.0"
 dependencies = [
  "anyhow",

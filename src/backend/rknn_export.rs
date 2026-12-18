@@ -1,4 +1,5 @@
-//! Pure Rust RKNN v0x1004 binary container and FlatBuffer config exporter.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! RKNN v0x1004 binary container and FlatBuffer config exporter.
 
 use std::fs::File;
 use std::io::Write;
@@ -471,7 +472,7 @@ pub fn write_rknn_v1004(
     fp.write_all(config_bytes)?;
 
     eprintln!(
-        "[rknpu2c-open] Exported {}: tasks={} regcmd={}B misc={}B weights={}B scratch={}B config={}B (total={}B)",
+        "[rknpu2c] Exported {}: tasks={} regcmd={}B misc={}B weights={}B scratch={}B config={}B (total={}B)",
         out_path.display(),
         total_tasks,
         regcmd_size,

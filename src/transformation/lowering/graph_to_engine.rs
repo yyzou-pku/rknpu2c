@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Lowers canonicalized Level 1 `Graph IR` into Level 2 `Engine IR`.
 
 use crate::ir::engine::{

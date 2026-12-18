@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Level 1 IR: Hardware-agnostic logical computation graph with arena-indexed use-def chains.
 
 use anyhow::{bail, Result};

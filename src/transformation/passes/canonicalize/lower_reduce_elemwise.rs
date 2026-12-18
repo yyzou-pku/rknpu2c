@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Channel reduction, elementwise `Div`, and channel-broadcast expansion patterns:
 //! - `LowerReduceSumMeanPattern` (`Ops(&["ReduceSum", "ReduceMean"])`)
 //! - `LowerReduceMaxPattern` (`Ops(&["ReduceMax"])`)

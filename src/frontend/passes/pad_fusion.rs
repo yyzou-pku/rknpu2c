@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pad fusion pass: absorb constant-zero 4D `Pad` into downstream `Conv` / `-inf Pad` into `MaxPool`.
 
 use crate::ir::onnx::OnnxGraph;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MLIR-style `RewritePattern` / `PatternRewriter` / `PatternRewritePass` driver for `Graph IR`.
 //!
 //! Each pattern declares its [`MatchScope`] (`Ops(&[...])` for targeted op-level rewrites or

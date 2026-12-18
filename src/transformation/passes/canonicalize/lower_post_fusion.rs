@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Post-fusion lowering patterns:
 //! - `LowerStandaloneActPattern` (`Ops(&["Relu", "Sigmoid", ...])`): lowers unfused standalone
 //!   activations into 1x1 identity depthwise Conv with the activation attached.

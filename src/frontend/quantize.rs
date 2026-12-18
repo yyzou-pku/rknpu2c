@@ -1,8 +1,9 @@
-//! Pure Rust ONNX static PTQ quantizer (zero Python / zero PyO3):
-//! 1. Preprocesses ONNX protobuf (`override_shape`, strip `Identity`, fold `Conv+BN` and `Conv/ConvTranspose+Add(bias)`).
-//! 2. Runs full-operator f32 forward calibration & static shape inference via pure-Rust `tract-onnx`.
-//! 3. Computes 2048-bin Percentile (99.99%) activation ranges (matching ORT `CalibrationMethod.Percentile`).
-//! 4. Emits a standard ONNX QDQ `ModelProto` (`QuantizeLinear` / `DequantizeLinear`, per-channel INT8 weights, INT32 biases).
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Static post-training quantization (PTQ) calibrator and QDQ ONNX emitter:
+//! 1. Preprocesses ONNX protobuf (`override_shape`, strip `Identity`, fold `Conv+BN` and bias adds).
+//! 2. Runs FP32 forward calibration & static shape inference via `tract-onnx`.
+//! 3. Computes activation ranges via Percentile, two-stage KL, or PPQ 2D MSE, plus weight MSE clipping.
+//! 4. Applies isolated FastBiasCorrection, perturbation-based sensitivity ranking, and emits QDQ ONNX.
 
 use crate::frontend::onnx::proto;
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,14 +17,14 @@ use tract_onnx::prelude::*;
 const HIST_BINS: usize = 2048;
 const PERCENTILE: f64 = 99.99;
 
-/// Activation range calibration algorithm for pure-Rust static PTQ.
+/// Activation range calibration algorithm for static PTQ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CalibMethod {
     /// 2048-bin histogram clipped at 99.99% (matches ORT CalibrationMethod.Percentile).
     Percentile,
     /// 2048-bin Entropy / KL-divergence minimization (matches TensorRT / ORT Entropy).
     Kl,
-    /// 2048-bin asymmetric L2/MSE minimization (matches Rockchip MMSE / PyTorch HistogramObserver).
+    /// Two-stage 2048-bin 2D L2/MSE minimization (PPQ TorchMSEObserver) with per-channel weight MSE clipping.
     Mse,
     /// Exact observed min/max without tail clipping.
     Minmax,
@@ -1401,10 +1402,10 @@ fn optimize_quant_params_with_meta(
         }
     }
 
-    // 1b. ``: clamp single-use `Tanh` inputs to their active LUT domain
-    //     (`[-5, 5]`) when not directly fused into a preceding `Conv`/`Gemm` (fused `Conv+Sigmoid`
-    //     already evaluates the `[-12, 12]` LUT directly from the INT32 accumulator, and clamping
-    //     standalone `Sigmoid` logits can shift the zero-point on sparse detection heads).
+    // 1b. Clamp single-use `Tanh` inputs to their active LUT domain (`[-5, 5]`) when not directly
+    //     fused into a preceding `Conv`/`Gemm` (fused `Conv+Sigmoid` already evaluates the `[-12, 12]`
+    //     LUT directly from the INT32 accumulator, and clamping standalone `Sigmoid` logits can shift
+    //     the zero-point on sparse detection heads).
     for node in &g.node {
         if node.op_type() != "Tanh" {
             continue;
@@ -1463,8 +1464,8 @@ fn optimize_quant_params_with_meta(
         propagate_passthrough_qparams(g, &mut act_qparams);
 
         let mut opt_changed = false;
-        // 3a. ``: align AveragePool / GlobalAveragePool output to input qparam
-        //     when input range covers output without excessive resolution loss (<= 1.5x).
+        // 3a. Align AveragePool / GlobalAveragePool output to input qparam when input range covers
+        //     output without excessive resolution loss (<= 1.5x).
         for node in &g.node {
             if !matches!(node.op_type(), "AveragePool" | "GlobalAveragePool") {
                 continue;
@@ -1492,8 +1493,8 @@ fn optimize_quant_params_with_meta(
             }
         }
 
-        // 3b. `` + ``: align single-use input
-        //     branches of `Concat` (all inputs) and `Where` (inputs[1..3]) to output qparam.
+        // 3b. Align single-use input branches of `Concat` (all inputs) and `Where` (inputs[1..3])
+        //     to the output qparam to avoid redundant requantization.
         for node in &g.node {
             let branch_inputs: &[String] = match node.op_type() {
                 "Concat" => &node.input[..],
@@ -3358,7 +3359,7 @@ pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {
     eprintln!("=============================================================\n");
 }
 
-/// Pure-Rust static PTQ quantization entry point: takes a float ONNX `ModelProto`,
+/// Static PTQ quantization entry point: takes a float ONNX `ModelProto`,
 /// calibrates via `tract-onnx`, and returns a standard QDQ `ModelProto` plus `CalibResult`
 /// (optionally saving the QDQ ONNX to disk and/or running per-layer sensitivity diagnostics).
 pub fn quantize_float_onnx(

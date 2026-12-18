@@ -1,10 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pre-quantization weight & activation equalization passes:
-//! 1. **CLE (`cross_layer_equalize`)**: Data-free Cross-Layer Weight Equalization (Nagel et al. 2019,
-//!    matches RKNPU `PTQ`) across `Conv -> [Relu|LeakyRelu|MaxPool|Resize]* -> Conv`
-//!    pairs. Mathematically exact in FP32; balances per-channel weight/activation dynamic ranges.
-//! 2. **SmoothQuant (`smooth_quant_equalize`)**: Activation-aware channel migration (Xiao et al. 2023,
-//!    matches RKNPU `PTQ`) using calibrated `ch_abs_max` across `Mul(gamma)+Add(beta) ->
-//!    [MatMul/Conv]+` (e.g. Transformer LayerNorm -> Q/K/V or FFN) and linear `Conv -> Conv` pairs.
+//! 1. **CLE (`cross_layer_equalize`)**: Data-free Cross-Layer Weight Equalization (Nagel et al. 2019)
+//!    across `Conv -> [Relu|LeakyRelu|MaxPool|Resize]* -> Conv` pairs.
+//! 2. **HBF (`high_bias_fold`)**: High Bias Folding (AIMET) absorbing excess layer bias downstream.
+//! 3. **SmoothQuant (`smooth_quant_equalize`)**: Activation-aware outlier migration (Xiao et al. 2023)
+//!    across `LayerNormalization` / affine `Mul+Add` -> `MatMul`/`Gemm`/`Conv` sites.
 
 use crate::frontend::onnx::proto;
 use crate::ir::onnx::{OnnxGraph, OpId, ValueId};
@@ -604,7 +604,7 @@ pub fn cross_layer_equalize(g: &mut OnnxGraph, max_iters: usize) -> usize {
     total_adjusted
 }
 
-/// Activation-aware SmoothQuant (`Act_Equalization`) on FP32 `OnnxGraph`.
+/// Activation-aware SmoothQuant equalization on FP32 `OnnxGraph`.
 ///
 /// Matches both:
 /// - Fused `LayerNormalization(x, gamma[, beta])` (produced by `MacroOpFusePass`), and

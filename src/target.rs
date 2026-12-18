@@ -1,13 +1,11 @@
-#![allow(dead_code)]
-//! Hardware specifications for supported Rockchip RKNPU targets.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Target hardware specifications for supported Rockchip NPU SoCs.
 
 use anyhow::{bail, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocKind {
     Rv1126b,
-    Rk3576,
-    Rk3588,
 }
 
 #[derive(Debug, Clone)]
@@ -30,12 +28,8 @@ impl TargetSpec {
         let lower = name.to_ascii_lowercase();
         if lower.contains("1126b") {
             Ok(Self::rv1126b())
-        } else if lower.contains("3576") {
-            Ok(Self::rk3576())
-        } else if lower.contains("3588") {
-            Ok(Self::rk3588())
         } else {
-            bail!("Unsupported target SoC: {name} (expected rv1126b, rk3576, or rk3588)")
+            bail!("Unsupported target SoC: {name} (currently supported: rv1126b)")
         }
     }
 
@@ -54,38 +48,6 @@ impl TargetSpec {
             has_ext_lut: true,
             has_hw_clip: true,
             has_ppu_ext: true,
-        }
-    }
-
-    pub fn rk3576() -> Self {
-        Self {
-            soc: SocKind::Rk3576,
-            name: "rk3576",
-            core_count: 2,
-            cbuf_banks: 16,
-            cbuf_bank_bytes: 65536,
-            cbuf_max_data_banks: 12,
-            onchip_sram_bytes: 524288,
-            atomic_bytes: 16,
-            has_ext_lut: true,
-            has_hw_clip: true,
-            has_ppu_ext: true,
-        }
-    }
-
-    pub fn rk3588() -> Self {
-        Self {
-            soc: SocKind::Rk3588,
-            name: "rk3588",
-            core_count: 3,
-            cbuf_banks: 12,
-            cbuf_bank_bytes: 32768,
-            cbuf_max_data_banks: 10,
-            onchip_sram_bytes: 978944,
-            atomic_bytes: 16,
-            has_ext_lut: false,
-            has_hw_clip: false,
-            has_ppu_ext: false,
         }
     }
 }

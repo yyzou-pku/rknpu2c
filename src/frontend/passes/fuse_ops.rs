@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pre-quantization macro-operator pattern recognition (`MacroOpFusePass`):
 //! Fuses decomposed subgraphs into standard ONNX ops (`HardSwish`, `Gelu`, `LayerNormalization`)
 //! BEFORE calibration/quantization so the calibrator, QDQ simulation, and NPU Graph IR operate on

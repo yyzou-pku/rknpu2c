@@ -1,8 +1,9 @@
-//! ONNX ingestion & pre-quantization optimization frontend (Level 0 `ir::onnx` -> Level 1 `ir::graph`):
+// SPDX-License-Identifier: AGPL-3.0-only
+//! ONNX ingestion, static PTQ quantization, and pre-quantization optimization frontend:
 //! - `passes`: modular fixed-point `OnnxPassManager` (`cleanup`, `const_fold`, `conv_affine`, `elemwise`, `fuse_ops`, `pad_fusion`, `layout`)
-//! - `equalize`: CLE (`Weight_Equalization`) & SmoothQuant (`Act_Equalization`) passes
-//! - `onnx`: pure Rust QDQ ONNX parser via `prost` -> `Graph IR`
-//! - `quantize`: pure Rust static PTQ calibrator + `QuantOptimizer` + Analytical IBC + offline sensitivity diagnostic
+//! - `equalize`: Cross-Layer Weight Equalization (CLE), High Bias Folding (HBF), and SmoothQuant
+//! - `onnx`: QDQ ONNX parser via `prost` -> `Graph IR`
+//! - `quantize`: static PTQ calibrator, quantization optimizer, bias correction, and perturbation ranker
 
 pub mod equalize;
 pub mod onnx;

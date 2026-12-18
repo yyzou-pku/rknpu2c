@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pooling, Gemm, and ResizeNearest lowering patterns:
 //! - `FactorStridedAvgPoolPattern` (`Ops(&["AvgPool"])`)
 //! - `FactorLargePoolPyramidPattern` (`Ops(&["GlobalAvgPool", "AvgPool"])`)

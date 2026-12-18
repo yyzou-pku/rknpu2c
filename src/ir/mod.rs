@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Multi-level compiler intermediate representations:
 //! - Level 0: `onnx` (pre-quantization FP32 SSA `OnnxGraph` with lossless `GraphProto` round-trip)
 //! - Level 1: `graph` (hardware-agnostic logical computation graph + `QuantMeta`)

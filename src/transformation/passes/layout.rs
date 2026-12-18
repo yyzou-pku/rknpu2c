@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Level 2 `LayoutPropagationPass`: assigns first-class `SurfaceLayout` to all Engine IR surfaces,
 //! computes deterministic `(line_stride, surf_stride, byte_size)` as the single source of truth,
 //! and verifies layout/dtype invariants across every `EngineNode` edge before Schedule lowering.

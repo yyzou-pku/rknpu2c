@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Minimal standalone RV1126B `/dev/rknpu` runner & verifier.
 //!
 //! Subcommands:

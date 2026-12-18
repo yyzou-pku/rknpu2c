@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Lower channel-axis `GraphOp::LayerNorm` into:
 //! `mu = ReduceMean(x, 1) -> xc = Sub(x, mu) -> inv_std = Rsqrt(mean(xc^2) + eps) -> norm = Mul(xc, inv_std) -> DWConv1x1(norm, gamma, beta)`.
 //!
@@ -243,8 +244,9 @@ impl RewritePattern for LowerLayerNormPattern {
             let scale_v = (1.0 / vm).max(1.0);
             let rsqrt_x_max = (vm * scale_v * 1.25).max(1.0);
             let eps_s = (eps * s_in * s_in * scale_v).max(1e-12);
-            let bin1_y = 1.0 / (rsqrt_x_max / 256.0 + eps_s).sqrt();
-            let rsqrt_y_max = (1.0 / eps_s.sqrt()).min(bin1_y * 4.0).clamp(1.0, 64.0);
+            // Dual-density LE+LO Rsqrt LUT gives 32x finer near-zero resolution (bin1 = x_max / 16384).
+            let bin1_y = 1.0 / (rsqrt_x_max / 16384.0 + eps_s).sqrt();
+            let rsqrt_y_max = (1.0 / eps_s.sqrt()).min(bin1_y * 4.0).clamp(1.0, 256.0);
 
             let inv_w = add_const_f32(
                 rewriter,

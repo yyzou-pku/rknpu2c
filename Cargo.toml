@@ -1,8 +1,9 @@
 [package]
-name = "rknpu2c-open"
+name = "rknpu2c"
 version = "0.1.0"
 edition = "2021"
-description = "Offline ONNX-to-RKNN compiler for Rockchip RKNPU (RV1126B / RK3576 / RK3588)"
+license = "AGPL-3.0-only"
+description = "Open-source ONNX-to-RKNN compiler for Rockchip NPU"
 
 [dependencies]
 anyhow = "1.0"

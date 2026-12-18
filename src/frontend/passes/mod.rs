@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pre-quantization FP32 ONNX graph optimization pipeline (`OnnxPassManager` over `OnnxGraph`).
 //!
 //! Each pass lives in its own module under `frontend/passes/` and implements `OnnxPass`:

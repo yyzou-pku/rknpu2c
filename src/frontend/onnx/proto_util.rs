@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Protobuf decoding and attribute/tensor extraction helpers for ONNX ingestion.
 
 use super::proto;

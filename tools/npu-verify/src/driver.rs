@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Minimal typed bindings for Rockchip `/dev/rknpu` ioctls (RV1126B / RK3576 / RK3588).
 
 use std::cell::Cell;

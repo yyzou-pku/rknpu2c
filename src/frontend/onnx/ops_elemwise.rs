@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Elementwise, reduction, activation, LayerNorm, and Softmax ONNX -> `Graph IR` importers.
 //! Pure 1-to-1 ingestion: all N-D layout/multi-head/constant lowering happens in `NdTo4dPass`.
 

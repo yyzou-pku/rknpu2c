@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Mid-end pass: CBUF row-window hardware task splitting.
 
 use crate::backend::task_split::split_tasks_f3;

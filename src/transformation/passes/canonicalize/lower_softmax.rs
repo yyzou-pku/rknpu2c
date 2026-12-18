@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Softmax canonicalization passes:
 //! 1. `BatchContiguousSoftmaxHeadsPattern` (`WholeGraph`): merges contiguous independent
 //!    `Softmax { axis: 1 }` heads into `Concat -> Softmax -> SpatialSlice`.

@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Level 2 IR (Mid-Level Engine IR): Hardware-aware NPU execution graph.
 
 use crate::ir::graph::{ActKind, DType, QuantParam, ValueRange};
@@ -16,12 +16,21 @@ pub struct EngineNodeId(pub usize);
 pub struct LutId(pub usize);
 
 /// Hardware-level DPU EW 2-table (LE + LO, 513 entries each) piecewise-linear LUT specification.
+/// On RV1126B (F3, `lut_mode=2`, `lut_le_function=0`):
+/// - `le_table[0..=512]` covers `[lo_start, le_start]` with step `1 << le_shift` (`le_start - lo_start == 512 << le_shift`).
+/// - `lo_table[0..=512]` covers `[le_end, lo_end]` with step `1 << lo_shift` (`lo_end - le_end == 512 << lo_shift`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LutSpec {
     pub x_max_bits: u64,
     pub y_max_bits: u64,
     pub le_table: [i16; 513],
     pub lo_table: [i16; 513],
+    pub lo_start: i32,
+    pub le_start: i32,
+    pub le_end: i32,
+    pub lo_end: i32,
+    pub le_shift: u8,
+    pub lo_shift: u8,
     pub oflow_scale: u16,
     pub oflow_shift: u8,
     pub uflow_scale: u16,
@@ -41,7 +50,7 @@ impl LutSpec {
         f64::from_bits(self.y_max_bits)
     }
 
-    /// Derive complete RV1126B/RK3576 DPU EW LUT tables and overflow/underflow extrapolation
+    /// Derive RV1126B DPU EW LUT tables and overflow/underflow extrapolation
     /// parameters analytically from an ActKind's mathematical definition and tensor ranges.
     pub fn from_act(act: ActKind) -> Option<Self> {
         Self::from_act_with_ranges(act, None, None)
@@ -57,20 +66,58 @@ impl LutSpec {
         let s_out = 32767.0f64 / y_max;
         let mut le_table = [0i16; 513];
         let mut lo_table = [0i16; 513];
-        for i in 0..=512 {
-            let xr_le = (-16384.0 + (i as f64) * 32.0) / s_in;
-            let v_le = (s_out * act.eval_clamped(xr_le, y_max)).round() as i32;
-            le_table[i] = v_le.clamp(-32768, 32767) as i16;
 
-            let xr_lo = ((i as f64) * 32.0) / s_in;
-            let v_lo = (s_out * act.eval_clamped(xr_lo, y_max)).round() as i32;
-            lo_table[i] = v_lo.clamp(-32768, 32767) as i16;
-        }
+        // One-sided high-curvature functions use RV1126B silicon-verified dual-density LE+LO split:
+        // - Non-negative (`Rsqrt`/`Recip`/`Inv`/`Sqrt`/`Log`): 32x finer near zero
+        //   (`LE = [0, 512]` shift=0 step=1; `LO = [512, 16896]` shift=5 step=32).
+        // - Non-positive (`Exp` for Softmax over `[-12, 0]`): 8x finer on `[-1.5, 0]` where >90%
+        //   of attention mass sits (`LE = [-18432, -2048]` shift=5 step=32; `LO = [-2048, 0]` shift=2 step=4).
+        let (lo_start, le_start, le_end, lo_end, le_shift, lo_shift) = match act {
+            ActKind::Rsqrt { .. }
+            | ActKind::Recip { .. }
+            | ActKind::Inv
+            | ActKind::Sqrt
+            | ActKind::Log => {
+                for i in 0..=512 {
+                    let xr_le = (i as f64) / s_in;
+                    let v_le = (s_out * act.eval_clamped(xr_le, y_max)).round() as i32;
+                    le_table[i] = v_le.clamp(-32768, 32767) as i16;
+
+                    let xr_lo = (512.0 + (i as f64) * 32.0) / s_in;
+                    let v_lo = (s_out * act.eval_clamped(xr_lo, y_max)).round() as i32;
+                    lo_table[i] = v_lo.clamp(-32768, 32767) as i16;
+                }
+                (0i32, 512i32, 512i32, 16896i32, 0u8, 5u8)
+            }
+            ActKind::Exp => {
+                for i in 0..=512 {
+                    let xr_le = (-18432.0 + (i as f64) * 32.0) / s_in;
+                    let v_le = (s_out * act.eval_clamped(xr_le, y_max)).round() as i32;
+                    le_table[i] = v_le.clamp(-32768, 32767) as i16;
+
+                    let xr_lo = (-2048.0 + (i as f64) * 4.0) / s_in;
+                    let v_lo = (s_out * act.eval_clamped(xr_lo, y_max)).round() as i32;
+                    lo_table[i] = v_lo.clamp(-32768, 32767) as i16;
+                }
+                (-18432i32, -2048i32, -2048i32, 0i32, 5u8, 2u8)
+            }
+            _ => {
+                for i in 0..=512 {
+                    let xr_le = (-16384.0 + (i as f64) * 32.0) / s_in;
+                    let v_le = (s_out * act.eval_clamped(xr_le, y_max)).round() as i32;
+                    le_table[i] = v_le.clamp(-32768, 32767) as i16;
+
+                    let xr_lo = ((i as f64) * 32.0) / s_in;
+                    let v_lo = (s_out * act.eval_clamped(xr_lo, y_max)).round() as i32;
+                    lo_table[i] = v_lo.clamp(-32768, 32767) as i16;
+                }
+                (-16384i32, 0i32, 0i32, 16384i32, 5u8, 5u8)
+            }
+        };
 
         // Extrapolation slope in hardware fixed-point:
         //   y_q = bound_val + ((x_q - bound_x) * slope_scale) >> slope_shift
-        // Using shift=13 (2^13 = 8192) when slope != 0 matches RV1126B hardware encoding
-        // (e.g. SiLU: (32767/5.7825)/(16384/5.80) * 8192 = 16434 = 0x4032).
+        // Uses shift=13 (2^13 = 8192) when slope != 0.
         let (oflow_scale, oflow_shift) = if slope_pos.abs() > 1e-9 {
             let sc = (slope_pos * (s_out / s_in) * 8192.0).round() as i32;
             (sc.clamp(0, 0x7fff) as u16, 13u8)
@@ -92,6 +139,12 @@ impl LutSpec {
             y_max_bits: y_max.to_bits(),
             le_table,
             lo_table,
+            lo_start,
+            le_start,
+            le_end,
+            lo_end,
+            le_shift,
+            lo_shift,
             oflow_scale,
             oflow_shift,
             uflow_scale,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shape, view, slice, gather, split, concat, transpose, pad, and resize ONNX -> `Graph IR` importers.
 //! Pure 1-to-1 ingestion: all N-D view/layout/multi-head/window lowering happens in `NdTo4dPass`.
 
