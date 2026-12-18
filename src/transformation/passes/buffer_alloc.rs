@@ -34,7 +34,9 @@ impl SchedulePass for BufferAliasPass {
 
     fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
         let mut create_tensor = |idx: usize, size: usize| {
-            if prog.tensor_buf[idx].is_none() {
+            if let Some(id) = prog.tensor_buf[idx] {
+                prog.scratch_bufs[id].size = prog.scratch_bufs[id].size.max(size);
+            } else {
                 let id = prog.scratch_bufs.len();
                 prog.scratch_bufs.push(ScratchBuf { size, arena_off: None });
                 prog.tensor_buf[idx] = Some(id);
@@ -163,6 +165,21 @@ impl SchedulePass for BufferAliasPass {
                     op.io.output_width,
                     op.io.output_channels,
                     DType::Fp16,
+                )
+            } else if let ScheduledOpKind::Concat(c) = &op.kind {
+                // Each Concat branch writes at a 16-ch aligned `ch_off` stride, so when
+                // branches have non-16-aligned channels (e.g. 51+51+51 -> 64+64+64=192 > 160),
+                // the total physical footprint is sum(align_up(ch_k, 16)), not align_up(sum(ch_k), 16).
+                let total_ch_aligned: u32 = c
+                    .channels
+                    .iter()
+                    .map(|&ch| align_up(ch as usize, FEATURE_ATOMIC_SIZE as usize) as u32)
+                    .sum();
+                nc1hwc2_bytes(
+                    op.io.output_height,
+                    op.io.output_width,
+                    total_ch_aligned.max(op.io.output_channels),
+                    op.io.output_dtype,
                 )
             } else {
                 calc_raw_output_size(&op.io)

@@ -355,7 +355,13 @@ pub fn split_tasks_f3(
             } else {
                 grp_bytes
             };
-            if req_wb_bytes > usable_wb_bytes || (d > 4 && wt_bytes > usable_wb_bytes) {
+            // Only restrict `d > 4` to full-weight-fit layers when `d = 4` can actually hold a
+            // single input row (`eps <= 4 * cbuf_entries_per_bank`); otherwise (e.g. FP16 `fc2`
+            // with `ic=3072, W=50, eps=4800`), we MUST expand `data_banks` to 5 or 6 so CNA does
+            // not overflow into weight banks and silently corrupt the output.
+            if req_wb_bytes > usable_wb_bytes
+                || (d > 4 && eps <= 4 * cbuf_entries_per_bank && wt_bytes > usable_wb_bytes)
+            {
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;
