@@ -265,6 +265,220 @@ impl LinearOpKind {
             }
         }
     }
+
+    /// Compute `W_sum @ absorb_bias` for AIMET High Bias Folding (`aimet_common_cle.py:591-596`).
+    fn bias_fold_correction(self, w: &[f32], wd: &[i64], absorb: &[f32]) -> Vec<f32> {
+        match self {
+            Self::Conv { is_dw: true } => {
+                let oc = wd[0] as usize;
+                let k = (wd[2] * wd[3]) as usize;
+                let mut corr = vec![0.0f32; oc];
+                for c in 0..oc {
+                    let w_sum: f64 = w[c * k..(c + 1) * k].iter().map(|&v| v as f64).sum();
+                    corr[c] = (w_sum * (absorb[c] as f64)) as f32;
+                }
+                corr
+            }
+            Self::Conv { is_dw: false } => {
+                let oc = wd[0] as usize;
+                let ic = wd[1] as usize;
+                let k = (wd[2] * wd[3]) as usize;
+                let mut corr = vec![0.0f32; oc];
+                for o in 0..oc {
+                    let mut acc = 0.0f64;
+                    for c in 0..ic {
+                        let base = (o * ic + c) * k;
+                        let w_sum: f64 = w[base..base + k].iter().map(|&v| v as f64).sum();
+                        acc += w_sum * (absorb[c] as f64);
+                    }
+                    corr[o] = acc as f32;
+                }
+                corr
+            }
+            Self::Gemm { trans_b: true } => {
+                let oc = wd[0] as usize;
+                let ic = wd[1] as usize;
+                let mut corr = vec![0.0f32; oc];
+                for o in 0..oc {
+                    let row = &w[o * ic..(o + 1) * ic];
+                    let acc: f64 = row
+                        .iter()
+                        .zip(absorb.iter())
+                        .map(|(&wv, &av)| (wv as f64) * (av as f64))
+                        .sum();
+                    corr[o] = acc as f32;
+                }
+                corr
+            }
+            Self::Gemm { trans_b: false } | Self::MatMul => {
+                let ic = wd[0] as usize;
+                let oc = wd[1] as usize;
+                let mut corr = vec![0.0f32; oc];
+                for c in 0..ic {
+                    let av = absorb[c] as f64;
+                    if av == 0.0 {
+                        continue;
+                    }
+                    let row = &w[c * oc..(c + 1) * oc];
+                    for o in 0..oc {
+                        corr[o] += (row[o] as f64 * av) as f32;
+                    }
+                }
+                corr
+            }
+            Self::ConvTranspose { .. } => Vec::new(),
+        }
+    }
+}
+
+/// Qualcomm AIMET High Bias Folding (`aimet_common_cle.py:571-601`):
+/// After Cross-Layer Weight Equalization (CLE), absorbs excess bias from `layer1` into `layer2`
+/// via `b1' = b1 - absorb`, `b2' = b2 + W2_sum @ absorb`:
+/// - Direct linear pair (`c1 -> c2`, no activation, zero-padded `c2`): absorbs the entire `b1`.
+/// - ReLU-separated pair (`c1 -> Relu -> c2`, zero-padded `c2`): when calibration `ch_min[c] > 0`
+///   proves channel `c` stays strictly positive (analogous to AIMET `beta - 3*sigma > 0`),
+///   absorbs `min(0.9 * ch_min[c], b1[c])` so `ReLU(x - absorb) == ReLU(x) - absorb`.
+pub fn high_bias_fold(
+    g: &mut OnnxGraph,
+    ch_min: Option<&HashMap<String, Vec<f32>>>,
+) -> usize {
+    let mut folded = 0usize;
+
+    for oid in g.live_op_ids() {
+        let Some((_k1, _ic1, oc1)) = LinearOpKind::classify(g, oid) else {
+            continue;
+        };
+        if g.op(oid).inputs.len() < 3 || g.op(oid).inputs[2].is_none() {
+            continue;
+        }
+        let Some(&c1_out) = g.op(oid).outputs.first() else {
+            continue;
+        };
+        if g.is_graph_output(c1_out) {
+            continue;
+        }
+        let Some(u1) = g.single_user(c1_out) else {
+            continue;
+        };
+
+        let (c2, has_relu) = if g.op(u1).op_type == "Relu"
+            && g.op(u1).inputs.first() == Some(&c1_out)
+            && g.op(u1).outputs.len() == 1
+        {
+            let relu_out = g.op(u1).outputs[0];
+            if g.is_graph_output(relu_out) {
+                continue;
+            }
+            let Some(u2) = g.single_user(relu_out) else {
+                continue;
+            };
+            if g.op(u2).inputs.first() != Some(&relu_out) {
+                continue;
+            }
+            (u2, true)
+        } else if g.op(u1).inputs.first() == Some(&c1_out) {
+            (u1, false)
+        } else {
+            continue;
+        };
+
+        let Some((k2, ic2, oc2)) = LinearOpKind::classify(g, c2) else {
+            continue;
+        };
+        if ic2 != oc1 || matches!(k2, LinearOpKind::ConvTranspose { .. } | LinearOpKind::MatMul) {
+            continue;
+        }
+        if matches!(k2, LinearOpKind::Conv { .. }) {
+            let has_pad = g
+                .op(c2)
+                .attrs
+                .iter()
+                .find(|a| a.name() == "pads")
+                .map_or(false, |a| a.ints.iter().any(|&p| p != 0));
+            if has_pad {
+                continue;
+            }
+        }
+
+        let b1_vid = g.op(oid).inputs[2];
+        let Some((b1_dims, mut b1)) = g.const_f32(b1_vid) else {
+            continue;
+        };
+        if b1.len() != oc1 {
+            continue;
+        }
+
+        let absorb: Vec<f32> = if !has_relu {
+            b1.clone()
+        } else {
+            let Some(cmin_map) = ch_min else {
+                continue;
+            };
+            let c1_out_name = &g.val(c1_out).name;
+            let Some(cmins) = cmin_map.get(c1_out_name.as_str()) else {
+                continue;
+            };
+            if cmins.len() != oc1 {
+                continue;
+            }
+            (0..oc1)
+                .map(|c| {
+                    if cmins[c] > 0.0 && b1[c] > 0.0 {
+                        (cmins[c] * 0.9).min(b1[c]).max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+
+        let max_abs_absorb = absorb.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        if max_abs_absorb < 1e-4 {
+            continue;
+        }
+
+        let w2_vid = g.op(c2).inputs[1];
+        let Some((w2_dims, w2)) = g.const_f32(w2_vid) else {
+            continue;
+        };
+        let bias_corr = k2.bias_fold_correction(&w2, &w2_dims, &absorb);
+        if bias_corr.len() != oc2 {
+            continue;
+        }
+
+        for c in 0..oc1 {
+            b1[c] -= absorb[c];
+        }
+        let new_b1 = g.add_const_f32(&format!("{}_hbf", g.val(b1_vid).name), b1_dims, &b1);
+        g.op_mut(oid).inputs[2] = new_b1;
+
+        if g.op(c2).inputs.len() >= 3 && !g.op(c2).inputs[2].is_none() {
+            let b2_vid = g.op(c2).inputs[2];
+            if let Some((b2_dims, mut b2)) = g.const_f32(b2_vid) {
+                if b2.len() == oc2 {
+                    for o in 0..oc2 {
+                        b2[o] += bias_corr[o];
+                    }
+                    let new_b2 =
+                        g.add_const_f32(&format!("{}_hbf", g.val(b2_vid).name), b2_dims, &b2);
+                    g.op_mut(c2).inputs[2] = new_b2;
+                }
+            }
+        } else {
+            let new_b2 = g.add_const_f32(
+                &format!("{}_hbf_b", g.val(w2_vid).name),
+                vec![oc2 as i64],
+                &bias_corr,
+            );
+            while g.op(c2).inputs.len() < 3 {
+                g.op_mut(c2).inputs.push(ValueId::NONE);
+            }
+            g.op_mut(c2).inputs[2] = new_b2;
+        }
+        folded += 1;
+    }
+
+    folded
 }
 
 /// Data-free Cross-Layer Weight Equalization (CLE) on FP32 `OnnxGraph`.
@@ -598,10 +812,11 @@ pub fn smooth_quant_equalize(
     sites
 }
 
-/// Apply CLE and (optionally) SmoothQuant directly on a `proto::ModelProto`.
+/// Apply CLE, AIMET High Bias Folding (HBF), and (optionally) SmoothQuant on a `proto::ModelProto`.
 pub fn equalize_float_model(
     model: &mut proto::ModelProto,
     ch_abs_max: Option<&HashMap<String, Vec<f32>>>,
+    ch_min: Option<&HashMap<String, Vec<f32>>>,
 ) -> (usize, usize) {
     let Some(gp) = model.graph.as_mut() else {
         return (0, 0);
@@ -609,6 +824,10 @@ pub fn equalize_float_model(
     let mut og = OnnxGraph::from_graph_proto(gp);
     let cle_n = cross_layer_equalize(&mut og, 10);
     if cle_n > 0 {
+        og.rebuild_use_def();
+    }
+    let hbf_n = high_bias_fold(&mut og, ch_min);
+    if hbf_n > 0 {
         og.rebuild_use_def();
     }
     let sq_n = if let Some(ch_max) = ch_abs_max {
@@ -620,10 +839,10 @@ pub fn equalize_float_model(
     } else {
         0
     };
-    if cle_n > 0 || sq_n > 0 {
+    if cle_n > 0 || hbf_n > 0 || sq_n > 0 {
         *gp = og.to_graph_proto();
     }
-    (cle_n, sq_n)
+    (cle_n + hbf_n, sq_n)
 }
 
 #[cfg(test)]
@@ -700,5 +919,48 @@ mod tests {
         let ratio_after = w1_after[0].abs().max(w1_after[1].abs())
             / w1_after[0].abs().min(w1_after[1].abs());
         assert!(ratio_after < 15.0, "CLE did not balance channels: ratio={ratio_after}");
+    }
+
+    #[test]
+    fn hbf_folds_high_bias_into_next_conv_exactly() {
+        let mut gp = proto::GraphProto {
+            name: Some("hbf_test".to_string()),
+            ..Default::default()
+        };
+        gp.input.push(proto::ValueInfoProto { name: Some("x".into()), ..Default::default() });
+        gp.output.push(proto::ValueInfoProto { name: Some("y".into()), ..Default::default() });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w1".into()), dims: vec![2, 1, 1, 1], data_type: Some(1),
+            float_data: vec![1.0, 2.0], ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("b1".into()), dims: vec![2], data_type: Some(1),
+            float_data: vec![50.0, -30.0], ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w2".into()), dims: vec![1, 2, 1, 1], data_type: Some(1),
+            float_data: vec![0.5, -0.25], ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Conv".into()),
+            input: vec!["x".into(), "w1".into(), "b1".into()],
+            output: vec!["c1".into()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Conv".into()),
+            input: vec!["c1".into(), "w2".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+
+        let mut og = OnnxGraph::from_graph_proto(&gp);
+        let n = high_bias_fold(&mut og, None);
+        assert_eq!(n, 1);
+        let (_, b1_after) = og.const_f32(og.op(OpId(0)).inputs[2]).unwrap();
+        let (_, b2_after) = og.const_f32(og.op(OpId(1)).inputs[2]).unwrap();
+        assert!(b1_after[0].abs() < 1e-5 && b1_after[1].abs() < 1e-5);
+        // Expected b2 = 0.5 * 50.0 + (-0.25) * (-30.0) = 25.0 + 7.5 = 32.5
+        assert!((b2_after[0] - 32.5).abs() < 1e-4, "HBF folded bias mismatch: {}", b2_after[0]);
     }
 }

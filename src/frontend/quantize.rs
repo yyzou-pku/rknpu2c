@@ -442,6 +442,7 @@ pub struct CalibResult {
     pub ranges: HashMap<String, (f32, f32)>,
     pub observed_ranges: HashMap<String, (f32, f32)>,
     pub ch_abs_max: HashMap<String, Vec<f32>>,
+    pub ch_min: HashMap<String, Vec<f32>>,
     pub ch_mean: HashMap<String, Vec<f32>>,
     /// Exact max per-token variance `max(mean((x - mean)^2))` for `LayerNormalization` nodes,
     /// keyed by the LayerNormalization output tensor name.
@@ -487,90 +488,135 @@ fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) ->
     (rmin.max(min_v), rmax.min(max_v))
 }
 
-/// Compute optimal asymmetric `[rmin, rmax]` minimizing exact L2 quantization error (MSE)
-/// over the 2048-bin histogram (matches Rockchip MMSE / PyTorch HistogramObserver).
+/// Compute optimal asymmetric `[rmin, rmax]` minimizing exact bin-level L2 quantization error
+/// using OpenPPL PPQ `TorchMSEObserver` (`ppq_observer_range.py:422-494`) 2D `(start, step)`
+/// search over the 2048-bin histogram (with coarse-to-fine refinement).
 fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
     if total == 0 || (max_v - min_v).abs() < 1e-12 {
         return (min_v, max_v);
     }
     let n = hist.len();
-    let bin_w = (max_v - min_v) / (n as f32);
-    let mut nz: Vec<(f64, f64)> = Vec::with_capacity(n);
-    for (b, &cnt) in hist.iter().enumerate() {
+    let bin_w = ((max_v - min_v) as f64) / (n as f64);
+    if !bin_w.is_finite() || bin_w <= 0.0 {
+        return (min_v, max_v);
+    }
+    // Compact non-zero bins for fast O(nnz) PPQ `compute_mse_loss` evaluation.
+    let mut nz: Vec<(usize, f64)> = Vec::with_capacity(n);
+    for (idx, &cnt) in hist.iter().enumerate() {
         if cnt > 0 {
-            let x = (min_v as f64) + ((b as f64) + 0.5) * (bin_w as f64);
-            nz.push((x, cnt as f64));
+            nz.push((idx, cnt as f64));
         }
     }
     if nz.len() <= 1 {
         return (min_v, max_v);
     }
 
-    let mse_for = |lo: f64, hi: f64| -> f64 {
-        let lo0 = lo.min(0.0);
-        let hi0 = hi.max(0.0);
-        let sc = ((hi0 - lo0) / 255.0).max(1e-7);
-        let zp = (-128.0 - lo0 / sc).round().clamp(-128.0, 127.0);
-        let inv_sc = 1.0 / sc;
-        let mut err = 0.0f64;
-        for &(x, cnt) in &nz {
-            let q = (x * inv_sc + zp).round().clamp(-128.0, 127.0);
-            let dq = (q - zp) * sc;
-            let d = x - dq;
-            err += cnt * d * d;
+    const Q_LEVELS: usize = 255;
+    let max_step = (n / Q_LEVELS) + 1;
+
+    // Exact PPQ `TorchMSEObserver.compute_mse_loss` (`ppq_observer_range.py:422-454`):
+    // assumes uniform density within each histogram bin and evaluates exact L2 error
+    // in bin-width units for `[start, end = start + Q_LEVELS * step]`.
+    let ppq_mse_loss = |start: usize, step: usize| -> f64 {
+        let end = start + Q_LEVELS * step;
+        let mut loss = 0.0f64;
+        for &(idx, cnt) in &nz {
+            let err = if idx < start {
+                ((start - idx - 1) as f64) + 0.5
+            } else if idx > end {
+                ((idx - end) as f64) + 0.5
+            } else {
+                let l_idx = (idx - start) % step;
+                let r_idx = step - l_idx - 1;
+                if l_idx == r_idx {
+                    (l_idx as f64) + 0.25
+                } else {
+                    let l_err = (l_idx as f64) + 0.5;
+                    let r_err = (r_idx as f64) + 0.5;
+                    l_err.min(r_err)
+                }
+            };
+            loss += cnt * err * err;
         }
-        err
+        loss
     };
 
-    let lo_orig = (min_v as f64).min(0.0);
-    let hi_orig = (max_v as f64).max(0.0);
-    let mut best_lo = lo_orig;
-    let mut best_hi = hi_orig;
-    let mut best_mse = mse_for(best_lo, best_hi);
+    // Start must be <= 0.0 (zero must stay representable inside [rmin, rmax]).
+    let zero_bin = if min_v >= 0.0 {
+        0usize
+    } else if max_v <= 0.0 {
+        n - 1
+    } else {
+        (((-min_v as f64) / bin_w).floor() as usize).min(n - 1)
+    };
 
-    // Coordinate descent on positive and negative tails independently so asymmetric
-    // distributions (e.g. GELU [-0.17, 3.03] or Whisper [-434, 28] 115x outliers) can clip
-    // extreme tails all the way down to 0.5% of max (matching PPQ TorchMSEObserver).
-    let fracs = [
-        1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25,
-        0.2, 0.16, 0.13, 0.1, 0.08, 0.06, 0.045, 0.032, 0.022, 0.015, 0.01, 0.007, 0.005,
-    ];
-    for _pass in 0..2 {
-        if hi_orig > 1e-9 {
-            let mut cur_hi = best_hi;
-            for &f in &fracs {
-                let cand = hi_orig * f;
-                let m = mse_for(best_lo, cand);
-                if m < best_mse {
-                    best_mse = m;
-                    cur_hi = cand;
-                }
+    // Baseline: full minmax coverage
+    let mut best_start = 0usize;
+    let mut best_step = max_step;
+    let mut best_loss = ppq_mse_loss(best_start, best_step);
+
+    // Stage 1: PPQ coarse 2D grid search (`OBSERVER_MSE_COMPUTE_INTERVAL = 8`)
+    const COARSE_INTERVAL: usize = 8;
+    let mut start = 0usize;
+    while start <= zero_bin {
+        for step in 1..=max_step {
+            let end = start + Q_LEVELS * step;
+            if end < zero_bin {
+                continue;
             }
-            best_hi = cur_hi;
+            if end > n + Q_LEVELS {
+                break;
+            }
+            let loss = ppq_mse_loss(start, step);
+            if loss < best_loss {
+                best_loss = loss;
+                best_start = start;
+                best_step = step;
+            }
         }
-        if lo_orig < -1e-9 {
-            let mut cur_lo = best_lo;
-            for &f in &fracs {
-                let cand = lo_orig * f;
-                let m = mse_for(cand, best_hi);
-                if m < best_mse {
-                    best_mse = m;
-                    cur_lo = cand;
-                }
+        start += COARSE_INTERVAL;
+    }
+
+    // Stage 2: Fine 1-bin refinement around the coarse winner
+    let s_lo = best_start.saturating_sub(COARSE_INTERVAL);
+    let s_hi = (best_start + COARSE_INTERVAL).min(zero_bin);
+    let st_lo = best_step.saturating_sub(2).max(1);
+    let st_hi = (best_step + 2).min(max_step);
+    for s in s_lo..=s_hi {
+        for st in st_lo..=st_hi {
+            let end = s + Q_LEVELS * st;
+            if end < zero_bin || end > n + Q_LEVELS {
+                continue;
             }
-            best_lo = cur_lo;
+            let loss = ppq_mse_loss(s, st);
+            if loss < best_loss {
+                best_loss = loss;
+                best_start = s;
+                best_step = st;
+            }
         }
     }
 
-    (
-        (best_lo as f32).max(min_v),
-        (best_hi as f32).min(max_v),
-    )
+    let best_end = best_start + Q_LEVELS * best_step;
+    let rmin = ((min_v as f64) + (best_start as f64) * bin_w) as f32;
+    let rmax = ((min_v as f64) + (best_end as f64) * bin_w) as f32;
+    (rmin.max(min_v).min(0.0), rmax.min(max_v).max(0.0))
 }
 
 /// Compute optimal `[rmin, rmax]` minimizing KL-divergence $D_{KL}(P \| Q)$
 /// between the full 2048-bin distribution and its 255-level INT8 quantized expansion.
 fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
+    compute_kl_range_with_tails(min_v, max_v, hist, total, 0, 0)
+}
+
+fn compute_kl_range_with_tails(
+    min_v: f32,
+    max_v: f32,
+    hist: &[u64],
+    total: u64,
+    extra_left_tail: u64,
+    extra_right_tail: u64,
+) -> (f32, f32) {
     if total == 0 || (max_v - min_v).abs() < 1e-12 {
         return (min_v, max_v);
     }
@@ -590,8 +636,8 @@ fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f
         // Q must be quantized from unfolded H, NOT tail-folded P, so clipping mass is properly penalized).
         let mut p_raw = vec![0.0f64; len];
         let mut p = vec![0.0f64; len];
-        let left_tail: u64 = hist[..lo].iter().sum();
-        let right_tail: u64 = hist[hi + 1..].iter().sum();
+        let left_tail: u64 = hist[..lo].iter().sum::<u64>() + extra_left_tail;
+        let right_tail: u64 = hist[hi + 1..].iter().sum::<u64>() + extra_right_tail;
         for i in 0..len {
             let v = hist[lo + i] as f64;
             p_raw[i] = v;
@@ -782,8 +828,9 @@ fn calibrate_with_tract(
     let n_taps = tap_names.len();
     let mut mins = vec![f32::INFINITY; n_taps];
     let mut maxs = vec![f32::NEG_INFINITY; n_taps];
-    // Per-channel stats (abs_max & mean) collected in pass 1 for SmoothQuant / IBC.
+    // Per-channel stats (abs_max, min & mean) collected in pass 1 for SmoothQuant / HBF / IBC.
     let mut ch_amax: Vec<Vec<f32>> = vec![Vec::new(); n_taps];
+    let mut ch_mins: Vec<Vec<f32>> = vec![Vec::new(); n_taps];
     let mut ch_sum: Vec<Vec<f64>> = vec![Vec::new(); n_taps];
     let mut ch_cnt: Vec<u64> = vec![0; n_taps];
     // Map LayerNormalization input tensor name -> list of output tensor names to record exact var_max.
@@ -868,6 +915,7 @@ fn calibrate_with_tract(
                         let (n_b, c, hw) = (sh[0], sh[1], sh[2] * sh[3]);
                         if ch_amax[i].is_empty() {
                             ch_amax[i] = vec![0.0f32; c];
+                            ch_mins[i] = vec![f32::INFINITY; c];
                             ch_sum[i] = vec![0.0f64; c];
                         }
                         if ch_amax[i].len() == c && slice.len() == n_b * c * hw {
@@ -875,15 +923,18 @@ fn calibrate_with_tract(
                                 for ch in 0..c {
                                     let base = (b * c + ch) * hw;
                                     let mut mx = ch_amax[i][ch];
+                                    let mut mn = ch_mins[i][ch];
                                     let mut sm = 0.0f64;
                                     for &v in &slice[base..base + hw] {
                                         if v.is_finite() {
                                             let a = v.abs();
                                             if a > mx { mx = a; }
+                                            if v < mn { mn = v; }
                                             sm += v as f64;
                                         }
                                     }
                                     ch_amax[i][ch] = mx;
+                                    ch_mins[i][ch] = mn;
                                     ch_sum[i][ch] += sm;
                                 }
                             }
@@ -894,6 +945,7 @@ fn calibrate_with_tract(
                         let rows = slice.len() / c;
                         if ch_amax[i].is_empty() {
                             ch_amax[i] = vec![0.0f32; c];
+                            ch_mins[i] = vec![f32::INFINITY; c];
                             ch_sum[i] = vec![0.0f64; c];
                         }
                         if ch_amax[i].len() == c && rows * c == slice.len() {
@@ -904,6 +956,7 @@ fn calibrate_with_tract(
                                     if v.is_finite() {
                                         let a = v.abs();
                                         if a > ch_amax[i][ch] { ch_amax[i][ch] = a; }
+                                        if v < ch_mins[i][ch] { ch_mins[i][ch] = v; }
                                         ch_sum[i][ch] += v as f64;
                                     }
                                 }
@@ -987,9 +1040,69 @@ fn calibrate_with_tract(
         }
     }
 
+    // Pass 2b (Two-Stage Zoom-In Histogram for KL & MSE):
+    // When extreme outliers compress >75% of the 2048 linear bins into <0.02% tail mass
+    // (e.g. Whisper [-434, +28] where body [-5, +5] occupies only ~40 bins), both KL
+    // (`len <= 255` floor) and MSE (bin-width aliasing) lose resolution. Rebuild a fine
+    // 2048-bin histogram zoomed onto the 99.99% body (+15% margin), preserving exact tail counts.
+    let mut zoom_hists: HashMap<usize, (f32, f32, Vec<u64>, u64, u64)> = HashMap::new();
+    if matches!(method, CalibMethod::Kl | CalibMethod::Mse) {
+        let mut zoom_specs: Vec<(usize, f32, f32)> = Vec::new();
+        for i in 0..n_taps {
+            if !mins[i].is_finite() || !maxs[i].is_finite() || counts[i] == 0 {
+                continue;
+            }
+            let full_span = maxs[i] - mins[i];
+            if full_span <= 1e-6 {
+                continue;
+            }
+            let (p_lo, p_hi) = compute_percentile_range(mins[i], maxs[i], &hists[i], counts[i]);
+            let body_span = p_hi - p_lo;
+            if body_span > 1e-6 && body_span < 0.25 * full_span {
+                let margin = body_span * 0.15;
+                let zlo = (p_lo.min(0.0) - margin).max(mins[i]);
+                let zhi = (p_hi.max(0.0) + margin).min(maxs[i]);
+                if zhi - zlo > 1e-6 {
+                    zoom_specs.push((i, zlo, zhi));
+                }
+            }
+        }
+        if !zoom_specs.is_empty() {
+            for &(i, zlo, zhi) in &zoom_specs {
+                zoom_hists.insert(i, (zlo, zhi, vec![0u64; HIST_BINS], 0u64, 0u64));
+            }
+            for (si, sample) in samples.iter().enumerate() {
+                let tvs = build_run_inputs(si, sample)?;
+                let outs = runnable
+                    .run(tvs)
+                    .context("tract-onnx calibration zoom-in pass failed")?;
+                for &(i, zlo, zhi) in &zoom_specs {
+                    let inv = (HIST_BINS as f32) / (zhi - zlo);
+                    if let Ok(view) = outs[i].to_plain_array_view::<f32>() {
+                        let (_, _, zh, l_tail, r_tail) = zoom_hists.get_mut(&i).unwrap();
+                        for &v in view.iter() {
+                            if !v.is_finite() {
+                                continue;
+                            }
+                            if v < zlo {
+                                *l_tail += 1;
+                            } else if v > zhi {
+                                *r_tail += 1;
+                            } else {
+                                let b = (((v - zlo) * inv) as usize).min(HIST_BINS - 1);
+                                zh[b] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut ranges = HashMap::with_capacity(n_taps);
     let mut observed_ranges = HashMap::with_capacity(n_taps);
     let mut ch_abs_max = HashMap::new();
+    let mut ch_min = HashMap::new();
     let mut ch_mean = HashMap::new();
     for i in 0..n_taps {
         if mins[i].is_finite() && maxs[i].is_finite() {
@@ -999,8 +1112,21 @@ fn calibrate_with_tract(
                 CalibMethod::Percentile => {
                     compute_percentile_range(mins[i], maxs[i], &hists[i], counts[i])
                 }
-                CalibMethod::Kl => compute_kl_range(mins[i], maxs[i], &hists[i], counts[i]),
-                CalibMethod::Mse => compute_mse_range(mins[i], maxs[i], &hists[i], counts[i]),
+                CalibMethod::Kl => {
+                    if let Some((zlo, zhi, zh, lt, rt)) = zoom_hists.get(&i) {
+                        compute_kl_range_with_tails(*zlo, *zhi, zh, counts[i], *lt, *rt)
+                    } else {
+                        compute_kl_range(mins[i], maxs[i], &hists[i], counts[i])
+                    }
+                }
+                CalibMethod::Mse => {
+                    if let Some((zlo, zhi, zh, _, _)) = zoom_hists.get(&i) {
+                        let in_cnt: u64 = zh.iter().sum();
+                        compute_mse_range(*zlo, *zhi, zh, in_cnt)
+                    } else {
+                        compute_mse_range(mins[i], maxs[i], &hists[i], counts[i])
+                    }
+                }
             };
             ranges.insert(tap_names[i].clone(), (rmin, rmax));
         }
@@ -1008,6 +1134,7 @@ fn calibrate_with_tract(
             let denom = ch_cnt[i] as f64;
             let means: Vec<f32> = ch_sum[i].iter().map(|&s| (s / denom) as f32).collect();
             ch_abs_max.insert(tap_names[i].clone(), std::mem::take(&mut ch_amax[i]));
+            ch_min.insert(tap_names[i].clone(), std::mem::take(&mut ch_mins[i]));
             ch_mean.insert(tap_names[i].clone(), means);
         }
     }
@@ -1093,6 +1220,7 @@ fn calibrate_with_tract(
         ranges,
         observed_ranges,
         ch_abs_max,
+        ch_min,
         ch_mean,
         ln_var_max,
         shapes,
@@ -1505,8 +1633,8 @@ fn optimize_quant_params(
 }
 
 /// Compute symmetric INT8 weight scale for one output channel.
-/// When `use_mse` is true (under `--cal-method mse`), searches candidate clip ratios in `[0.76, 1.0]`
-/// to minimize exact L2 weight quantization error.
+/// When `use_mse` is true (under `--cal-method mse`), searches candidate clip ratios in `[0.20, 1.0]`
+/// via coarse-to-fine exact L2 minimization (handles SmoothQuant-migrated outlier weights cleanly).
 fn calc_sym_weight_scale(vals: &[f32], use_mse: bool) -> f32 {
     let max_abs = vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
     if max_abs <= 1e-7 {
@@ -1516,10 +1644,7 @@ fn calc_sym_weight_scale(vals: &[f32], use_mse: bool) -> f32 {
     if !use_mse || vals.len() < 16 {
         return absmax_sc;
     }
-    let mut best_sc = absmax_sc;
-    let mut best_err = f64::INFINITY;
-    for step in 0..=24 {
-        let ratio = 1.0 - (step as f32) * 0.01; // 1.00 down to 0.76
+    let eval_err = |ratio: f32| -> (f32, f64) {
         let sc = (absmax_sc * ratio).max(1e-7);
         let inv = 1.0 / sc;
         let mut err = 0.0f64;
@@ -1528,10 +1653,32 @@ fn calc_sym_weight_scale(vals: &[f32], use_mse: bool) -> f32 {
             let d = (v - q * sc) as f64;
             err += d * d;
         }
+        (sc, err)
+    };
+    let mut best_ratio = 1.0f32;
+    let mut best_sc = absmax_sc;
+    let mut best_err = f64::INFINITY;
+    // Coarse sweep: 1.00 down to 0.20 in 0.04 steps
+    for step in 0..=20 {
+        let ratio = 1.0 - (step as f32) * 0.04;
+        let (sc, err) = eval_err(ratio);
+        if err < best_err {
+            best_err = err;
+            best_sc = sc;
+            best_ratio = ratio;
+        }
+    }
+    // Fine sweep: +/- 0.04 around coarse winner in 0.005 steps
+    let lo_r = (best_ratio - 0.04).max(0.20);
+    let hi_r = (best_ratio + 0.04).min(1.0);
+    let mut r = lo_r;
+    while r <= hi_r + 1e-5 {
+        let (sc, err) = eval_err(r.min(1.0));
         if err < best_err {
             best_err = err;
             best_sc = sc;
         }
+        r += 0.005;
     }
     best_sc
 }
@@ -2651,6 +2798,509 @@ pub fn diagnose_quant_sensitivity(
     Ok(diags)
 }
 
+/// Intel OpenVINO NNCF isolated `FastBiasCorrection` (`nncf_fast_bias_corr.py:152-223`):
+/// Evaluates clean FP32 layer inputs `x_fp`, computes the exact isolated per-channel input
+/// quantization mean drift `dx_mean[i] = E[x_fp - QDQ(x_fp)]_i`, and propagates it through
+/// each layer's quantized weights `delta_b[c] = sum_i W_q[c, i] * dx_mean[i]`.
+/// Combined with the weight-rounding term already applied in `build_qdq_model`, the total
+/// bias shift equals the exact isolated single-layer error `E[W_fp * x_fp - W_q * QDQ(x_fp)]`
+/// with zero cross-layer double-counting, guarded by NNCF's `threshold = 2.0` magnitude check.
+fn apply_empirical_fast_bias_correction(
+    fp32_model: &proto::ModelProto,
+    qdq_model: &mut proto::ModelProto,
+    calib: &CalibResult,
+    in_shape: &[usize],
+    samples: &[Vec<f32>],
+) -> Result<usize> {
+    let Some(sample_count) = Some(samples.len().min(4)).filter(|&n| n > 0) else {
+        return Ok(0);
+    };
+    let g = qdq_model
+        .graph
+        .as_ref()
+        .ok_or_else(|| anyhow!("No QDQ graph"))?;
+
+    // Map DequantizeLinear output -> (quantized_init_or_tensor, scale_init, zp_init)
+    let mut dq_map: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+    for n in &g.node {
+        if n.op_type() == "DequantizeLinear" && n.input.len() >= 2 && !n.output.is_empty() {
+            dq_map.insert(
+                n.output[0].clone(),
+                (n.input[0].clone(), n.input[1].clone(), n.input.get(2).cloned()),
+            );
+        }
+    }
+    // Map QuantizeLinear output -> raw FP32 input name
+    let mut q_in_map: HashMap<String, String> = HashMap::new();
+    for n in &g.node {
+        if n.op_type() == "QuantizeLinear" && !n.input.is_empty() && !n.output.is_empty() {
+            q_in_map.insert(n.output[0].clone(), n.input[0].clone());
+        }
+    }
+
+    let init_map: HashMap<String, &proto::TensorProto> = g
+        .initializer
+        .iter()
+        .map(|t| (t.name().to_string(), t))
+        .collect();
+
+    struct BiasSite {
+        op_type: String,
+        in_fp_name: String,
+        in_scale: f32,
+        in_zp: i8,
+        in_shape: Vec<usize>,
+        out_name: String,
+        w_q_name: String,
+        w_sc_name: String,
+        b_q_name: String,
+        b_sc_name: String,
+        group: usize,
+        oc: usize,
+    }
+    let mut sites: Vec<BiasSite> = Vec::new();
+    let mut in_targets: HashSet<String> = HashSet::new();
+
+    for n in &g.node {
+        if !matches!(n.op_type(), "Conv" | "Gemm") || n.input.len() < 3 {
+            continue;
+        }
+        let Some(out_name) = n.output.first().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some((x_q_name, x_sc_name, x_zp_name)) = dq_map.get(&n.input[0]) else {
+            continue;
+        };
+        let Some(in_fp_name) = q_in_map.get(x_q_name) else {
+            continue;
+        };
+        let Some((w_q_name, w_sc_name, _)) = dq_map.get(&n.input[1]) else {
+            continue;
+        };
+        let Some((b_q_name, b_sc_name, _)) = dq_map.get(&n.input[2]) else {
+            continue;
+        };
+        let Some(in_sh) = calib.shapes.get(in_fp_name.as_str()) else {
+            continue;
+        };
+        let stat_elems = match in_sh.len() {
+            4 => in_sh[0] * in_sh[2] * in_sh[3],
+            2 => in_sh[0],
+            3 => in_sh[0] * in_sh[1],
+            _ => 0,
+        };
+        if stat_elems < 16 {
+            continue;
+        }
+        let Some(x_sc_tp) = init_map.get(x_sc_name.as_str()) else {
+            continue;
+        };
+        let in_scale = extract_f32(x_sc_tp).first().copied().unwrap_or(0.0);
+        if in_scale <= 1e-12 {
+            continue;
+        }
+        let in_zp = x_zp_name
+            .as_deref()
+            .and_then(|z| init_map.get(z))
+            .map(|tp| {
+                if !tp.raw_data().is_empty() {
+                    tp.raw_data()[0] as i8
+                } else {
+                    tp.int32_data.first().copied().unwrap_or(0) as i8
+                }
+            })
+            .unwrap_or(0);
+        let Some(w_tp) = init_map.get(w_q_name.as_str()) else {
+            continue;
+        };
+        let oc = w_tp.dims.first().copied().unwrap_or(0) as usize;
+        if oc == 0 {
+            continue;
+        }
+        let group = n
+            .attribute
+            .iter()
+            .find(|a| a.name() == "group")
+            .map_or(1usize, |a| a.i().max(1) as usize);
+
+        in_targets.insert(in_fp_name.clone());
+        sites.push(BiasSite {
+            op_type: n.op_type().to_string(),
+            in_fp_name: in_fp_name.clone(),
+            in_scale,
+            in_zp,
+            in_shape: in_sh.clone(),
+            out_name: out_name.clone(),
+            w_q_name: w_q_name.clone(),
+            w_sc_name: w_sc_name.clone(),
+            b_q_name: b_q_name.clone(),
+            b_sc_name: b_sc_name.clone(),
+            group,
+            oc,
+        });
+    }
+    if sites.is_empty() {
+        return Ok(0);
+    }
+
+    // Collect clean FP32 inputs once and compute isolated `E[x_fp - QDQ(x_fp)]` per channel.
+    let mut dx_sum: HashMap<(String, u32, i8), Vec<f64>> = HashMap::new();
+    let mut dx_cnt: HashMap<(String, u32, i8), u64> = HashMap::new();
+    for s in &samples[..sample_count] {
+        let fp_vals = eval_model_taps(fp32_model, in_shape, s, &in_targets)?;
+        let mut seen_key: HashSet<(String, u32, i8)> = HashSet::new();
+        for site in &sites {
+            let key = (site.in_fp_name.clone(), site.in_scale.to_bits(), site.in_zp);
+            if !seen_key.insert(key.clone()) {
+                continue;
+            }
+            let Some(v) = fp_vals.get(&site.in_fp_name) else {
+                continue;
+            };
+            let inv_sc = 1.0 / (site.in_scale as f64);
+            let sc = site.in_scale as f64;
+            let zp = site.in_zp as f64;
+            if site.in_shape.len() == 4 {
+                let (n_b, c, hw) = (
+                    site.in_shape[0],
+                    site.in_shape[1],
+                    site.in_shape[2] * site.in_shape[3],
+                );
+                if v.len() == n_b * c * hw {
+                    let acc = dx_sum.entry(key.clone()).or_insert_with(|| vec![0.0f64; c]);
+                    for b in 0..n_b {
+                        for ch in 0..c {
+                            let base = (b * c + ch) * hw;
+                            let mut sm = 0.0f64;
+                            for &x in &v[base..base + hw] {
+                                if x.is_finite() {
+                                    let xf = x as f64;
+                                    let q = (xf * inv_sc + zp).round().clamp(-128.0, 127.0);
+                                    let dq = (q - zp) * sc;
+                                    sm += xf - dq;
+                                }
+                            }
+                            acc[ch] += sm;
+                        }
+                    }
+                    *dx_cnt.entry(key).or_insert(0) += (n_b * hw) as u64;
+                }
+            } else if site.in_shape.len() == 2 || site.in_shape.len() == 3 {
+                let c = *site.in_shape.last().unwrap();
+                let rows = v.len() / c.max(1);
+                if c > 0 && rows * c == v.len() {
+                    let acc = dx_sum.entry(key.clone()).or_insert_with(|| vec![0.0f64; c]);
+                    for r in 0..rows {
+                        let row = &v[r * c..(r + 1) * c];
+                        for ch in 0..c {
+                            if row[ch].is_finite() {
+                                let xf = row[ch] as f64;
+                                let q = (xf * inv_sc + zp).round().clamp(-128.0, 127.0);
+                                let dq = (q - zp) * sc;
+                                acc[ch] += xf - dq;
+                            }
+                        }
+                    }
+                    *dx_cnt.entry(key).or_insert(0) += rows as u64;
+                }
+            }
+        }
+    }
+
+    // Apply isolated activation-quantization bias correction in-place to INT32 `b_quantized`.
+    let g_mut = qdq_model.graph.as_mut().unwrap();
+    let scale_map: HashMap<String, Vec<f32>> = g_mut
+        .initializer
+        .iter()
+        .map(|t| (t.name().to_string(), extract_f32(t)))
+        .collect();
+    let mut init_idx: HashMap<String, usize> = HashMap::new();
+    for (idx, t) in g_mut.initializer.iter().enumerate() {
+        init_idx.insert(t.name().to_string(), idx);
+    }
+
+    const NNCF_FBC_THRESHOLD: f32 = 2.0;
+    let mut updated_count = 0usize;
+    for site in &sites {
+        let key = (site.in_fp_name.clone(), site.in_scale.to_bits(), site.in_zp);
+        let (Some(dxs), Some(&dxc)) = (dx_sum.get(&key), dx_cnt.get(&key)) else {
+            continue;
+        };
+        if dxc == 0 {
+            continue;
+        }
+        let (Some(&wi), Some(w_scales), Some(&bi), Some(b_scales)) = (
+            init_idx.get(&site.w_q_name),
+            scale_map.get(&site.w_sc_name),
+            init_idx.get(&site.b_q_name),
+            scale_map.get(&site.b_sc_name),
+        ) else {
+            continue;
+        };
+        let w_raw = g_mut.initializer[wi].raw_data().to_vec();
+        let w_dims = g_mut.initializer[wi].dims.clone();
+        if g_mut.initializer[wi].data_type() != 3 || w_raw.is_empty() {
+            continue;
+        }
+        let b_tp = &mut g_mut.initializer[bi];
+        if b_tp.data_type() != 6 || b_tp.raw_data().len() != site.oc * 4 {
+            continue;
+        }
+        let (ic_per_g, oc_per_g, spatial) = if site.op_type == "Conv" && w_dims.len() == 4 {
+            (
+                w_dims[1] as usize,
+                site.oc / site.group.max(1),
+                (w_dims[2].max(1) * w_dims[3].max(1)) as usize,
+            )
+        } else if site.op_type == "Gemm" && w_dims.len() == 2 {
+            (w_dims[1] as usize, site.oc, 1usize)
+        } else {
+            continue;
+        };
+        if ic_per_g == 0 || oc_per_g == 0 || ic_per_g * site.group != dxs.len() {
+            continue;
+        }
+        if w_raw.len() != site.oc * ic_per_g * spatial {
+            continue;
+        }
+
+        let mut b_q: Vec<i32> = b_tp
+            .raw_data()
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut b_cur = vec![0.0f32; site.oc];
+        let mut delta = vec![0.0f32; site.oc];
+        let mut max_abs_delta = 0.0f32;
+        let inv_cnt = 1.0 / (dxc as f64);
+        for c in 0..site.oc {
+            let bs = b_scales.get(c).copied().unwrap_or(b_scales[0]).max(1e-12);
+            b_cur[c] = (b_q[c] as f32) * bs;
+            let ws = w_scales.get(c).copied().unwrap_or(w_scales[0]) as f64;
+            let g_idx = c / oc_per_g;
+            let mut acc = 0.0f64;
+            for i in 0..ic_per_g {
+                let dx_m = dxs[g_idx * ic_per_g + i] * inv_cnt;
+                let base = (c * ic_per_g + i) * spatial;
+                let mut w_sum = 0.0f64;
+                for k in 0..spatial {
+                    w_sum += (w_raw[base + k] as i8 as f64) * ws;
+                }
+                acc += w_sum * dx_m;
+            }
+            if acc.is_finite() {
+                delta[c] = acc as f32;
+                max_abs_delta = max_abs_delta.max(delta[c].abs());
+            }
+        }
+        if max_abs_delta < 1e-5 {
+            continue;
+        }
+        if let Some(&(rmin, rmax)) = calib.ranges.get(&site.out_name) {
+            let span = (rmax - rmin).abs();
+            if span > 1e-5 && max_abs_delta > 0.25 * span {
+                continue;
+            }
+        }
+        let all_nonzero = b_cur.iter().all(|&b| b.abs() > 1e-6);
+        if all_nonzero {
+            let max_rel = b_cur
+                .iter()
+                .zip(delta.iter())
+                .map(|(&b, &d)| (d / b).abs())
+                .fold(0.0f32, f32::max);
+            if max_rel >= NNCF_FBC_THRESHOLD {
+                continue;
+            }
+        }
+        let mut raw = Vec::with_capacity(site.oc * 4);
+        for c in 0..site.oc {
+            let bs = b_scales.get(c).copied().unwrap_or(b_scales[0]).max(1e-12);
+            b_q[c] = (((b_cur[c] + delta[c]) as f64) / (bs as f64)).round() as i32;
+            raw.extend_from_slice(&b_q[c].to_le_bytes());
+        }
+        b_tp.raw_data = Some(raw);
+        updated_count += 1;
+    }
+
+    Ok(updated_count)
+}
+
+/// Intel OpenVINO NNCF `Ranker._sequential_calculation_ranking_score` (`nncf_ranker.py:201-220`):
+/// Reverts each of the top suspect FP16-eligible layers back to floating-point one by one
+/// in a cloned QDQ model (bypassing its output Q/DQ pair and restoring its FP32 weights),
+/// measures exact end-to-end graph output cosine recovery vs FP32 golden, and updates
+/// `calib.layer_sensitivity` so `MixedPrecisionPass` prioritizes layers with the highest
+/// verified end-to-end impact.
+fn nncf_perturbation_rank_candidates(
+    fp32_model: &proto::ModelProto,
+    qdq_model: &proto::ModelProto,
+    diags: &[LayerQuantDiag],
+    calib: &mut CalibResult,
+    in_shape: &[usize],
+    sample0: &[f32],
+) -> Result<()> {
+    let fg = fp32_model.graph.as_ref().ok_or_else(|| anyhow!("No FP32 graph"))?;
+    let graph_out_names: Vec<String> = fg
+        .output
+        .iter()
+        .map(|v| v.name().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if graph_out_names.is_empty() {
+        return Ok(());
+    }
+
+    // Compute baseline end-to-end min cosine from `diags`; skip if already near-lossless (>= 0.995).
+    let baseline_min_cos = diags
+        .iter()
+        .filter(|d| d.is_graph_output)
+        .map(|d| d.cos)
+        .fold(1.0f64, f64::min);
+    if baseline_min_cos >= 0.995 {
+        return Ok(());
+    }
+
+    // Select top 12 suspect FP16-eligible candidates by initial local sensitivity.
+    let mut cands: Vec<(f64, &LayerQuantDiag)> = diags
+        .iter()
+        .filter(|d| matches!(d.op_type.as_str(), "Conv" | "Gemm" | "MatMul" | "Add" | "Mul"))
+        .filter(|d| d.self_cos < 0.996 || d.cos < 0.96)
+        .map(|d| {
+            let score = ((1.0 - d.self_cos).max(0.0) * 4.0 + (1.0 - d.cos).max(0.0))
+                * (1.0 + d.euc_dist.min(10.0));
+            (score, d)
+        })
+        .collect();
+    if cands.is_empty() {
+        return Ok(());
+    }
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    cands.truncate(12);
+
+    // Evaluate golden FP32 final graph outputs once.
+    let mut fp_targets: HashSet<String> = HashSet::new();
+    let mut q_targets: HashSet<String> = HashSet::new();
+    for name in &graph_out_names {
+        fp_targets.insert(name.clone());
+        q_targets.insert(name.clone());
+        q_targets.insert(format!("{name}_DequantizeLinear_Output"));
+    }
+    let fp_outs = eval_model_taps(fp32_model, in_shape, sample0, &fp_targets)?;
+
+    let eval_e2e_min_cos = |m: &proto::ModelProto| -> Result<f64> {
+        let q_outs = eval_model_taps(m, in_shape, sample0, &q_targets)?;
+        let mut min_c = 1.0f64;
+        for name in &graph_out_names {
+            let Some(fv) = fp_outs.get(name.as_str()) else { continue };
+            let qv_opt = q_outs
+                .get(&format!("{name}_DequantizeLinear_Output"))
+                .or_else(|| q_outs.get(name.as_str()));
+            let Some(qv) = qv_opt else { continue };
+            if fv.len() != qv.len() || fv.is_empty() {
+                continue;
+            }
+            let (mut dot, mut nf, mut nq) = (0.0f64, 0.0f64, 0.0f64);
+            for (&a, &b) in fv.iter().zip(qv.iter()) {
+                let (af, bf) = (a as f64, b as f64);
+                dot += af * bf;
+                nf += af * af;
+                nq += bf * bf;
+            }
+            let c = if nf > 1e-18 && nq > 1e-18 {
+                dot / (nf.sqrt() * nq.sqrt())
+            } else {
+                1.0
+            };
+            if c < min_c {
+                min_c = c;
+            }
+        }
+        Ok(min_c)
+    };
+
+    let base_cos = eval_e2e_min_cos(qdq_model)?;
+    let mut ranked_gains: Vec<(String, f64)> = Vec::with_capacity(cands.len());
+
+    for &(_, cand) in &cands {
+        let mut mod_m = qdq_model.clone();
+        let Some(mg) = mod_m.graph.as_mut() else { continue };
+
+        // 1. Bypass output Q/DQ pair for `cand.tensor_name`: redirect consumers of
+        //    `<out>_DequantizeLinear_Output` back to raw `<out>`.
+        let dq_out = format!("{}_DequantizeLinear_Output", cand.tensor_name);
+        let mut touched = false;
+        for n in &mut mg.node {
+            for inp in &mut n.input {
+                if *inp == dq_out {
+                    *inp = cand.tensor_name.clone();
+                    touched = true;
+                }
+            }
+        }
+
+        // 2. Restore original FP32 weight for this node if its weight input came from a DQ node.
+        let mut weight_dq_to_q: HashMap<String, String> = HashMap::new();
+        for n in &mg.node {
+            if n.op_type() == "DequantizeLinear" && !n.input.is_empty() && !n.output.is_empty() {
+                weight_dq_to_q.insert(n.output[0].clone(), n.input[0].clone());
+            }
+        }
+        let mut restored_weight: Option<(String, Vec<i64>, Vec<f32>)> = None;
+        for n in &mut mg.node {
+            if n.output.first().map(String::as_str) == Some(cand.tensor_name.as_str())
+                && n.input.len() >= 2
+            {
+                if let Some(wq_name) = weight_dq_to_q.get(&n.input[1]) {
+                    if let Some(orig_f32) = calib.orig_fp32_consts.get(wq_name) {
+                        if let Some(wq_tp) = mg.initializer.iter().find(|t| t.name() == wq_name) {
+                            let fp_name = format!("{wq_name}_rank_fp32");
+                            restored_weight =
+                                Some((fp_name.clone(), wq_tp.dims.clone(), orig_f32.clone()));
+                            n.input[1] = fp_name;
+                            touched = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((fp_name, dims, vals)) = restored_weight {
+            mg.initializer.push(make_f32_tensor(fp_name, dims, &vals));
+        }
+        if !touched {
+            continue;
+        }
+
+        if let Ok(rev_cos) = eval_e2e_min_cos(&mod_m) {
+            let gain = rev_cos - base_cos;
+            ranked_gains.push((cand.tensor_name.clone(), gain));
+            if let Some(entry) = calib.layer_sensitivity.get_mut(&cand.tensor_name) {
+                if gain > 0.0005 {
+                    entry.1 = entry.1.min((1.0 - gain) as f32);
+                    entry.2 = entry.2.max((gain * 200.0) as f32);
+                } else if gain <= 0.0 {
+                    entry.2 *= 0.25;
+                }
+            }
+        }
+    }
+
+    if !ranked_gains.is_empty() {
+        ranked_gains.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if let Some((top_name, top_gain)) = ranked_gains.first() {
+            eprintln!(
+                "[ranker] NNCF perturbation ranked {} candidates (base_e2e_cos={:.4}; top='{}' gain={:+.4})",
+                ranked_gains.len(),
+                base_cos,
+                top_name,
+                top_gain
+            );
+        }
+    }
+
+    Ok(())
+}
+
 pub fn write_quant_diag_json(path: &Path, diags: &[LayerQuantDiag]) -> Result<()> {
     let mut s = String::from("[\n");
     for (i, d) in diags.iter().enumerate() {
@@ -2758,8 +3408,11 @@ pub fn quantize_float_onnx_with_diag(
     let samples = load_calibration_samples(cal_npy, in_shape, input_norm, rgb2bgr)?;
     let mut calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
     if equalize {
-        let (cle_n, sq_n) =
-            crate::frontend::equalize::equalize_float_model(&mut model, Some(&calib.ch_abs_max));
+        let (cle_n, sq_n) = crate::frontend::equalize::equalize_float_model(
+            &mut model,
+            Some(&calib.ch_abs_max),
+            Some(&calib.ch_min),
+        );
         if cle_n > 0 || sq_n > 0 {
             eprintln!(
                 "[equalize] applied CLE ({cle_n} updates) + SmoothQuant ({sq_n} sites); re-calibrating..."
@@ -2788,8 +3441,25 @@ pub fn quantize_float_onnx_with_diag(
         }
     }
     let run_diag = diag_quant || diag_out.is_some() || dump_taps.is_some();
-    let fp32_ref = if run_diag { Some(model.clone()) } else { None };
-    let qdq_model = build_qdq_model(model, &mut calib, cal_method, ibc)?;
+    let fp32_ref = if run_diag || ibc { Some(model.clone()) } else { None };
+    let mut qdq_model = build_qdq_model(model, &mut calib, cal_method, ibc)?;
+    if ibc {
+        if let Some(fp32_m) = &fp32_ref {
+            match apply_empirical_fast_bias_correction(
+                fp32_m,
+                &mut qdq_model,
+                &calib,
+                in_shape,
+                &samples,
+            ) {
+                Ok(updated) if updated > 0 => {
+                    eprintln!("[ibc] NNCF isolated FastBiasCorrection refined {updated} quantized biases");
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[ibc] warning: isolated FastBiasCorrection skipped: {e:#}"),
+            }
+        }
+    }
 
     if run_diag {
         if let (Some(fp32_m), Some(s0)) = (&fp32_ref, samples.first()) {
@@ -2799,6 +3469,20 @@ pub fn quantize_float_onnx_with_diag(
                         calib
                             .layer_sensitivity
                             .insert(d.tensor_name.clone(), (d.cos as f32, d.self_cos as f32, d.euc_dist as f32));
+                    }
+                    // NNCF AccuracyControl Ranker (`nncf_ranker.py:201-220`):
+                    // When baseline end-to-end graph output accuracy has room to improve (< 0.995),
+                    // perturb the top suspect FP16-eligible layers one by one back to FP32 and rank
+                    // them by true end-to-end output cosine recovery.
+                    if let Err(e) = nncf_perturbation_rank_candidates(
+                        fp32_m,
+                        &qdq_model,
+                        &diags,
+                        &mut calib,
+                        in_shape,
+                        s0,
+                    ) {
+                        eprintln!("[ranker] warning: perturbation ranking skipped: {e:#}");
                     }
                     if diag_quant {
                         print_quant_diag_report(&diags);
@@ -3028,6 +3712,7 @@ mod tests {
             ranges: HashMap::from([("x".into(), (-1.0, 100.0)), ("y".into(), (-1.0, 100.0))]),
             observed_ranges: HashMap::from([("x".into(), (-1.0, 100.0)), ("y".into(), (-1.0, 100.0))]),
             ch_abs_max: HashMap::new(),
+            ch_min: HashMap::new(),
             ch_mean: HashMap::from([("x".into(), vec![0.0, 100.0])]),
             ln_var_max: HashMap::new(),
             shapes: HashMap::from([("x".into(), vec![1, 2, 4, 4]), ("y".into(), vec![1, 1, 4, 4])]),
