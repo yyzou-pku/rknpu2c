@@ -73,11 +73,6 @@ pub(crate) fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {
 }
 
 
-#[inline]
-fn cvt_round(scale_bits: u32) -> u32 {
-    (scale_bits >> 8) & 1
-}
-
 /// Quantize a positive f32 scale into `(cvt_scale, shift)` such that
 /// `scale ≈ cvt_scale / 2^(shift - 1)` with `cvt_scale ∈ [16384, 32767]` and `shift >= 1`.
 #[inline]
@@ -87,7 +82,7 @@ fn quantize_conv_scale(conv_scale: f32) -> (u32, u32) {
     let mut shift = (127i32 + 31 - 32 - (exp as i32) + 16).max(1) as u32;
     // Explicitly restore the IEEE-754 implicit leading 1 at bit 14 (0x4000) before rounding,
     // avoiding a 2x error when exp is even and mantissa top-14 bits carry out of 0x3fff.
-    let mut cvt_scale = (((scale_bits >> 9) & 0x3fff) | 0x4000) + cvt_round(scale_bits);
+    let mut cvt_scale = (((scale_bits >> 9) & 0x3fff) | 0x4000) + ((scale_bits >> 8) & 1);
     if cvt_scale > 0x7fff {
         cvt_scale = 1 << 14;
         shift = shift.saturating_sub(1).max(1);
@@ -107,16 +102,6 @@ fn quantize_ratio_f64(ratio: f64, max_shift: i32) -> (u32, i32) {
     }
     let mul = ((ratio * ((1u64 << sh) as f64)).round() as u32).min(0x7fff);
     (mul, sh)
-}
-
-/// Encode `0x1014` (`CNA_CONV_CON3`) for normal conv or ConvTranspose (`[13:11]=sy-1, [10:8]=sx-1, [5:3]=1, [2:0]=1`).
-#[inline]
-fn encode_cna_stride(is_deconv: bool, sx: u32, sy: u32) -> u32 {
-    if is_deconv {
-        (((sy - 1) & 0x7) << 11) | (((sx - 1) & 0x7) << 8) | (1 << 3) | 1
-    } else {
-        ((sy & 0x7) << 3) | (sx & 0x7)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -983,27 +968,7 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     let surf = oh * ow;
 
     // Note: DPU_BS_CFG_SCALAR_BRDMA uses scalar-broadcast BRDMA (one 64B slot per concat branch).
-    let (out_zp_reg, out_mul_reg, out_sh_reg, bs_cfg, brdma_cfg, brdma_addr) = if need_requant {
-        let ratio = (in_sc as f64) / (io.output_scale as f64);
-        let (mul, sh) = quantize_ratio_f64(ratio, 31);
-        (
-            io.output_zp as u32,
-            pac::dpu::out_cvt_scale::W::from_raw(0).with_bit16(true).with_bits15_0(mul).raw(),
-            sh as u32,
-            DPU_BS_CFG_SCALAR_BRDMA,
-            pac::dpu_rdma::brdma_cfg::W::from_raw(0).with_brdma_data_use(0b1101).raw(),
-            addrs.bias_addr + (k as u32) * 64,
-        )
-    } else {
-        (
-            0u32,
-            pac::dpu::out_cvt_scale::W::from_raw(0).with_bit16(true).with_bits15_0(1).raw(),
-            0u32,
-            pac::dpu::bs_cfg::W::reset().raw(),
-            0u32,
-            0u32,
-        )
-    };
+    let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31));
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -1018,7 +983,11 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu().data_cube_channel_raw(c - 1);
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c - 1).wdma_burst_len(15));
     cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
-    cmd.dpu().bs_cfg_raw(bs_cfg);
+    if need_requant {
+        cmd.dpu().bs_cfg_raw(DPU_BS_CFG_SCALAR_BRDMA);
+    } else {
+        cmd.dpu().bs_cfg(|w| w);
+    }
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(!need_requant));
     cmd.dpu().bs_clip_min_raw(i32::MIN as u32);
@@ -1038,9 +1007,9 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu().ew_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_clip_min_raw(i32::MIN as u32);
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
-    cmd.dpu().out_cvt_offset_raw(out_zp_reg);
-    cmd.dpu().out_cvt_scale_raw(out_mul_reg);
-    cmd.dpu().out_cvt_shift_raw(out_sh_reg);
+    cmd.dpu().out_cvt_offset_raw(if need_requant { io.output_zp as u32 } else { 0 });
+    cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(requant.map_or(1, |(m, _)| m)));
+    cmd.dpu().out_cvt_shift_raw(requant.map_or(0, |(_, s)| s as u32));
     cmd.dpu().ew_op_value_0_raw(0);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0_raw(DPU_F3_EXT_40C0_STANDALONE);
@@ -1051,9 +1020,9 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu_rdma().data_cube_height_raw(oh - 1);
     cmd.dpu_rdma().data_cube_channel_raw(c - 1);
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
-    cmd.dpu_rdma().brdma_cfg_raw(brdma_cfg);
+    cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(if need_requant { 0b1101 } else { 0 }));
     cmd.dpu_rdma().bs_base_addr_raw(0);
-    cmd.dpu_rdma().bs_coeff_addr_raw(brdma_addr);
+    cmd.dpu_rdma().bs_coeff_addr_raw(if need_requant { addrs.bias_addr + (k as u32) * 64 } else { 0 });
     cmd.dpu_rdma()
         .nrdma_cfg_raw(0)
         .bn_base_addr_raw(0)
@@ -1093,27 +1062,7 @@ fn emit_spatial_concat(
     let in_zp = *sc.zps.get(k).unwrap_or(&io.output_zp);
     let need_requant = (in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp;
 
-    let (out_zp_reg, out_mul_reg, out_sh_reg, bs_cfg, brdma_cfg, brdma_addr) = if need_requant {
-        let ratio = (in_sc as f64) / (io.output_scale as f64);
-        let (mul, sh) = quantize_ratio_f64(ratio, 31);
-        (
-            io.output_zp as u32,
-            pac::dpu::out_cvt_scale::W::from_raw(0).with_bit16(true).with_bits15_0(mul).raw(),
-            sh as u32,
-            DPU_BS_CFG_SCALAR_BRDMA,
-            pac::dpu_rdma::brdma_cfg::W::from_raw(0).with_brdma_data_use(0b1101).raw(),
-            addrs.bias_addr + (k as u32) * 64,
-        )
-    } else {
-        (
-            0u32,
-            pac::dpu::out_cvt_scale::W::from_raw(0).with_bit16(true).with_bits15_0(1).raw(),
-            0u32,
-            pac::dpu::bs_cfg::W::reset().raw(),
-            0u32,
-            0u32,
-        )
-    };
+    let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31));
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -1128,7 +1077,11 @@ fn emit_spatial_concat(
     cmd.dpu().data_cube_channel_raw(c - 1);
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c - 1).wdma_burst_len(15));
     cmd.dpu().wdma_size_1_f3_raw(((bh - 1) << 16) | (bw - 1));
-    cmd.dpu().bs_cfg_raw(bs_cfg);
+    if need_requant {
+        cmd.dpu().bs_cfg_raw(DPU_BS_CFG_SCALAR_BRDMA);
+    } else {
+        cmd.dpu().bs_cfg(|w| w);
+    }
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(!need_requant));
     cmd.dpu().bs_clip_min_raw(i32::MIN as u32);
@@ -1148,9 +1101,9 @@ fn emit_spatial_concat(
     cmd.dpu().ew_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_clip_min_raw(i32::MIN as u32);
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
-    cmd.dpu().out_cvt_offset_raw(out_zp_reg);
-    cmd.dpu().out_cvt_scale_raw(out_mul_reg);
-    cmd.dpu().out_cvt_shift_raw(out_sh_reg);
+    cmd.dpu().out_cvt_offset_raw(if need_requant { io.output_zp as u32 } else { 0 });
+    cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(requant.map_or(1, |(m, _)| m)));
+    cmd.dpu().out_cvt_shift_raw(requant.map_or(0, |(_, s)| s as u32));
     cmd.dpu().ew_op_value_0_raw(dst_surf - bw * bh);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0_raw(DPU_F3_EXT_40C0_STANDALONE);
@@ -1161,9 +1114,9 @@ fn emit_spatial_concat(
     cmd.dpu_rdma().data_cube_height_raw(bh - 1);
     cmd.dpu_rdma().data_cube_channel_raw(c - 1);
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
-    cmd.dpu_rdma().brdma_cfg_raw(brdma_cfg);
+    cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(if need_requant { 0b1101 } else { 0 }));
     cmd.dpu_rdma().bs_base_addr_raw(0);
-    cmd.dpu_rdma().bs_coeff_addr_raw(brdma_addr);
+    cmd.dpu_rdma().bs_coeff_addr_raw(if need_requant { addrs.bias_addr + (k as u32) * 64 } else { 0 });
     cmd.dpu_rdma()
         .nrdma_cfg_raw(0)
         .bn_base_addr_raw(0)
@@ -1543,7 +1496,13 @@ fn emit_conv_normal(
 
         cmd.cna().conv_con1_raw(CNA_CONV_CON1_FC_FP16_1CH);
         cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));
-        cmd.cna().conv_con3_raw(encode_cna_stride(is_deconv, sx, sy));
+        cmd.cna().conv_con3(|w| {
+            if is_deconv {
+                w.deconv_y_stride(sy - 1).deconv_x_stride(sx - 1).bits5_3(1).bits2_0(1)
+            } else {
+                w.bits5_3(sy).bits2_0(sx)
+            }
+        });
         cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(4).bits7_0(4));
         cmd.cna().weight_size0_raw(wt_bytes);
         cmd.cna().weight_size1_raw(wt_entries);
@@ -1692,7 +1651,13 @@ fn emit_conv_normal(
 
         cmd.cna().conv_con1_raw(if dw { 0x0020_0121 } else { 0x0020_0120 });
         cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));
-        cmd.cna().conv_con3_raw(encode_cna_stride(is_deconv, sx, sy));
+        cmd.cna().conv_con3(|w| {
+            if is_deconv {
+                w.deconv_y_stride(sy - 1).deconv_x_stride(sx - 1).bits5_3(1).bits2_0(1)
+            } else {
+                w.bits5_3(sy).bits2_0(sx)
+            }
+        });
         cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(data_banks).bits7_0(data_banks).reuse_flag(task.cbuf_input_row_start > 0));
         cmd.cna().weight_size0_raw(wt_bytes);
         cmd.cna().weight_size1_raw(wt_atoms);
@@ -1874,7 +1839,7 @@ fn emit_conv_normal(
             let can_reuse_wt = wnum > 0 && fc_wt_bytes <= 2 * 64 * 1024;
             cmd.cna().conv_con1_raw(CNA_CONV_CON1_FC_4X4_RGB);
             cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));
-            cmd.cna().conv_con3_raw(encode_cna_stride(false, 4, 4));
+            cmd.cna().conv_con3(|w| w.bits5_3(4).bits2_0(4));
             cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(5).bits7_0(5));
             cmd.cna().weight_size0_raw(fc_wt_bytes);
             cmd.cna().weight_size1_raw(fc_wt_entries);
@@ -1953,7 +1918,7 @@ fn emit_conv_normal(
 
             cmd.cna().conv_con1_raw(CNA_CONV_CON1_FC_RGB_I8); // 0x2000_a006
             cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));     // 0x0000_3fff
-            cmd.cna().conv_con3_raw(encode_cna_stride(false, 2, 2)); // 0x0000_0012
+            cmd.cna().conv_con3(|w| w.bits5_3(2).bits2_0(2));
             cmd.cna().cbuf_bank_cfg(|w| { let b = if capped { 5 } else { 4 }; w.bits30_28(4).bits15_8(b).bits7_0(b) });
             cmd.cna().weight_size0_raw(fc_wt_bytes);
             cmd.cna().weight_size1_raw(fc_wt_entries);
@@ -2048,7 +2013,13 @@ fn emit_conv_normal(
                     .proc_precision(pac::cna::conv_con1::Precision::Int8)
                 })
                 .conv_con2(|w| w.feature_grains(0x0fff))
-                .conv_con3_raw(encode_cna_stride(is_deconv, sx, sy))
+                .conv_con3(|w| {
+                    if is_deconv {
+                        w.deconv_y_stride(sy - 1).deconv_x_stride(sx - 1).bits5_3(1).bits2_0(1)
+                    } else {
+                        w.bits5_3(sy).bits2_0(sx)
+                    }
+                })
                 .cbuf_bank_cfg(|w| {
                     w.bits30_28(4)
                         .bits15_8(data_banks)
@@ -2490,13 +2461,6 @@ mod tests {
             (approx - (scale as f64)).abs() / (scale as f64) < 1e-3,
             "2x scale error: scale={scale}, cvt_scale={cvt_scale:#x}, shift={shift}, approx={approx}"
         );
-    }
-
-    #[test]
-    fn encode_cna_stride_deconv_general() {
-        assert_eq!(encode_cna_stride(true, 2, 2), 0x0909);
-        assert_eq!(encode_cna_stride(true, 3, 2), (1 << 11) | (2 << 8) | (1 << 3) | 1);
-        assert_eq!(encode_cna_stride(false, 2, 1), (1 << 3) | 2);
     }
 
     #[test]
