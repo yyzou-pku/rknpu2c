@@ -544,9 +544,9 @@
           <fields>
             <field>
               <name>conv_mode</name>
-              <description>Convolution mode (0: Direct, 1: F3 Depthwise, 3: V2 Depthwise)</description>
+              <description>Convolution mode (0: Direct, 1: F3 Depthwise, 2: F3 FirstConv 4x4/1ch, 3: V2 Depthwise, 6: F3 FirstConv 3x3 RGB)</description>
               <bitOffset>0</bitOffset>
-              <bitWidth>2</bitWidth>
+              <bitWidth>4</bitWidth>
               <enumeratedValues>
                 <name>ConvMode</name>
                 <enumeratedValue>
@@ -560,23 +560,21 @@
                   <value>1</value>
                 </enumeratedValue>
                 <enumeratedValue>
+                  <name>FIRST_CONV_F3</name>
+                  <description>RV1126B F3 tight first-conv (4x4 RGB or 1ch FP16)</description>
+                  <value>2</value>
+                </enumeratedValue>
+                <enumeratedValue>
                   <name>DEPTHWISE_V2</name>
                   <description>Legacy V2 depthwise convolution</description>
                   <value>3</value>
                 </enumeratedValue>
+                <enumeratedValue>
+                  <name>FIRST_CONV_RGB_F3</name>
+                  <description>RV1126B F3 tight 3ch INT8 RGB 3x3 first-conv</description>
+                  <value>6</value>
+                </enumeratedValue>
               </enumeratedValues>
-            </field>
-            <field>
-              <name>bit2</name>
-              <description>Unused / reserved field</description>
-              <bitOffset>2</bitOffset>
-              <bitWidth>1</bitWidth>
-            </field>
-            <field>
-              <name>bit3</name>
-              <description>Unused / reserved field</description>
-              <bitOffset>3</bitOffset>
-              <bitWidth>1</bitWidth>
             </field>
             <field>
               <name>in_precision</name>
@@ -3329,8 +3327,8 @@
               <bitWidth>2</bitWidth>
             </field>
             <field>
-              <name>bits9_4</name>
-              <description>DPU bits9 4 bitfield [9:4]</description>
+              <name>ch_align_gran</name>
+              <description>Atomic channel alignment granularity (0x10=16 for standard conv)</description>
               <bitOffset>4</bitOffset>
               <bitWidth>6</bitWidth>
             </field>
@@ -4241,8 +4239,8 @@
               <bitWidth>2</bitWidth>
             </field>
             <field>
-              <name>bit3</name>
-              <description>DPU_RDMA F2/F3 extension field bit3</description>
+              <name>feat_rdma_en</name>
+              <description>F3 3D feature-map RDMA path enable (MRDMA/ERDMA 3D feature reads)</description>
               <bitOffset>3</bitOffset>
               <bitWidth>1</bitWidth>
             </field>
@@ -4295,8 +4293,8 @@
               <bitWidth>2</bitWidth>
             </field>
             <field>
-              <name>bit30</name>
-              <description>DPU_RDMA F2/F3 extension field bit30</description>
+              <name>core_in_en</name>
+              <description>F3 CORE direct input flag (set for Conv tasks, mirrors DPU.FEATURE_MODE_CFG.tp_en)</description>
               <bitOffset>30</bitOffset>
               <bitWidth>1</bitWidth>
             </field>
@@ -4316,26 +4314,26 @@
           <resetValue>0x00000000</resetValue>
           <fields>
             <field>
-              <name>bits2_0</name>
-              <description>DPU_RDMA bits2 0 bitfield [2:0]</description>
+              <name>kernel_width_m1</name>
+              <description>Unpooling kernel width minus 1 (TRM: kernel_width)</description>
               <bitOffset>0</bitOffset>
               <bitWidth>3</bitWidth>
             </field>
             <field>
-              <name>bits5_3</name>
-              <description>DPU_RDMA bits5 3 bitfield [5:3]</description>
+              <name>kernel_height_m1</name>
+              <description>Unpooling kernel height minus 1 (TRM: kernel_height)</description>
               <bitOffset>3</bitOffset>
               <bitWidth>3</bitWidth>
             </field>
             <field>
-              <name>bits8_6</name>
-              <description>DPU_RDMA bits8 6 bitfield [8:6]</description>
+              <name>kernel_stride_width_m1</name>
+              <description>Unpooling horizontal stride minus 1 (TRM: kernel_stride_width)</description>
               <bitOffset>6</bitOffset>
               <bitWidth>3</bitWidth>
             </field>
             <field>
-              <name>bits11_9</name>
-              <description>DPU_RDMA bits11 9 bitfield [11:9]</description>
+              <name>kernel_stride_height_m1</name>
+              <description>Unpooling vertical stride minus 1 (TRM: kernel_stride_height)</description>
               <bitOffset>9</bitOffset>
               <bitWidth>3</bitWidth>
             </field>
