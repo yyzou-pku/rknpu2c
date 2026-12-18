@@ -544,11 +544,30 @@ pub fn smooth_quant_equalize(
             continue;
         }
 
+        // NNCF SmoothQuant scale computation (`nncf_smooth_quant.py:193-213`):
+        // skip dead/zero channels (`scale = 1.0`), derive lower bound from the 10th
+        // percentile of raw scales (floored at 0.1) so low-energy channels do not
+        // blow up `1/scale`, and allow up to 100x outlier migration into weights.
         let mut scales = vec![1.0f32; c_dim];
+        let mut valid_scales: Vec<f32> = Vec::with_capacity(c_dim);
         for c in 0..c_dim {
-            let a = act_max[c].max(1e-5);
-            let w = w_max[c].max(1e-5);
-            scales[c] = (a.powf(alpha) / w.powf(1.0 - alpha)).clamp(0.1, 10.0);
+            if act_max[c] > 1e-5 && w_max[c] > 1e-5 {
+                let s = act_max[c].powf(alpha) / w_max[c].powf(1.0 - alpha);
+                if s.is_finite() && s > 0.0 {
+                    scales[c] = s;
+                    valid_scales.push(s);
+                }
+            }
+        }
+        if !valid_scales.is_empty() {
+            valid_scales.sort_by(|a, b| a.total_cmp(b));
+            let q10_idx = ((valid_scales.len() - 1) as f32 * 0.1).round() as usize;
+            let min_scale = valid_scales[q10_idx].max(0.1);
+            for c in 0..c_dim {
+                if act_max[c] > 1e-5 && w_max[c] > 1e-5 {
+                    scales[c] = scales[c].clamp(min_scale, 100.0);
+                }
+            }
         }
 
         // Update gamma (& optional beta): divide by scales[c]

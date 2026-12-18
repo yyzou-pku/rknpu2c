@@ -529,11 +529,11 @@ fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, 
     let mut best_mse = mse_for(best_lo, best_hi);
 
     // Coordinate descent on positive and negative tails independently so asymmetric
-    // distributions (e.g. GELU [-0.17, 3.03]) clip extreme positive tails without
-    // losing negative precision.
+    // distributions (e.g. GELU [-0.17, 3.03] or Whisper [-434, 28] 115x outliers) can clip
+    // extreme tails all the way down to 0.5% of max (matching PPQ TorchMSEObserver).
     let fracs = [
         1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25,
-        0.2, 0.16, 0.13, 0.1, 0.08, 0.06,
+        0.2, 0.16, 0.13, 0.1, 0.08, 0.06, 0.045, 0.032, 0.022, 0.015, 0.01, 0.007, 0.005,
     ];
     for _pass in 0..2 {
         if hi_orig > 1e-9 {
@@ -585,12 +585,17 @@ fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f
             // Do not falsely return 0.0 when over-clipping shrinks the window below Q_BINS.
             return f64::INFINITY;
         }
-        // Build reference distribution P with tails folded into boundary bins
+        // Build reference distribution P (with clipped tails folded into boundary bins)
+        // and unfolded in-window histogram H (matching TensorRT / OpenPPL PPQ TorchHistObserver:
+        // Q must be quantized from unfolded H, NOT tail-folded P, so clipping mass is properly penalized).
+        let mut p_raw = vec![0.0f64; len];
         let mut p = vec![0.0f64; len];
         let left_tail: u64 = hist[..lo].iter().sum();
         let right_tail: u64 = hist[hi + 1..].iter().sum();
         for i in 0..len {
-            p[i] = hist[lo + i] as f64;
+            let v = hist[lo + i] as f64;
+            p_raw[i] = v;
+            p[i] = v;
         }
         p[0] += left_tail as f64;
         p[len - 1] += right_tail as f64;
@@ -602,7 +607,7 @@ fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f
             *v /= sum_p;
         }
 
-        // Quantize P into Q_BINS uniform buckets and expand back over non-zero P bins
+        // Quantize unfolded p_raw into Q_BINS uniform buckets and expand back over non-zero bins
         let mut q = vec![0.0f64; len];
         let step = (len as f64) / (Q_BINS as f64);
         for qb in 0..Q_BINS {
@@ -611,15 +616,15 @@ fn compute_kl_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f
             let mut mass = 0.0f64;
             let mut nz = 0usize;
             for i in s..e {
-                mass += p[i];
-                if p[i] > 0.0 {
+                mass += p_raw[i];
+                if p_raw[i] > 0.0 {
                     nz += 1;
                 }
             }
             if nz > 0 {
                 let avg = mass / (nz as f64);
                 for i in s..e {
-                    if p[i] > 0.0 {
+                    if p_raw[i] > 0.0 {
                         q[i] = avg;
                     }
                 }
@@ -1004,6 +1009,83 @@ fn calibrate_with_tract(
             let means: Vec<f32> = ch_sum[i].iter().map(|&s| (s / denom) as f32).collect();
             ch_abs_max.insert(tap_names[i].clone(), std::mem::take(&mut ch_amax[i]));
             ch_mean.insert(tap_names[i].clone(), means);
+        }
+    }
+
+    // Recompute `ln_var_max` on post-clipping activations whenever a LayerNorm input
+    // had extreme outliers clipped by percentile/KL/MSE calibration. On RV1126B,
+    // LayerNorm receives the INT8-clamped tensor rather than unclipped FP32, so using
+    // the raw FP32 variance upper bound wastes Rsqrt LUT resolution by 10-100x.
+    if method != CalibMethod::Minmax && !ln_in_to_outs.is_empty() {
+        let clipped_ln_taps: Vec<(usize, f32, f32)> = (0..n_taps)
+            .filter_map(|i| {
+                if !ln_in_to_outs.contains_key(&tap_names[i]) {
+                    return None;
+                }
+                let &(rmin, rmax) = ranges.get(&tap_names[i])?;
+                if rmin > mins[i] + 1e-4 || rmax < maxs[i] - 1e-4 {
+                    Some((i, rmin, rmax))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !clipped_ln_taps.is_empty() {
+            for &(i, _, _) in &clipped_ln_taps {
+                if let Some(ln_outs) = ln_in_to_outs.get(&tap_names[i]) {
+                    for out_name in ln_outs {
+                        ln_var_max.insert(out_name.clone(), 0.0);
+                    }
+                }
+            }
+            for (si, sample) in samples.iter().enumerate() {
+                let tvs = build_run_inputs(si, sample)?;
+                let outs = runnable
+                    .run(tvs)
+                    .context("tract-onnx post-clipping LayerNorm variance pass failed")?;
+                for &(i, rmin, rmax) in &clipped_ln_taps {
+                    let Some(ln_outs) = ln_in_to_outs.get(&tap_names[i]) else {
+                        continue;
+                    };
+                    if let Ok(view) = outs[i].to_plain_array_view::<f32>() {
+                        if let Some(slice) = view.as_slice() {
+                            let sh = view.shape();
+                            if let Some(&c) = sh.last().filter(|&&c| c > 0) {
+                                let rows = slice.len() / c;
+                                let mut vmax = 0.0f32;
+                                for r in 0..rows {
+                                    let row = &slice[r * c..(r + 1) * c];
+                                    let mean = row
+                                        .iter()
+                                        .map(|&v| v.clamp(rmin, rmax) as f64)
+                                        .sum::<f64>()
+                                        / (c as f64);
+                                    let var = row
+                                        .iter()
+                                        .map(|&v| {
+                                            let d = (v.clamp(rmin, rmax) as f64) - mean;
+                                            d * d
+                                        })
+                                        .sum::<f64>()
+                                        / (c as f64);
+                                    if var.is_finite() && (var as f32) > vmax {
+                                        vmax = var as f32;
+                                    }
+                                }
+                                if vmax > 0.0 {
+                                    for out_name in ln_outs {
+                                        let entry =
+                                            ln_var_max.entry(out_name.clone()).or_insert(0.0);
+                                        if vmax > *entry {
+                                            *entry = vmax;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2136,8 +2218,25 @@ fn build_qdq_model(
                     };
                     let orig_b_f32 = b_f32.clone();
                     if has_ibc_delta && b_f32.len() == oc {
-                        for c in 0..oc {
-                            b_f32[c] += ibc_delta[c];
+                        // NNCF FastBiasCorrection safety guard (`nncf_fast_bias_corr.py:195-223`):
+                        // reject the bias update if the maximum relative shift on a non-zero bias
+                        // exceeds `threshold = 2.0`, preventing outlier-driven bias corruption.
+                        const IBC_REL_SHIFT_THRESHOLD: f32 = 2.0;
+                        let all_nonzero = orig_b_f32.iter().all(|&b| b.abs() > 1e-6);
+                        let rel_shift_ok = if all_nonzero {
+                            let max_rel = orig_b_f32
+                                .iter()
+                                .zip(ibc_delta.iter())
+                                .map(|(&b, &d)| (d / b).abs())
+                                .fold(0.0f32, f32::max);
+                            max_rel < IBC_REL_SHIFT_THRESHOLD
+                        } else {
+                            true
+                        };
+                        if rel_shift_ok {
+                            for c in 0..oc {
+                                b_f32[c] += ibc_delta[c];
+                            }
                         }
                     }
                     let b_len = b_f32.len();

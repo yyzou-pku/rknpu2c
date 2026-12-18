@@ -168,7 +168,54 @@ impl RewritePattern for LowerLayerNormPattern {
                 vec![xc],
             );
 
-            // 4. sq = Mul(xc, xc)
+            // 3b. Pre-scale centered activations when |x| > 128 so `xc * xc` never overflows
+            // f16::MAX (65504, sqrt ≈ 255.9; e.g. Whisper blocks.3..5 have |-472|^2 = 223k).
+            // LayerNorm is scale-invariant: (s * xc) / sqrt(s^2 * var + s^2 * eps) == xc / sqrt(var + eps).
+            let x_abs_max = {
+                let from_qmeta = rewriter.graph.tensors[x_tid.0]
+                    .qmeta
+                    .calib_range
+                    .or(rewriter.graph.tensors[x_tid.0].qmeta.pre_act_range)
+                    .map(|r| r.abs_max())
+                    .unwrap_or(0.0);
+                let from_quant = match &x_quant {
+                    QuantParam::PerTensor { scale, zp } => *scale * (128.0 + (*zp as f32).abs()),
+                    _ => 0.0,
+                };
+                from_qmeta.max(from_quant)
+            };
+            let (xc_use, s_in) = if x_abs_max > 128.0 && c_dim % 16 == 0 {
+                let s = 128.0f32 / x_abs_max;
+                let sw = add_const_f32(
+                    rewriter,
+                    format!("{}_ln_xcs_w", n.name),
+                    vec![c_dim, 1, 1, 1],
+                    &vec![s; c_dim],
+                );
+                let sb = add_const_f32(
+                    rewriter,
+                    format!("{}_ln_xcs_b", n.name),
+                    vec![c_dim],
+                    &vec![0.0f32; c_dim],
+                );
+                let xc_s = rewriter.graph.add_intermediate(
+                    format!("{}_ln_xc_s", n.name),
+                    x_sh.clone(),
+                    DType::Fp16,
+                    QuantParam::None,
+                );
+                rewriter.emit(
+                    format!("{}_ln_xc_s", n.name),
+                    conv1x1(c_dim as u32, ActKind::None),
+                    vec![xc, sw, sb],
+                    vec![xc_s],
+                );
+                (xc_s, s)
+            } else {
+                (xc, 1.0f32)
+            };
+
+            // 4. sq = Mul(xc_use, xc_use)
             let sq = rewriter.graph.add_intermediate(
                 format!("{}_ln_sq", n.name),
                 x_sh.clone(),
@@ -178,17 +225,26 @@ impl RewritePattern for LowerLayerNormPattern {
             rewriter.emit(
                 format!("{}_ln_sq", n.name),
                 GraphOp::Mul,
-                vec![xc, xc],
+                vec![xc_use, xc_use],
                 vec![sq],
             );
 
-            // 5. inv_scaled = Conv1x1(sq, w = scale_v / C, oc = 16, act = Rsqrt(eps * scale_v))
+            // 5. inv_scaled = Conv1x1(sq, w = scale_v / C, oc = 16, act = Rsqrt(eps * s_in^2 * scale_v))
             // Scale small variances up so rsqrt_x_max >= 1.0 and f16(16384 / x_max) never overflows.
-            let vm = var_max.unwrap_or(16.0).max(1e-4);
+            // Also bound `rsqrt_y_max` relative to bin-1's value (x = rsqrt_x_max / 256) so an
+            // outlier-dominated `var_max` (e.g. Whisper blocks.4/attn_ln var_max=386 -> bin1=1.89)
+            // cannot set bin-0 to 256.0 and cause 100x linear-interpolation overshoot on normal tokens.
+            let vm_raw = if x_abs_max > 0.0 {
+                var_max.unwrap_or(16.0).min(x_abs_max * x_abs_max)
+            } else {
+                var_max.unwrap_or(16.0)
+            };
+            let vm = (vm_raw * s_in * s_in).max(1e-4);
             let scale_v = (1.0 / vm).max(1.0);
             let rsqrt_x_max = (vm * scale_v * 1.25).max(1.0);
-            let eps_s = (eps * scale_v).max(1e-12);
-            let rsqrt_y_max = (1.0 / eps_s.sqrt()).clamp(1.0, 256.0);
+            let eps_s = (eps * s_in * s_in * scale_v).max(1e-12);
+            let bin1_y = 1.0 / (rsqrt_x_max / 256.0 + eps_s).sqrt();
+            let rsqrt_y_max = (1.0 / eps_s.sqrt()).min(bin1_y * 4.0).clamp(1.0, 64.0);
 
             let inv_w = add_const_f32(
                 rewriter,
@@ -250,7 +306,7 @@ impl RewritePattern for LowerLayerNormPattern {
                 vec![inv_bcast],
             );
 
-            // 7. norm = Mul(xc, inv_bcast)
+            // 7. norm = Mul(xc_use, inv_bcast)
             let norm = rewriter.graph.add_intermediate(
                 format!("{}_ln_norm", n.name),
                 x_sh.clone(),
@@ -260,7 +316,7 @@ impl RewritePattern for LowerLayerNormPattern {
             rewriter.emit(
                 format!("{}_ln_norm", n.name),
                 GraphOp::Mul,
-                vec![xc, inv_bcast],
+                vec![xc_use, inv_bcast],
                 vec![norm],
             );
 

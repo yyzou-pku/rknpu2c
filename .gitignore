@@ -12,6 +12,7 @@ target/
 # Model & compiled outputs
 models/
 ref_rknn_convert/
+local/
 *.rknn
 *.onnx
 *.npy
