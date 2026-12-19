@@ -23,7 +23,7 @@ use anyhow::{anyhow, Result};
 
 pub use cleanup::CleanupPass;
 pub use const_fold::ConstantFoldPass;
-pub use conv_affine::{ConvAffineFoldPass, LargeKernelS2RewritePass, StandaloneBnLowerPass};
+pub use conv_affine::{ConvAffineFoldPass, StandaloneBnLowerPass, StridedConvSpaceToDepthPass};
 pub use elemwise::ElemwiseSimplifyPass;
 pub use fuse_ops::MacroOpFusePass;
 pub use layout::{LayoutSimplifyPass, TransposeMeshPass};
@@ -124,8 +124,8 @@ pub fn optimize_float_model(
     pm.add(LayoutSimplifyPass);
     pm.run(&mut og);
 
-    // Rewrite narrow-input large-kernel stride-2 stems (e.g. ResNet BN + 7x7 s2) before lowering standalone BN.
-    if LargeKernelS2RewritePass.run(&mut og) {
+    // Rewrite narrow-input strided overlapping Convs via SpaceToDepth before lowering standalone BN.
+    if StridedConvSpaceToDepthPass.run(&mut og) {
         og.rebuild_use_def();
     }
 
@@ -581,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn large_kernel_s2_rewrite_matches_direct_conv_exact() {
+    fn strided_conv_space_to_depth_matches_direct_conv_exact() {
         fn run_conv2d(
             x: &[f32],
             ic: usize,

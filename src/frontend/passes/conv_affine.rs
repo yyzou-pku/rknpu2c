@@ -317,21 +317,21 @@ impl OnnxPass for ConvAffineFoldPass {
 
 
 // ---------------------------------------------------------------------------
-// Pass 5a: LargeKernelS2RewritePass
+// Pass 5a: StridedConvSpaceToDepthPass
 //   Rewrites narrow-input strided overlapping Conv (group=1, dilation=1,
 //   1 <= sy, sx <= 4, sy*sx >= 2, kh > sy || kw > sx, ic*sy*sx <= 32,
-//   even H % sy == 0 && W % sx == 0) into an exact (sy x sx) stride-(sy, sx)
+//   H % sy == 0 && W % sx == 0) into an exact (sy x sx) stride-(sy, sx)
 //   SpaceToDepth Conv (absorbing any single-use leading BatchNormalization, or
 //   emitting an identity SpaceToDepth Conv when standalone) followed by a
 //   compact stride-1 Conv (IC' = IC*sy*sx <= 32, kh' = ceil(kh/sy),
 //   kw' = ceil(kw/sx)). Skips IC=3 3x3 s2 and 4x4 s4 when standalone so
 //   RV1126B hardware FirstConvRgbF3 / FirstConvF3 still trigger.
 // ---------------------------------------------------------------------------
-pub struct LargeKernelS2RewritePass;
+pub struct StridedConvSpaceToDepthPass;
 
-impl OnnxPass for LargeKernelS2RewritePass {
+impl OnnxPass for StridedConvSpaceToDepthPass {
     fn name(&self) -> &'static str {
-        "LargeKernelS2Rewrite"
+        "StridedConvSpaceToDepth"
     }
 
     fn run(&self, g: &mut OnnxGraph) -> bool {
