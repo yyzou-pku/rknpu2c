@@ -1507,8 +1507,15 @@ fn emit_conv_normal(
     let k_word = ((kw - 1) << 8) | (kh - 1);
     let reuse = if wnum > 0 { task.cbuf_reuse_row * surf } else { 0 };
     let dpu_lines = win_orows - 1;
-    let feature_addr =
-        addrs.input_addr + task.input_offset + conv.in_byte_offset + conv.in_ch_offset * inw * full_inh;
+    let in_elem_bytes = if io.input_dtype == crate::ir::graph::DType::Fp16 {
+        2u32
+    } else {
+        1u32
+    };
+    let feature_addr = addrs.input_addr
+        + task.input_offset
+        + conv.in_byte_offset
+        + conv.in_ch_offset * in_elem_bytes * inw * full_inh;
     let output_addr = addrs.output_addr + task.output_offset;
     let weight_addr = addrs.weight_addr;
     let bias_addr = addrs.bias_addr;
@@ -2448,9 +2455,6 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
             if is_8bit(in_dt) && is_8bit(out_dt) {
                 Ok(())
             } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {
-                if conv.dynamic_weight.is_some() {
-                    anyhow::bail!("FP16 DynamicConv / DynamicMatMul is not yet implemented on RV1126B F3");
-                }
                 if conv.depthwise && io.input_channels % 16 != 0 {
                     anyhow::bail!(
                         "FP16 DWConv requires input_channels % 16 == 0 on RV1126B F3, got {}",
@@ -2472,6 +2476,7 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
         | ScheduledOpKind::Concat(_)
         | ScheduledOpKind::SpatialConcat(_)
         | ScheduledOpKind::SpatialSlice(_)
+        | ScheduledOpKind::AtomTranspose(_)
         | ScheduledOpKind::SpatialCrop2D(_)
         | ScheduledOpKind::SpatialScatter2D(_)
         | ScheduledOpKind::Resize => {
@@ -2483,18 +2488,6 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
                     std::mem::discriminant(kind),
                     in_dt,
                     out_dt
-                )
-            }
-        }
-        ScheduledOpKind::AtomTranspose(_) => {
-            if is_8bit(in_dt) && is_8bit(out_dt) {
-                Ok(())
-            } else {
-                anyhow::bail!(
-                    "FP16/mixed dtype ({:?} -> {:?}) is not implemented for {:?} on RV1126B F3",
-                    in_dt,
-                    out_dt,
-                    std::mem::discriminant(kind)
                 )
             }
         }

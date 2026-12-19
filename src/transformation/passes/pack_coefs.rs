@@ -92,6 +92,13 @@ impl SchedulePass for PackCoefsPass {
                         .context("Conv op missing EngineNode cna_core")?;
                     if conv.dynamic_weight.is_some() {
                         let oc = op.io.output_channels as usize;
+                        if op.io.input_dtype == crate::ir::graph::DType::Fp16
+                            && op.io.output_dtype == crate::ir::graph::DType::Fp16
+                        {
+                            op.packed.weights = None;
+                            op.packed.biases = Some(pack_biases_f3_fp16(oc, false, &vec![0.0f32; oc]));
+                            continue;
+                        }
                         let zero_biases = vec![0i32; oc];
                         let coef_p = ConvCoefParams {
                             in_w: op.io.input_width as usize,

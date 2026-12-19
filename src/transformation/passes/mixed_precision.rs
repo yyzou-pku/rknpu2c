@@ -123,6 +123,28 @@ impl MixedPrecisionPass {
                     && matches!(*scale_h, 2 | 4 | 8)
                     && inputs.first().is_some_and(|t| graph.tensors[t.0].shape.len() == 4)
             }
+            GraphOp::DynamicConv1x1 {
+                wt_ch_offset,
+                oc,
+                scale_mul,
+                ..
+            } => {
+                if inputs.len() < 2 || (*scale_mul - 1.0).abs() > 1e-5 || *oc < 2 || *oc % 2 != 0 {
+                    return false;
+                }
+                let x_t = &graph.tensors[inputs[0].0];
+                let w_t = &graph.tensors[inputs[1].0];
+                let x_c = x_t.shape.get(1).copied().unwrap_or(0);
+                let w_c = w_t.shape.get(1).copied().unwrap_or(0);
+                let w_sp: usize = w_t.shape.iter().skip(2).product();
+                x_t.shape.len() >= 3
+                    && w_t.shape.len() >= 3
+                    && x_t.role != TensorRole::Constant
+                    && w_t.role != TensorRole::Constant
+                    && x_c >= 16
+                    && w_c >= (*wt_ch_offset as usize) + 16
+                    && w_sp == *oc
+            }
             GraphOp::Conv { group, .. } => {
                 // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT).
                 // CNA FP16 weight atoms are aligned to 16 input channels (>= 2 FP16 surfaces),
@@ -527,6 +549,48 @@ impl GraphPass for MixedPrecisionPass {
                         };
                         node.inputs[slot] = i8_tid;
                     }
+                }
+            }
+
+            if node_is_fp16 {
+                if let GraphOp::DynamicConv1x1 {
+                    wt_ch_offset,
+                    oc,
+                    ..
+                } = &mut node.op
+                {
+                    // Interleave the two consecutive FP16 weight surfaces (`2*g` and `2*g+1`,
+                    // each holding `oc` 16B atoms) into `[oc, 16]` FP16 CNA 1x1 weight layout
+                    // via a zero-arithmetic DPU `AtomTranspose(s_in=2, p_in=oc)`.
+                    let w_tid = node.inputs[1];
+                    let m = *oc as u32;
+                    let surf_start = *wt_ch_offset / 8;
+                    let packed_w = graph.add_tensor(
+                        format!("{}_fp16wt", node.name),
+                        vec![1, 16, *oc, 1],
+                        DType::Fp16,
+                        QuantParam::None,
+                        TensorRole::Intermediate,
+                        None,
+                    );
+                    let at_nid = NodeId(new_nodes.len());
+                    new_nodes.push(GraphNode {
+                        id: at_nid,
+                        name: format!("{}_wt_interleave", node.name),
+                        op: GraphOp::AtomTranspose {
+                            s_in: vec![2],
+                            p_in: m,
+                            dst_surf_atoms: 2,
+                            dst_pix_offs: vec![0],
+                            src_surf_atoms: vec![m],
+                            src_pix_offs: vec![surf_start * m],
+                        },
+                        inputs: vec![w_tid],
+                        outputs: vec![packed_w],
+                        dead: false,
+                    });
+                    node.inputs[1] = packed_w;
+                    *wt_ch_offset = 0;
                 }
             }
 

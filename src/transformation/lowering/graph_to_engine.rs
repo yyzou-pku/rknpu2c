@@ -493,7 +493,7 @@ pub fn lower_graph_to_engine(
                                     && eg.surfaces[cand_sid.0].dtype == DType::Fp16
                                     && eg.surfaces[other_sid.0].dtype == DType::Fp16
                                     && eg.surfaces[y.0].dtype == DType::Fp16;
-                                if all_fp16 && cna.dynamic_weight.is_none() {
+                                if all_fp16 {
                                     true
                                 } else {
                                     let in_sc = match &eg.surfaces[eg.nodes[conv_idx].inputs[0].0].quant
@@ -812,23 +812,29 @@ pub fn lower_graph_to_engine(
                 let out_dims = eg.surfaces[y_sid.0].dims_nhwc;
                 let valid_c = in_dims[3].saturating_sub(*in_ch_offset).clamp(1, 16);
                 let eid = EngineNodeId(eg.nodes.len());
-                eg.nodes.push(EngineNode {
-                    id: eid,
-                    name: n.name.clone(),
-                    cna_core: Some(CnaCoreDesc {
-                        weight_surface: w_sid,
-                        bias_surface: w_sid,
-                        weight_layout: WeightLayout::CbufPointwise,
-                        stride: [1, 1],
-                        pads: [0, 0, 0, 0],
-                        is_deconv: false,
-                        depthwise: false,
-                        pointwise: true,
-                        in_ch_offset: *in_ch_offset,
-                        in_byte_offset: 0,
-                        in_view_override: Some([out_dims[1], out_dims[2], valid_c]),
-                        dynamic_weight: Some((w_sid, (*wt_ch_offset) * (*oc as u32), *scale_mul)),
-                    }),
+                        let wt_elem_bytes = if eg.surfaces[w_sid.0].dtype == DType::Fp16 {
+                            2u32
+                        } else {
+                            1u32
+                        };
+                        let dyn_wt_off = (*wt_ch_offset) * wt_elem_bytes * (*oc as u32);
+                        eg.nodes.push(EngineNode {
+                            id: eid,
+                            name: n.name.clone(),
+                            cna_core: Some(CnaCoreDesc {
+                                weight_surface: w_sid,
+                                bias_surface: w_sid,
+                                weight_layout: WeightLayout::CbufPointwise,
+                                stride: [1, 1],
+                                pads: [0, 0, 0, 0],
+                                is_deconv: false,
+                                depthwise: false,
+                                pointwise: true,
+                                in_ch_offset: *in_ch_offset,
+                                in_byte_offset: 0,
+                                in_view_override: Some([out_dims[1], out_dims[2], valid_c]),
+                                dynamic_weight: Some((w_sid, dyn_wt_off, *scale_mul)),
+                            }),
                     dpu: Some(DpuOp::ConvPost {
                         act: ActKind::None,
                         lut_id: None,
