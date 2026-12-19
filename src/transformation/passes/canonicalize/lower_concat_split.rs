@@ -237,10 +237,6 @@ impl RewritePattern for LowerConcatPattern {
             if graph_outs.contains(&y_tid.0) {
                 continue;
             }
-            let out_q = &graph.tensors[y_tid.0].quant;
-            if !inputs.iter().all(|&tid| &graph.tensors[tid.0].quant == out_q) {
-                continue;
-            }
             let branch_cs: Vec<usize> =
                 inputs.iter().map(|&tid| graph.tensors[tid.0].shape[1]).collect();
             let ic_orig: usize = branch_cs.iter().sum();
