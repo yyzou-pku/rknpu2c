@@ -318,11 +318,13 @@ impl OnnxPass for ConvAffineFoldPass {
 
 // ---------------------------------------------------------------------------
 // Pass 5a: LargeKernelS2RewritePass
-//   Rewrites narrow-input (IC <= 4) stride-2 large-kernel Conv (kh, kw >= 5,
-//   e.g. ResNet 7x7 s2 stem) into an exact 2x2 stride-2 SpaceToDepth Conv
-//   (absorbing any single-use leading BatchNormalization) followed by a compact
-//   stride-1 Conv (4x4 s1, IC' = 4*IC <= 16) that increases MAC array utilization
-//   4x and cuts kernel taps from 49 to 16 with zero numerical approximation.
+//   Rewrites narrow-input (IC <= 8) stride-2 large-kernel Conv (kh >= 5 or
+//   kw >= 5, e.g. ResNet/DenseNet/Inception 5x5 or 7x7 stride-2 stems) into
+//   an exact 2x2 stride-2 SpaceToDepth Conv (absorbing any single-use leading
+//   BatchNormalization, or emitting an identity 2x2 s2 Conv when standalone)
+//   followed by a compact stride-1 Conv (IC' = 4*IC <= 32, kh' = ceil(kh/2),
+//   kw' = ceil(kw/2)), increasing MAC utilization 4x and cutting kernel taps
+//   ~3x with zero numerical approximation.
 // ---------------------------------------------------------------------------
 pub struct LargeKernelS2RewritePass;
 
@@ -333,7 +335,10 @@ impl OnnxPass for LargeKernelS2RewritePass {
 
     fn run(&self, g: &mut OnnxGraph) -> bool {
         let mut changed = false;
-        for oid in g.live_op_ids() {
+        let mut idx = 0usize;
+        while idx < g.ops.len() {
+            let oid = crate::ir::onnx::OpId(idx);
+            idx += 1;
             if g.op(oid).dead || g.op(oid).op_type != "Conv" {
                 continue;
             }
@@ -369,7 +374,7 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 w_dims[2] as usize,
                 w_dims[3] as usize,
             );
-            if ic == 0 || ic > 4 || kh < 5 || kw < 5 {
+            if ic == 0 || ic > 8 || (kh < 5 && kw < 5) {
                 continue;
             }
             let pads = g.attr_ints(oid, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
@@ -424,35 +429,43 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 continue;
             };
 
-            // Only rewrite when a leading single-use BN can be absorbed in-place so we add
-            // zero extra graph nodes (exact 2x2 s2 SpaceToDepth+BN -> compact 4x4 s1 Conv).
-            let Some(bn_id) = bn_oid else {
-                continue;
-            };
-            let bn_ins = g.op(bn_id).inputs.clone();
-            let (Some((_, gamma)), Some((_, beta)), Some((_, mean)), Some((_, var))) = (
-                g.const_f32(bn_ins[1]),
-                g.const_f32(bn_ins[2]),
-                g.const_f32(bn_ins[3]),
-                g.const_f32(bn_ins[4]),
-            ) else {
-                continue;
-            };
-            if gamma.len() != ic || beta.len() != ic || mean.len() != ic || var.len() != ic {
-                continue;
-            }
-            let eps = g.attr_f(bn_id, "epsilon").unwrap_or(1e-5);
             let ic_new = ic * 4;
             let mut s2d_w = vec![0.0f32; ic_new * ic * 2 * 2];
-            let mut s2d_b = vec![0.0f32; ic_new];
-            for c in 0..ic {
-                let sc = gamma[c] / (var[c] + eps).sqrt();
-                let bi = beta[c] - mean[c] * sc;
-                for py in 0..2 {
-                    for px in 0..2 {
-                        let oc_k = c * 4 + py * 2 + px;
-                        s2d_w[((oc_k * ic + c) * 2 + py) * 2 + px] = sc;
-                        s2d_b[oc_k] = bi;
+            let mut s2d_b_opt: Option<Vec<f32>> = None;
+            if let Some(bn_id) = bn_oid {
+                let bn_ins = g.op(bn_id).inputs.clone();
+                let (Some((_, gamma)), Some((_, beta)), Some((_, mean)), Some((_, var))) = (
+                    g.const_f32(bn_ins[1]),
+                    g.const_f32(bn_ins[2]),
+                    g.const_f32(bn_ins[3]),
+                    g.const_f32(bn_ins[4]),
+                ) else {
+                    continue;
+                };
+                if gamma.len() != ic || beta.len() != ic || mean.len() != ic || var.len() != ic {
+                    continue;
+                }
+                let eps = g.attr_f(bn_id, "epsilon").unwrap_or(1e-5);
+                let mut s2d_b = vec![0.0f32; ic_new];
+                for c in 0..ic {
+                    let sc = gamma[c] / (var[c] + eps).sqrt();
+                    let bi = beta[c] - mean[c] * sc;
+                    for py in 0..2 {
+                        for px in 0..2 {
+                            let oc_k = c * 4 + py * 2 + px;
+                            s2d_w[((oc_k * ic + c) * 2 + py) * 2 + px] = sc;
+                            s2d_b[oc_k] = bi;
+                        }
+                    }
+                }
+                s2d_b_opt = Some(s2d_b);
+            } else {
+                for c in 0..ic {
+                    for py in 0..2 {
+                        for px in 0..2 {
+                            let oc_k = c * 4 + py * 2 + px;
+                            s2d_w[((oc_k * ic + c) * 2 + py) * 2 + px] = 1.0;
+                        }
                     }
                 }
             }
@@ -478,19 +491,8 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 }
             }
 
-            let s2d_w_id = g.add_const_f32("s2d_bn_w", vec![ic_new as i64, ic as i64, 2, 2], &s2d_w);
-            let s2d_b_id = g.add_const_f32("s2d_bn_b", vec![ic_new as i64], &s2d_b);
-            let w_new_id = g.add_const_f32(
-                "conv_s2d_w",
-                vec![oc as i64, ic_new as i64, kh_new as i64, kw_new as i64],
-                &w_new,
-            );
-
-            // Rewrite BN op in-place into 2x2 stride-2 SpaceToDepth+BN Conv.
-            let bn_op = g.op_mut(bn_id);
-            bn_op.op_type = "Conv".to_string();
-            bn_op.inputs = vec![src_vid, s2d_w_id, s2d_b_id];
-            bn_op.attrs = vec![
+            let s2d_w_id = g.add_const_f32("s2d_w", vec![ic_new as i64, ic as i64, 2, 2], &s2d_w);
+            let s2d_attrs = vec![
                 proto::AttributeProto {
                     name: Some("kernel_shape".to_string()),
                     ints: vec![2, 2],
@@ -510,16 +512,45 @@ impl OnnxPass for LargeKernelS2RewritePass {
                     ..Default::default()
                 },
             ];
-            // Update intermediate value shape [N, 4*IC, H/2, W/2].
-            let x_name = g.val(x_vid).name.clone();
-            g.values[x_vid.0].value_info = Some(crate::frontend::quantize::make_value_info(
-                x_name,
+            let mut s2d_inputs = vec![src_vid, s2d_w_id];
+            if let Some(s2d_b) = s2d_b_opt {
+                let s2d_b_id = g.add_const_f32("s2d_b", vec![ic_new as i64], &s2d_b);
+                s2d_inputs.push(s2d_b_id);
+            }
+            let w_new_id = g.add_const_f32(
+                "conv_s2d_w",
+                vec![oc as i64, ic_new as i64, kh_new as i64, kw_new as i64],
+                &w_new,
+            );
+
+            let (conv_oid, packed_vid) = if let Some(bn_id) = bn_oid {
+                // Rewrite leading BN op in-place into 2x2 stride-2 SpaceToDepth+BN Conv.
+                let bn_op = g.op_mut(bn_id);
+                bn_op.op_type = "Conv".to_string();
+                bn_op.inputs = s2d_inputs;
+                bn_op.attrs = s2d_attrs;
+                (oid, x_vid)
+            } else {
+                // Insert a new identity 2x2 stride-2 SpaceToDepth Conv immediately before `oid`.
+                let s2d_out_name = g.fresh_name("s2d_out");
+                let s2d_out = g.intern_value(&s2d_out_name);
+                let s2d_op_name = g.fresh_name("s2d_conv");
+                g.insert_op_before(oid, s2d_op_name, "Conv", s2d_inputs, vec![s2d_out], s2d_attrs);
+                // `oid` shifted right by 1 after insertion.
+                idx += 1;
+                (crate::ir::onnx::OpId(oid.0 + 1), s2d_out)
+            };
+
+            let p_name = g.val(packed_vid).name.clone();
+            g.values[packed_vid.0].value_info = Some(crate::frontend::quantize::make_value_info(
+                p_name,
                 &[in_sh[0] as usize, ic_new, h_half, w_half],
                 1,
             ));
 
-            // Rewrite Conv 7x7 s2 in-place into compact Conv (kh_new x kw_new, stride 1).
-            let conv_op = g.op_mut(oid);
+            // Rewrite Conv (kh x kw, stride 2) in-place into compact Conv (kh_new x kw_new, stride 1).
+            let conv_op = g.op_mut(conv_oid);
+            conv_op.inputs[0] = packed_vid;
             conv_op.inputs[1] = w_new_id;
             conv_op.attrs.retain(|a| {
                 !matches!(

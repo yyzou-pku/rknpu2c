@@ -566,6 +566,36 @@ impl OnnxGraph {
         self.ops[id.0].dead = true;
     }
 
+    /// Insert a new op immediately before `before_id` in topological order,
+    /// re-indexing op IDs and rebuilding use-def chains.
+    pub fn insert_op_before(
+        &mut self,
+        before_id: OpId,
+        name: impl Into<String>,
+        op_type: impl Into<String>,
+        inputs: Vec<ValueId>,
+        outputs: Vec<ValueId>,
+        attrs: Vec<proto::AttributeProto>,
+    ) -> OpId {
+        let pos = before_id.0.min(self.ops.len());
+        let op = OnnxOp {
+            id: OpId(pos),
+            name: name.into(),
+            op_type: op_type.into(),
+            domain: String::new(),
+            inputs,
+            outputs,
+            attrs,
+            dead: false,
+        };
+        self.ops.insert(pos, op);
+        for (i, o) in self.ops.iter_mut().enumerate() {
+            o.id = OpId(i);
+        }
+        self.rebuild_use_def();
+        OpId(pos)
+    }
+
     // -----------------------------------------------------------------------
     // Attribute helpers
     // -----------------------------------------------------------------------
