@@ -23,7 +23,7 @@ use anyhow::{anyhow, Result};
 
 pub use cleanup::CleanupPass;
 pub use const_fold::ConstantFoldPass;
-pub use conv_affine::{ConvAffineFoldPass, StandaloneBnLowerPass};
+pub use conv_affine::{ConvAffineFoldPass, LargeKernelS2RewritePass, StandaloneBnLowerPass};
 pub use elemwise::ElemwiseSimplifyPass;
 pub use fuse_ops::MacroOpFusePass;
 pub use layout::{LayoutSimplifyPass, TransposeMeshPass};
@@ -123,6 +123,11 @@ pub fn optimize_float_model(
     pm.add(TransposeMeshPass);
     pm.add(LayoutSimplifyPass);
     pm.run(&mut og);
+
+    // Rewrite narrow-input large-kernel stride-2 stems (e.g. ResNet BN + 7x7 s2) before lowering standalone BN.
+    if LargeKernelS2RewritePass.run(&mut og) {
+        og.rebuild_use_def();
+    }
 
     // Lower any remaining standalone BatchNormalization after Conv+BN folding has converged.
     if StandaloneBnLowerPass.run(&mut og) {

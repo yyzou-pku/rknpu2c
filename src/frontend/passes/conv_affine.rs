@@ -317,7 +317,242 @@ impl OnnxPass for ConvAffineFoldPass {
 
 
 // ---------------------------------------------------------------------------
-// Pass 5: StandaloneBnLowerPass (remaining standalone BN -> 1x1 DWConv)
+// Pass 5a: LargeKernelS2RewritePass
+//   Rewrites narrow-input (IC <= 4) stride-2 large-kernel Conv (kh, kw >= 5,
+//   e.g. ResNet 7x7 s2 stem) into an exact 2x2 stride-2 SpaceToDepth Conv
+//   (absorbing any single-use leading BatchNormalization) followed by a compact
+//   stride-1 Conv (4x4 s1, IC' = 4*IC <= 16) that increases MAC array utilization
+//   4x and cuts kernel taps from 49 to 16 with zero numerical approximation.
+// ---------------------------------------------------------------------------
+pub struct LargeKernelS2RewritePass;
+
+impl OnnxPass for LargeKernelS2RewritePass {
+    fn name(&self) -> &'static str {
+        "LargeKernelS2Rewrite"
+    }
+
+    fn run(&self, g: &mut OnnxGraph) -> bool {
+        let mut changed = false;
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "Conv" {
+                continue;
+            }
+            let ins = g.op(oid).inputs.clone();
+            if ins.len() < 2 {
+                continue;
+            }
+            if g.attr_i(oid, "group").unwrap_or(1) != 1 {
+                continue;
+            }
+            let strides = g.attr_ints(oid, "strides").unwrap_or_else(|| vec![1, 1]);
+            if strides != [2, 2] {
+                continue;
+            }
+            let dilations = g.attr_ints(oid, "dilations").unwrap_or_else(|| vec![1, 1]);
+            if dilations != [1, 1] {
+                continue;
+            }
+            if let Some(ap) = g.attr_s(oid, "auto_pad") {
+                if !ap.is_empty() && ap != "NOTSET" && ap != "EXPLICIT" {
+                    continue;
+                }
+            }
+            let Some((w_dims, w_vals)) = g.const_f32(ins[1]) else {
+                continue;
+            };
+            if w_dims.len() != 4 {
+                continue;
+            }
+            let (oc, ic, kh, kw) = (
+                w_dims[0] as usize,
+                w_dims[1] as usize,
+                w_dims[2] as usize,
+                w_dims[3] as usize,
+            );
+            if ic == 0 || ic > 4 || kh < 5 || kw < 5 {
+                continue;
+            }
+            let pads = g.attr_ints(oid, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
+            if pads.len() != 4 || pads.iter().any(|&p| p < 0) {
+                continue;
+            }
+            let (pt, pl, pb, pr) = (
+                pads[0] as usize,
+                pads[1] as usize,
+                pads[2] as usize,
+                pads[3] as usize,
+            );
+
+            // Require known even spatial input dimensions (via direct input or leading BN).
+            let x_vid = ins[0];
+            let bn_oid = g.val(x_vid).producer.filter(|&pid| {
+                !g.op(pid).dead
+                    && g.op(pid).op_type == "BatchNormalization"
+                    && g.single_user(x_vid) == Some(oid)
+                    && g.op(pid).inputs.len() >= 5
+                    && g.op(pid).inputs[1..5].iter().all(|&v| g.is_const(v))
+            });
+            let src_vid = bn_oid.map(|pid| g.op(pid).inputs[0]).unwrap_or(x_vid);
+            let Some(in_sh) = g.static_shape(src_vid) else {
+                continue;
+            };
+            if in_sh.len() != 4 || in_sh[1] as usize != ic || in_sh[2] % 2 != 0 || in_sh[3] % 2 != 0
+            {
+                continue;
+            }
+            let (in_h, in_w) = (in_sh[2] as usize, in_sh[3] as usize);
+            let oh = (in_h + pt + pb).checked_sub(kh).map(|v| v / 2 + 1);
+            let ow = (in_w + pl + pr).checked_sub(kw).map(|v| v / 2 + 1);
+            let (Some(oh), Some(ow)) = (oh, ow) else {
+                continue;
+            };
+
+            // Compute exact packed stride-1 kernel dimensions and pads.
+            let dy_min = (-(pt as i32)).div_euclid(2);
+            let dy_max = (kh as i32 - 1 - pt as i32).div_euclid(2);
+            let dx_min = (-(pl as i32)).div_euclid(2);
+            let dx_max = (kw as i32 - 1 - pl as i32).div_euclid(2);
+            let kh_new = (dy_max - dy_min + 1) as usize;
+            let kw_new = (dx_max - dx_min + 1) as usize;
+            let pt_new = (-dy_min) as usize;
+            let pl_new = (-dx_min) as usize;
+            let (h_half, w_half) = (in_h / 2, in_w / 2);
+            let Some(pb_new) = (oh + kh_new - 1).checked_sub(h_half + pt_new) else {
+                continue;
+            };
+            let Some(pr_new) = (ow + kw_new - 1).checked_sub(w_half + pl_new) else {
+                continue;
+            };
+
+            // Only rewrite when a leading single-use BN can be absorbed in-place so we add
+            // zero extra graph nodes (exact 2x2 s2 SpaceToDepth+BN -> compact 4x4 s1 Conv).
+            let Some(bn_id) = bn_oid else {
+                continue;
+            };
+            let bn_ins = g.op(bn_id).inputs.clone();
+            let (Some((_, gamma)), Some((_, beta)), Some((_, mean)), Some((_, var))) = (
+                g.const_f32(bn_ins[1]),
+                g.const_f32(bn_ins[2]),
+                g.const_f32(bn_ins[3]),
+                g.const_f32(bn_ins[4]),
+            ) else {
+                continue;
+            };
+            if gamma.len() != ic || beta.len() != ic || mean.len() != ic || var.len() != ic {
+                continue;
+            }
+            let eps = g.attr_f(bn_id, "epsilon").unwrap_or(1e-5);
+            let ic_new = ic * 4;
+            let mut s2d_w = vec![0.0f32; ic_new * ic * 2 * 2];
+            let mut s2d_b = vec![0.0f32; ic_new];
+            for c in 0..ic {
+                let sc = gamma[c] / (var[c] + eps).sqrt();
+                let bi = beta[c] - mean[c] * sc;
+                for py in 0..2 {
+                    for px in 0..2 {
+                        let oc_k = c * 4 + py * 2 + px;
+                        s2d_w[((oc_k * ic + c) * 2 + py) * 2 + px] = sc;
+                        s2d_b[oc_k] = bi;
+                    }
+                }
+            }
+
+            // Build exact packed weights W'[oc, ic*4 + py*2 + px, ky', kx'].
+            let mut w_new = vec![0.0f32; oc * ic_new * kh_new * kw_new];
+            for o in 0..oc {
+                for c in 0..ic {
+                    for ky in 0..kh {
+                        let dy = (ky as i32 - pt as i32).div_euclid(2);
+                        let py = (ky as i32 - pt as i32).rem_euclid(2) as usize;
+                        let ky_n = (dy - dy_min) as usize;
+                        for kx in 0..kw {
+                            let dx = (kx as i32 - pl as i32).div_euclid(2);
+                            let px = (kx as i32 - pl as i32).rem_euclid(2) as usize;
+                            let kx_n = (dx - dx_min) as usize;
+                            let ic_n = c * 4 + py * 2 + px;
+                            let src_i = ((o * ic + c) * kh + ky) * kw + kx;
+                            let dst_i = ((o * ic_new + ic_n) * kh_new + ky_n) * kw_new + kx_n;
+                            w_new[dst_i] = w_vals[src_i];
+                        }
+                    }
+                }
+            }
+
+            let s2d_w_id = g.add_const_f32("s2d_bn_w", vec![ic_new as i64, ic as i64, 2, 2], &s2d_w);
+            let s2d_b_id = g.add_const_f32("s2d_bn_b", vec![ic_new as i64], &s2d_b);
+            let w_new_id = g.add_const_f32(
+                "conv_s2d_w",
+                vec![oc as i64, ic_new as i64, kh_new as i64, kw_new as i64],
+                &w_new,
+            );
+
+            // Rewrite BN op in-place into 2x2 stride-2 SpaceToDepth+BN Conv.
+            let bn_op = g.op_mut(bn_id);
+            bn_op.op_type = "Conv".to_string();
+            bn_op.inputs = vec![src_vid, s2d_w_id, s2d_b_id];
+            bn_op.attrs = vec![
+                proto::AttributeProto {
+                    name: Some("kernel_shape".to_string()),
+                    ints: vec![2, 2],
+                    r#type: Some(7),
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("strides".to_string()),
+                    ints: vec![2, 2],
+                    r#type: Some(7),
+                    ..Default::default()
+                },
+                proto::AttributeProto {
+                    name: Some("pads".to_string()),
+                    ints: vec![0, 0, 0, 0],
+                    r#type: Some(7),
+                    ..Default::default()
+                },
+            ];
+            // Update intermediate value shape [N, 4*IC, H/2, W/2].
+            let x_name = g.val(x_vid).name.clone();
+            g.values[x_vid.0].value_info = Some(crate::frontend::quantize::make_value_info(
+                x_name,
+                &[in_sh[0] as usize, ic_new, h_half, w_half],
+                1,
+            ));
+
+            // Rewrite Conv 7x7 s2 in-place into compact Conv (kh_new x kw_new, stride 1).
+            let conv_op = g.op_mut(oid);
+            conv_op.inputs[1] = w_new_id;
+            conv_op.attrs.retain(|a| {
+                !matches!(
+                    a.name(),
+                    "kernel_shape" | "strides" | "pads" | "auto_pad"
+                )
+            });
+            conv_op.attrs.push(proto::AttributeProto {
+                name: Some("kernel_shape".to_string()),
+                ints: vec![kh_new as i64, kw_new as i64],
+                r#type: Some(7),
+                ..Default::default()
+            });
+            conv_op.attrs.push(proto::AttributeProto {
+                name: Some("strides".to_string()),
+                ints: vec![1, 1],
+                r#type: Some(7),
+                ..Default::default()
+            });
+            conv_op.attrs.push(proto::AttributeProto {
+                name: Some("pads".to_string()),
+                ints: vec![pt_new as i64, pl_new as i64, pb_new as i64, pr_new as i64],
+                r#type: Some(7),
+                ..Default::default()
+            });
+            changed = true;
+        }
+        changed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5b: StandaloneBnLowerPass (remaining standalone BN -> 1x1 DWConv)
 // ---------------------------------------------------------------------------
 pub struct StandaloneBnLowerPass;
 
