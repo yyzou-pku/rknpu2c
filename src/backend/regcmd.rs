@@ -1291,6 +1291,11 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     let wdma_burst = ((16 / scale) - 1) << 8;
     let bs_ow_cfg = 0x0002_0000 | (rep * 0x111);
     let dup_map_hi = if scale == 8 { 0x2u32 } else { 0x0u32 };
+    if task.num == 0 {
+        // Sync previous DPU task before programming Resize unpooling registers
+        // (0x4050 / 0x5044 / 0x5048) to prevent ping-pong prefetch race with Conv+SiLU.
+        cmd.pc_sync();
+    }
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
@@ -2932,7 +2937,7 @@ mod tests {
         assert_eq!(fnv1a_words(&w_sconcat), 0x61c613ba769f7c93, "SpatialConcat RegCmd drift");
         assert_eq!(fnv1a_words(&w_sslice), 0x03f2cfc99055df22, "SpatialSlice RegCmd drift");
         assert_eq!(fnv1a_words(&w_atrans), 0x0a654d6724460e1d, "AtomTranspose RegCmd drift");
-        assert_eq!(fnv1a_words(&w_resize), 0xa4fc63bcf53b94b5, "Resize RegCmd drift");
+        assert_eq!(fnv1a_words(&w_resize), 0xdd7bb349f16c914d, "Resize RegCmd drift");
         assert_eq!(fnv1a_words(&w_conv_add_lut), 0x7957f940cf4caf8d, "Conv+Add+LUT RegCmd drift");
         assert_eq!(fnv1a_words(&w_fc_rgb), 0xaa48d6362fbd7876, "FC_3X3_RGB RegCmd drift");
     }
