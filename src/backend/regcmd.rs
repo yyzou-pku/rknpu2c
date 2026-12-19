@@ -2,6 +2,7 @@
 //! RV1126B (RKNPU F3) 64-bit RegCmd hardware command stream emitter.
 
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
+use crate::backend::compress::DcompMeta;
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
 use crate::ir::engine::{EwBroadcast, LutSpec};
 use crate::ir::graph::ActKind;
@@ -60,6 +61,7 @@ pub struct RegCmdAddrs {
     pub output_addr: u32,
     pub weight_addr: u32,
     pub bias_addr: u32,
+    pub dcomp: Option<DcompMeta>,
 }
 
 #[derive(Clone, Copy)]
@@ -1446,6 +1448,15 @@ fn emit_conv_normal(
     let output_addr = addrs.output_addr + task.output_offset;
     let weight_addr = addrs.weight_addr;
     let bias_addr = addrs.bias_addr;
+    let dcomp_for = |reuse_wt: bool| -> (u32, u32, u32, u32) {
+        if reuse_wt {
+            (0, 0, 0, 0)
+        } else if let Some(d) = addrs.dcomp {
+            (d.ctrl, d.regnum, d.amount0, d.amount1)
+        } else {
+            (0, 0, 0, 0)
+        }
+    };
 
     let conv_scale = (io.input_scale * conv.weights_scale) / io.output_scale;
     let (cvt_scale, shift) = quantize_conv_scale(conv_scale);
@@ -1517,11 +1528,12 @@ fn emit_conv_normal(
         cmd.cna().dma_con2_raw(surf_atoms);
         cmd.cna().dma_surf_stride_ext_raw(surf_atoms);
         cmd.cna().dma_con_ext_raw(0);
-        cmd.cna().dcomp_ctrl_raw(0);
-        cmd.cna().dcomp_regnum_raw(0);
+        let (dc, dr, da0, da1) = dcomp_for(false);
+        cmd.cna().dcomp_ctrl_raw(dc);
+        cmd.cna().dcomp_regnum_raw(dr);
         cmd.cna().dcomp_addr_raw(weight_addr);
-        cmd.cna().dcomp_amount0_raw(0);
-        cmd.cna().dcomp_amount1_raw(0);
+        cmd.cna().dcomp_amount0_raw(da0);
+        cmd.cna().dcomp_amount1_raw(da1);
         cmd.cna().feat_size_ext_raw(((in_units - 1) << 16) | (in_units - 1));
 
         cmd
@@ -1677,11 +1689,12 @@ fn emit_conv_normal(
         cmd.cna().dma_con2_raw(inw * full_inh);
         cmd.cna().dma_surf_stride_ext_raw((inw * stg_irows + 3) & !3);
         cmd.cna().dma_con_ext_raw(0);
-        cmd.cna().dcomp_ctrl_raw(0);
-        cmd.cna().dcomp_regnum_raw(0);
+        let (dc, dr, da0, da1) = dcomp_for(can_reuse_wt);
+        cmd.cna().dcomp_ctrl_raw(dc);
+        cmd.cna().dcomp_regnum_raw(dr);
         cmd.cna().dcomp_addr_raw(weight_addr);
-        cmd.cna().dcomp_amount0_raw(0);
-        cmd.cna().dcomp_amount1_raw(0);
+        cmd.cna().dcomp_amount0_raw(da0);
+        cmd.cna().dcomp_amount1_raw(da1);
         cmd.cna().feat_size_ext_raw(((inw - 1) << 16) | (full_inh - 1));
 
         cmd
@@ -1866,11 +1879,12 @@ fn emit_conv_normal(
             cmd.cna().dma_con2_raw(fc_surf_atoms);
             cmd.cna().dma_surf_stride_ext_raw(fc_surf_atoms);
             cmd.cna().dma_con_ext_raw(0);
-            cmd.cna().dcomp_ctrl_raw(0);
-            cmd.cna().dcomp_regnum_raw(0);
+            let (dc, dr, da0, da1) = dcomp_for(can_reuse_wt);
+            cmd.cna().dcomp_ctrl_raw(dc);
+            cmd.cna().dcomp_regnum_raw(dr);
             cmd.cna().dcomp_addr_raw(weight_addr);
-            cmd.cna().dcomp_amount0_raw(0);
-            cmd.cna().dcomp_amount1_raw(0);
+            cmd.cna().dcomp_amount0_raw(da0);
+            cmd.cna().dcomp_amount1_raw(da1);
             cmd.cna().feat_size_ext_raw((((inw / 16) - 1) << 16) | ((inw / 16) - 1));
         } else if fc_3x3 {
             // Tight 3-channel RGB 3x3 stride-2 first-conv hardware mode on RV1126B F3.
@@ -1945,11 +1959,12 @@ fn emit_conv_normal(
             cmd.cna().dma_con2_raw(fc_surf_atoms);
             cmd.cna().dma_surf_stride_ext_raw(fc_surf_atoms);
             cmd.cna().dma_con_ext_raw(0);
-            cmd.cna().dcomp_ctrl_raw(0);
-            cmd.cna().dcomp_regnum_raw(0);
+            let (dc, dr, da0, da1) = dcomp_for(can_reuse_wt);
+            cmd.cna().dcomp_ctrl_raw(dc);
+            cmd.cna().dcomp_regnum_raw(dr);
             cmd.cna().dcomp_addr_raw(weight_addr);
-            cmd.cna().dcomp_amount0_raw(0);
-            cmd.cna().dcomp_amount1_raw(0);
+            cmd.cna().dcomp_amount0_raw(da0);
+            cmd.cna().dcomp_amount1_raw(da1);
             cmd.cna().feat_size_ext_raw(((inw / 16) << 16) | ((inw / 16) - 1));
         } else {
             let oc_pad = align_up(oc as usize, 2) as u32;
@@ -2064,11 +2079,11 @@ fn emit_conv_normal(
                 .dma_con2_raw(inw * full_inh)
                 .dma_surf_stride_ext_raw((inw * stg_irows + 3) & !3)
                 .dma_con_ext_raw(0)
-                .dcomp_ctrl_raw(0)
-                .dcomp_regnum_raw(0)
+                .dcomp_ctrl_raw(dcomp_for(can_reuse_wt).0)
+                .dcomp_regnum_raw(dcomp_for(can_reuse_wt).1)
                 .dcomp_addr_raw(weight_addr)
-                .dcomp_amount0_raw(0)
-                .dcomp_amount1_raw(0)
+                .dcomp_amount0_raw(dcomp_for(can_reuse_wt).2)
+                .dcomp_amount1_raw(dcomp_for(can_reuse_wt).3)
                 .feat_size_ext(|w| w.in_width_m1(inw - 1).in_height_m1(full_inh - 1));
         }
 
@@ -2580,6 +2595,7 @@ mod tests {
             output_addr: 0x0030_0000,
             weight_addr: 0x0040_0000,
             bias_addr: 0x0050_0000,
+            dcomp: None,
         };
         let ctx = EmitCtx { luts: &[], fp16_io: false, is_last_op: false };
         let base_task = SplitTask {

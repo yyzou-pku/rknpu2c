@@ -28,6 +28,7 @@ use crate::transformation::passes::nbuf_wrb::NbufWrbPass;
 use crate::transformation::passes::nd_to_4d::NdTo4dPass;
 use crate::transformation::passes::pack_coefs::PackCoefsPass;
 use crate::transformation::passes::task_split::TaskSplitPass;
+use crate::transformation::passes::weight_compress::WeightCompressPass;
 use crate::transformation::passes::{EnginePassManager, GraphPassManager, SchedulePassManager};
 use crate::target::TargetSpec;
 
@@ -39,10 +40,13 @@ pub fn compile_graph_to_rknn(
     fp16_io: bool,
     dump_ir: bool,
 ) -> Result<()> {
-    compile_graph_to_rknn_mixed(graph, target, out_rknn, fp16_io, dump_ir, &[], false, 0.25)
+    compile_graph_to_rknn_mixed(
+        graph, target, out_rknn, fp16_io, dump_ir, &[], false, 0.25, false,
+    )
 }
 
-/// Run the full 3-tier pass pipeline with optional FP16 mixed-precision layer promotion.
+/// Run the full 3-tier pass pipeline with optional FP16 mixed-precision layer promotion
+/// and optional lossless hardware weight compression.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_graph_to_rknn_mixed(
     graph: &mut Graph,
@@ -53,6 +57,7 @@ pub fn compile_graph_to_rknn_mixed(
     fp16_layers: &[String],
     auto_hybrid: bool,
     hybrid_ratio: f32,
+    compress_weight: bool,
 ) -> Result<()> {
     // Level 1: Graph IR passes
     let mut gpm = GraphPassManager::new();
@@ -84,6 +89,9 @@ pub fn compile_graph_to_rknn_mixed(
     spm.add(BufferAliasPass { fp16_io });
     spm.add(TaskSplitPass);
     spm.add(NbufWrbPass);
+    if compress_weight {
+        spm.add(WeightCompressPass);
+    }
     spm.add(ArenaLayoutPass { fp16_io });
     spm.run(&mut sched, target, dump_ir)?;
 

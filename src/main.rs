@@ -95,6 +95,10 @@ struct Cli {
     /// Fraction of eligible layers promoted by `--auto-hybrid` (default: 0.25)
     #[arg(long, default_value_t = 0.25)]
     hybrid_ratio: f32,
+
+    /// Enable lossless RV1126B hardware weight compression (CNA DCOMP)
+    #[arg(long)]
+    compress_weight: bool,
 }
 
 fn parse_norm3(s: &str, flag: &str) -> Result<[f32; 3]> {
@@ -174,6 +178,7 @@ fn main() -> Result<()> {
         &fp16_layers,
         cli.auto_hybrid,
         cli.hybrid_ratio,
+        cli.compress_weight,
     )?;
     Ok(())
 }

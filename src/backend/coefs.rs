@@ -121,7 +121,7 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     if p.depthwise {
         let channels = align_up(p.in_ch, FEATURE_ATOMIC_SIZE);
         let npos = p.kw * p.kh;
-        let weights_size = align_up(p.in_ch, WEIGHT_ATOMIC_SIZE) * 2 * npos;
+        let weights_size = channels * 2 * npos;
         let mut out = vec![0u8; weights_size];
         let pad: u8 = if p.wt_signed { 0 } else { (p.wt_zp as u8).wrapping_sub(0x80) };
         let zplane: u8 = if p.wt_signed { 0 } else { (-(pad as i8)) as u8 };
@@ -242,7 +242,7 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     // 5. Generic standard conv (k > 1, ic > 4)
     let ic_aligned = align_up(p.in_ch, FEATURE_ATOMIC_SIZE);
     let oc_aligned = align_up(p.out_ch, 2);
-    let weights_size = p.kw * p.kh * align_up(p.out_ch, WEIGHT_ATOMIC_SIZE) * align_up(p.in_ch, WEIGHT_ATOMIC_SIZE) * 2;
+    let weights_size = p.kw * p.kh * oc_aligned * ic_aligned;
     let mut out = vec![0u8; weights_size];
     let ic_groups = WEIGHT_ATOMIC_SIZE;
     let ic1_cnt = ic_aligned.div_ceil(ic_groups);
@@ -280,6 +280,7 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
             }
         }
     }
+    out.truncate(n);
     out
 }
 
@@ -419,8 +420,6 @@ pub fn pack_weights_f3_fp16(
                 }
             }
         }
-        let padded = align_up(out.len(), 64);
-        out.resize(padded, 0);
         return out;
     }
 
@@ -453,8 +452,6 @@ pub fn pack_weights_f3_fp16(
             }
         }
     }
-    let padded = align_up(out.len(), 64);
-    out.resize(padded, 0);
     out
 }
 

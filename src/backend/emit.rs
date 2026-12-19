@@ -232,6 +232,7 @@ pub fn emit_rknn_v1004(
                 output_addr: prog.tensor_addr(cur_op.io.output_index),
                 weight_addr,
                 bias_addr: cur_op.packed.bias_arena_off,
+                dcomp: cur_op.packed.dcomp,
             };
             let task_addrs = if let ScheduledOpKind::Concat(c) = &cur_op.kind {
                 RegCmdAddrs {
@@ -279,6 +280,7 @@ pub fn emit_rknn_v1004(
                     output_addr: prog.tensor_addr(mp_op.io.output_index),
                     weight_addr: 0,
                     bias_addr: 0,
+                    dcomp: None,
                 };
                 let mp_ctx = EmitCtx {
                     luts: &prog.eng.luts,

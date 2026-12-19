@@ -3,6 +3,7 @@
 //! split CBUF tasks, and 4-arena DDR layout built 1-to-1 from `EngineGraph`.
 
 use crate::backend::coefs::align_up;
+use crate::backend::compress::DcompMeta;
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
 use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EwBroadcast, EwOpKind, LutId, SurfaceLayout};
 use crate::ir::graph::{ActKind, DType, Graph, QuantParam};
@@ -244,6 +245,7 @@ pub struct PackedBufs {
     pub biases: Option<Vec<u8>>,
     pub weight_arena_off: u32,
     pub bias_arena_off: u32,
+    pub dcomp: Option<DcompMeta>,
 }
 
 pub struct ScheduledOp {

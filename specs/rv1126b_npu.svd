@@ -4056,7 +4056,7 @@
         </register>
         <register>
           <name>SRC_BASE_ADDR</name>
-          <description>DPU_RDMA MRDMA feature base address</description>
+          <description>DPU_RDMA MRDMA feature base address. On RV1126B, 1x1 INT8 bypass copies with an aligned task base selected the same 16-byte input block for all values of address bits [3:0]. Other modes are unverified.</description>
           <addressOffset>0x0018</addressOffset>
           <size>32</size>
           <resetValue>0x00000000</resetValue>

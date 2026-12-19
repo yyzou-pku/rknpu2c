@@ -16,6 +16,7 @@ pub mod nd_to_4d;
 pub mod pack_coefs;
 pub mod pattern;
 pub mod task_split;
+pub mod weight_compress;
 
 use crate::ir::engine::EngineGraph;
 use crate::ir::graph::Graph;

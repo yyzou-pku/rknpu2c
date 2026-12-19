@@ -29,6 +29,7 @@ impl SchedulePass for ArenaLayoutPass {
             output_addr: 0,
             weight_addr: 0,
             bias_addr: 0,
+            dcomp: None,
         };
         for ((op_i, task_k), coissue) in prog.emit_task_schedule() {
             let op = &prog.ops[op_i];
