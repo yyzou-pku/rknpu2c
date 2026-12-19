@@ -1837,7 +1837,7 @@ fn emit_conv_normal(
         if let Some(spec) = lut_spec {
             let y_max = spec.y_max();
             let (fmul, tot_sh) = quantize_ratio_f64(y_max / 32767.0, 40);
-            let fp_sh = tot_sh.min(14);
+            let fp_sh = tot_sh.min(25);
             let int_sh = tot_sh - fp_sh;
             cmd.dpu().out_cvt_offset_raw(1);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
