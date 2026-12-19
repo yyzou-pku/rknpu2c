@@ -591,12 +591,13 @@ mod tests {
             oc: usize,
             kh: usize,
             kw: usize,
-            s: usize,
+            sy: usize,
+            sx: usize,
             pads: [usize; 4],
         ) -> (Vec<f32>, usize, usize) {
             let [pt, pl, pb, pr] = pads;
-            let oh = (ih + pt + pb - kh) / s + 1;
-            let ow = (iw + pl + pr - kw) / s + 1;
+            let oh = (ih + pt + pb - kh) / sy + 1;
+            let ow = (iw + pl + pr - kw) / sx + 1;
             let mut out = vec![0.0f32; oc * oh * ow];
             for o in 0..oc {
                 for oy in 0..oh {
@@ -604,12 +605,12 @@ mod tests {
                         let mut acc = 0.0f32;
                         for c in 0..ic {
                             for ky in 0..kh {
-                                let iy = (oy * s + ky) as isize - pt as isize;
+                                let iy = (oy * sy + ky) as isize - pt as isize;
                                 if iy < 0 || iy >= ih as isize {
                                     continue;
                                 }
                                 for kx in 0..kw {
-                                    let ix = (ox * s + kx) as isize - pl as isize;
+                                    let ix = (ox * sx + kx) as isize - pl as isize;
                                     if ix < 0 || ix >= iw as isize {
                                         continue;
                                     }
@@ -625,69 +626,73 @@ mod tests {
             (out, oh, ow)
         }
 
-        // Raw standalone 7x7 stride-2 Conv (no leading BN), IC=3, OC=4, H=W=16, pads=[3,3,3,3]
-        let (ic, oc, ih, iw, kh, kw) = (3usize, 4usize, 16usize, 16usize, 7usize, 7usize);
-        let x: Vec<f32> = (0..ic * ih * iw).map(|i| ((i as f32) * 0.13).sin()).collect();
-        let w: Vec<f32> = (0..oc * ic * kh * kw)
-            .map(|i| ((i as f32) * 0.37).cos() * 0.5)
-            .collect();
-        let (ref_out, oh, ow) = run_conv2d(&x, ic, ih, iw, &w, oc, kh, kw, 2, [3, 3, 3, 3]);
-
-        let mut gp = proto::GraphProto {
-            name: Some("s2d_raw_test".into()),
-            ..Default::default()
-        };
-        gp.input.push(crate::frontend::quantize::make_value_info("x".into(), &[1, ic, ih, iw], 1));
-        gp.output.push(crate::frontend::quantize::make_value_info("y".into(), &[1, oc, oh, ow], 1));
-        let mut w_raw = Vec::with_capacity(w.len() * 4);
-        for &v in &w {
-            w_raw.extend_from_slice(&v.to_le_bytes());
-        }
-        gp.initializer.push(proto::TensorProto {
-            name: Some("w".into()),
-            dims: vec![oc as i64, ic as i64, kh as i64, kw as i64],
-            data_type: Some(1),
-            raw_data: Some(w_raw),
-            ..Default::default()
-        });
-        gp.node.push(proto::NodeProto {
-            op_type: Some("Conv".into()),
-            input: vec!["x".into(), "w".into()],
-            output: vec!["y".into()],
-            attribute: vec![
-                proto::AttributeProto { name: Some("kernel_shape".into()), r#type: Some(7), ints: vec![7, 7], ..Default::default() },
-                proto::AttributeProto { name: Some("strides".into()), r#type: Some(7), ints: vec![2, 2], ..Default::default() },
-                proto::AttributeProto { name: Some("pads".into()), r#type: Some(7), ints: vec![3, 3, 3, 3], ..Default::default() },
-            ],
-            ..Default::default()
-        });
-
-        let mut model = proto::ModelProto { graph: Some(gp), ..Default::default() };
-        optimize_float_model(&mut model, None).unwrap();
-        let g = model.graph.unwrap();
-        assert_eq!(g.node.len(), 2, "expected 2x2 s2 SpaceToDepth Conv + 4x4 s1 Conv");
-
-        let init_map: std::collections::HashMap<&str, &proto::TensorProto> =
-            g.initializer.iter().map(|t| (t.name(), t)).collect();
-        let read_w = |name: &str| -> (Vec<usize>, Vec<f32>) {
-            let t = init_map[name];
-            let dims = t.dims.iter().map(|&d| d as usize).collect();
-            let vals = t.raw_data.as_ref().unwrap().chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        // Verify exact equivalence for 2x2 (7x7 s2), asymmetric 1x2 (1x7 s1x2), and 3x3 (7x7 s3).
+        let cases = [
+            (3usize, 4usize, 16usize, 16usize, 7usize, 7usize, 2usize, 2usize, [3usize, 3, 3, 3]),
+            (4usize, 6usize, 8usize, 16usize, 1usize, 7usize, 1usize, 2usize, [0usize, 3, 0, 3]),
+            (2usize, 4usize, 18usize, 18usize, 7usize, 7usize, 3usize, 3usize, [2usize, 2, 2, 2]),
+        ];
+        for (ic, oc, ih, iw, kh, kw, sy, sx, pads) in cases {
+            let x: Vec<f32> = (0..ic * ih * iw).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let w: Vec<f32> = (0..oc * ic * kh * kw)
+                .map(|i| ((i as f32) * 0.37).cos() * 0.5)
                 .collect();
-            (dims, vals)
-        };
-        let (d0, w0) = read_w(&g.node[0].input[1]);
-        let (d1, w1) = read_w(&g.node[1].input[1]);
-        assert_eq!(d0, vec![12, 3, 2, 2]);
-        assert_eq!(d1, vec![4, 12, 4, 4]);
-        let p1: Vec<usize> = g.node[1].attribute.iter().find(|a| a.name() == "pads").unwrap().ints.iter().map(|&v| v as usize).collect();
-        assert_eq!(p1, vec![2, 2, 1, 1]);
+            let (ref_out, oh, ow) = run_conv2d(&x, ic, ih, iw, &w, oc, kh, kw, sy, sx, pads);
 
-        let (mid, mh, mw) = run_conv2d(&x, ic, ih, iw, &w0, d0[0], 2, 2, 2, [0, 0, 0, 0]);
-        let (got, goh, gow) = run_conv2d(&mid, d0[0], mh, mw, &w1, oc, 4, 4, 1, [p1[0], p1[1], p1[2], p1[3]]);
-        assert_eq!((goh, gow), (oh, ow));
-        let max_err = ref_out.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_err < 1e-5, "SpaceToDepth rewrite max_err={max_err}");
+            let mut gp = proto::GraphProto {
+                name: Some("s2d_raw_test".into()),
+                ..Default::default()
+            };
+            gp.input.push(crate::frontend::quantize::make_value_info("x".into(), &[1, ic, ih, iw], 1));
+            gp.output.push(crate::frontend::quantize::make_value_info("y".into(), &[1, oc, oh, ow], 1));
+            let mut w_raw = Vec::with_capacity(w.len() * 4);
+            for &v in &w {
+                w_raw.extend_from_slice(&v.to_le_bytes());
+            }
+            gp.initializer.push(proto::TensorProto {
+                name: Some("w".into()),
+                dims: vec![oc as i64, ic as i64, kh as i64, kw as i64],
+                data_type: Some(1),
+                raw_data: Some(w_raw),
+                ..Default::default()
+            });
+            gp.node.push(proto::NodeProto {
+                op_type: Some("Conv".into()),
+                input: vec!["x".into(), "w".into()],
+                output: vec!["y".into()],
+                attribute: vec![
+                    proto::AttributeProto { name: Some("kernel_shape".into()), r#type: Some(7), ints: vec![kh as i64, kw as i64], ..Default::default() },
+                    proto::AttributeProto { name: Some("strides".into()), r#type: Some(7), ints: vec![sy as i64, sx as i64], ..Default::default() },
+                    proto::AttributeProto { name: Some("pads".into()), r#type: Some(7), ints: pads.iter().map(|&p| p as i64).collect(), ..Default::default() },
+                ],
+                ..Default::default()
+            });
+
+            let mut model = proto::ModelProto { graph: Some(gp), ..Default::default() };
+            optimize_float_model(&mut model, None).unwrap();
+            let g = model.graph.unwrap();
+            assert_eq!(g.node.len(), 2, "expected SpaceToDepth({sy}x{sx}) + compact Conv");
+
+            let init_map: std::collections::HashMap<&str, &proto::TensorProto> =
+                g.initializer.iter().map(|t| (t.name(), t)).collect();
+            let read_w = |name: &str| -> (Vec<usize>, Vec<f32>) {
+                let t = init_map[name];
+                let dims = t.dims.iter().map(|&d| d as usize).collect();
+                let vals = t.raw_data.as_ref().unwrap().chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                (dims, vals)
+            };
+            let (d0, w0) = read_w(&g.node[0].input[1]);
+            let (d1, w1) = read_w(&g.node[1].input[1]);
+            assert_eq!(d0, vec![ic * sy * sx, ic, sy, sx]);
+            let p1: Vec<usize> = g.node[1].attribute.iter().find(|a| a.name() == "pads").unwrap().ints.iter().map(|&v| v as usize).collect();
+
+            let (mid, mh, mw) = run_conv2d(&x, ic, ih, iw, &w0, d0[0], sy, sx, sy, sx, [0, 0, 0, 0]);
+            let (got, goh, gow) = run_conv2d(&mid, d0[0], mh, mw, &w1, oc, d1[2], d1[3], 1, 1, [p1[0], p1[1], p1[2], p1[3]]);
+            assert_eq!((goh, gow), (oh, ow));
+            let max_err = ref_out.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-5, "SpaceToDepth({sy}x{sx}) rewrite max_err={max_err}");
+        }
     }
 }

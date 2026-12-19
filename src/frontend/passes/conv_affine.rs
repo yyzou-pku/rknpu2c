@@ -318,13 +318,14 @@ impl OnnxPass for ConvAffineFoldPass {
 
 // ---------------------------------------------------------------------------
 // Pass 5a: LargeKernelS2RewritePass
-//   Rewrites narrow-input (IC <= 8) stride-2 large-kernel Conv (kh >= 5 or
-//   kw >= 5, e.g. ResNet/DenseNet/Inception 5x5 or 7x7 stride-2 stems) into
-//   an exact 2x2 stride-2 SpaceToDepth Conv (absorbing any single-use leading
-//   BatchNormalization, or emitting an identity 2x2 s2 Conv when standalone)
-//   followed by a compact stride-1 Conv (IC' = 4*IC <= 32, kh' = ceil(kh/2),
-//   kw' = ceil(kw/2)), increasing MAC utilization 4x and cutting kernel taps
-//   ~3x with zero numerical approximation.
+//   Rewrites narrow-input strided overlapping Conv (group=1, dilation=1,
+//   1 <= sy, sx <= 4, sy*sx >= 2, kh > sy || kw > sx, ic*sy*sx <= 32,
+//   even H % sy == 0 && W % sx == 0) into an exact (sy x sx) stride-(sy, sx)
+//   SpaceToDepth Conv (absorbing any single-use leading BatchNormalization, or
+//   emitting an identity SpaceToDepth Conv when standalone) followed by a
+//   compact stride-1 Conv (IC' = IC*sy*sx <= 32, kh' = ceil(kh/sy),
+//   kw' = ceil(kw/sx)). Skips IC=3 3x3 s2 and 4x4 s4 when standalone so
+//   RV1126B hardware FirstConvRgbF3 / FirstConvF3 still trigger.
 // ---------------------------------------------------------------------------
 pub struct LargeKernelS2RewritePass;
 
@@ -350,7 +351,11 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 continue;
             }
             let strides = g.attr_ints(oid, "strides").unwrap_or_else(|| vec![1, 1]);
-            if strides != [2, 2] {
+            if strides.len() != 2 {
+                continue;
+            }
+            let (sy, sx) = (strides[0] as usize, strides[1] as usize);
+            if sy == 0 || sx == 0 || sy > 4 || sx > 4 || sy * sx < 2 {
                 continue;
             }
             let dilations = g.attr_ints(oid, "dilations").unwrap_or_else(|| vec![1, 1]);
@@ -374,7 +379,8 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 w_dims[2] as usize,
                 w_dims[3] as usize,
             );
-            if ic == 0 || ic > 8 || (kh < 5 && kw < 5) {
+            let ic_new = ic.saturating_mul(sy * sx);
+            if ic == 0 || ic_new > 32 || (kh <= sy && kw <= sx) {
                 continue;
             }
             let pads = g.attr_ints(oid, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
@@ -388,7 +394,7 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 pads[3] as usize,
             );
 
-            // Require known even spatial input dimensions (via direct input or leading BN).
+            // Require known spatial input dimensions divisible by (sy, sx).
             let x_vid = ins[0];
             let bn_oid = g.val(x_vid).producer.filter(|&pid| {
                 !g.op(pid).dead
@@ -397,40 +403,57 @@ impl OnnxPass for LargeKernelS2RewritePass {
                     && g.op(pid).inputs.len() >= 5
                     && g.op(pid).inputs[1..5].iter().all(|&v| g.is_const(v))
             });
+            // Preserve dedicated RV1126B hardware FirstConv fast-paths when no leading BN exists.
+            if bn_oid.is_none()
+                && ic == 3
+                && ((kh == 3 && kw == 3 && sy == 2 && sx == 2)
+                    || (kh == 4 && kw == 4 && sy == 4 && sx == 4))
+            {
+                continue;
+            }
+            // Only rewrite when kernel taps shrink meaningfully (large kernel >= 5 on some axis,
+            // or ultra-narrow IC <= 2 where NC1HWC2 wastes >= 87.5% of MAC lanes).
+            if kh < 5 && kw < 5 && ic > 2 {
+                continue;
+            }
+
             let src_vid = bn_oid.map(|pid| g.op(pid).inputs[0]).unwrap_or(x_vid);
             let Some(in_sh) = g.static_shape(src_vid) else {
                 continue;
             };
-            if in_sh.len() != 4 || in_sh[1] as usize != ic || in_sh[2] % 2 != 0 || in_sh[3] % 2 != 0
+            if in_sh.len() != 4
+                || in_sh[1] as usize != ic
+                || (in_sh[2] as usize) % sy != 0
+                || (in_sh[3] as usize) % sx != 0
             {
                 continue;
             }
             let (in_h, in_w) = (in_sh[2] as usize, in_sh[3] as usize);
-            let oh = (in_h + pt + pb).checked_sub(kh).map(|v| v / 2 + 1);
-            let ow = (in_w + pl + pr).checked_sub(kw).map(|v| v / 2 + 1);
+            let oh = (in_h + pt + pb).checked_sub(kh).map(|v| v / sy + 1);
+            let ow = (in_w + pl + pr).checked_sub(kw).map(|v| v / sx + 1);
             let (Some(oh), Some(ow)) = (oh, ow) else {
                 continue;
             };
 
             // Compute exact packed stride-1 kernel dimensions and pads.
-            let dy_min = (-(pt as i32)).div_euclid(2);
-            let dy_max = (kh as i32 - 1 - pt as i32).div_euclid(2);
-            let dx_min = (-(pl as i32)).div_euclid(2);
-            let dx_max = (kw as i32 - 1 - pl as i32).div_euclid(2);
+            let (sy_i, sx_i) = (sy as i32, sx as i32);
+            let dy_min = (-(pt as i32)).div_euclid(sy_i);
+            let dy_max = (kh as i32 - 1 - pt as i32).div_euclid(sy_i);
+            let dx_min = (-(pl as i32)).div_euclid(sx_i);
+            let dx_max = (kw as i32 - 1 - pl as i32).div_euclid(sx_i);
             let kh_new = (dy_max - dy_min + 1) as usize;
             let kw_new = (dx_max - dx_min + 1) as usize;
             let pt_new = (-dy_min) as usize;
             let pl_new = (-dx_min) as usize;
-            let (h_half, w_half) = (in_h / 2, in_w / 2);
-            let Some(pb_new) = (oh + kh_new - 1).checked_sub(h_half + pt_new) else {
+            let (h_packed, w_packed) = (in_h / sy, in_w / sx);
+            let Some(pb_new) = (oh + kh_new - 1).checked_sub(h_packed + pt_new) else {
                 continue;
             };
-            let Some(pr_new) = (ow + kw_new - 1).checked_sub(w_half + pl_new) else {
+            let Some(pr_new) = (ow + kw_new - 1).checked_sub(w_packed + pl_new) else {
                 continue;
             };
 
-            let ic_new = ic * 4;
-            let mut s2d_w = vec![0.0f32; ic_new * ic * 2 * 2];
+            let mut s2d_w = vec![0.0f32; ic_new * ic * sy * sx];
             let mut s2d_b_opt: Option<Vec<f32>> = None;
             if let Some(bn_id) = bn_oid {
                 let bn_ins = g.op(bn_id).inputs.clone();
@@ -450,10 +473,10 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 for c in 0..ic {
                     let sc = gamma[c] / (var[c] + eps).sqrt();
                     let bi = beta[c] - mean[c] * sc;
-                    for py in 0..2 {
-                        for px in 0..2 {
-                            let oc_k = c * 4 + py * 2 + px;
-                            s2d_w[((oc_k * ic + c) * 2 + py) * 2 + px] = sc;
+                    for py in 0..sy {
+                        for px in 0..sx {
+                            let oc_k = (c * sy + py) * sx + px;
+                            s2d_w[((oc_k * ic + c) * sy + py) * sx + px] = sc;
                             s2d_b[oc_k] = bi;
                         }
                     }
@@ -461,28 +484,28 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 s2d_b_opt = Some(s2d_b);
             } else {
                 for c in 0..ic {
-                    for py in 0..2 {
-                        for px in 0..2 {
-                            let oc_k = c * 4 + py * 2 + px;
-                            s2d_w[((oc_k * ic + c) * 2 + py) * 2 + px] = 1.0;
+                    for py in 0..sy {
+                        for px in 0..sx {
+                            let oc_k = (c * sy + py) * sx + px;
+                            s2d_w[((oc_k * ic + c) * sy + py) * sx + px] = 1.0;
                         }
                     }
                 }
             }
 
-            // Build exact packed weights W'[oc, ic*4 + py*2 + px, ky', kx'].
+            // Build exact packed weights W'[oc, (ic*sy + py)*sx + px, ky', kx'].
             let mut w_new = vec![0.0f32; oc * ic_new * kh_new * kw_new];
             for o in 0..oc {
                 for c in 0..ic {
                     for ky in 0..kh {
-                        let dy = (ky as i32 - pt as i32).div_euclid(2);
-                        let py = (ky as i32 - pt as i32).rem_euclid(2) as usize;
+                        let dy = (ky as i32 - pt as i32).div_euclid(sy_i);
+                        let py = (ky as i32 - pt as i32).rem_euclid(sy_i) as usize;
                         let ky_n = (dy - dy_min) as usize;
                         for kx in 0..kw {
-                            let dx = (kx as i32 - pl as i32).div_euclid(2);
-                            let px = (kx as i32 - pl as i32).rem_euclid(2) as usize;
+                            let dx = (kx as i32 - pl as i32).div_euclid(sx_i);
+                            let px = (kx as i32 - pl as i32).rem_euclid(sx_i) as usize;
                             let kx_n = (dx - dx_min) as usize;
-                            let ic_n = c * 4 + py * 2 + px;
+                            let ic_n = (c * sy + py) * sx + px;
                             let src_i = ((o * ic + c) * kh + ky) * kw + kx;
                             let dst_i = ((o * ic_new + ic_n) * kh_new + ky_n) * kw_new + kx_n;
                             w_new[dst_i] = w_vals[src_i];
@@ -491,17 +514,18 @@ impl OnnxPass for LargeKernelS2RewritePass {
                 }
             }
 
-            let s2d_w_id = g.add_const_f32("s2d_w", vec![ic_new as i64, ic as i64, 2, 2], &s2d_w);
+            let s2d_w_id =
+                g.add_const_f32("s2d_w", vec![ic_new as i64, ic as i64, sy as i64, sx as i64], &s2d_w);
             let s2d_attrs = vec![
                 proto::AttributeProto {
                     name: Some("kernel_shape".to_string()),
-                    ints: vec![2, 2],
+                    ints: vec![sy as i64, sx as i64],
                     r#type: Some(7),
                     ..Default::default()
                 },
                 proto::AttributeProto {
                     name: Some("strides".to_string()),
-                    ints: vec![2, 2],
+                    ints: vec![sy as i64, sx as i64],
                     r#type: Some(7),
                     ..Default::default()
                 },
@@ -524,14 +548,14 @@ impl OnnxPass for LargeKernelS2RewritePass {
             );
 
             let (conv_oid, packed_vid) = if let Some(bn_id) = bn_oid {
-                // Rewrite leading BN op in-place into 2x2 stride-2 SpaceToDepth+BN Conv.
+                // Rewrite leading BN op in-place into (sy x sx) stride-(sy, sx) SpaceToDepth+BN Conv.
                 let bn_op = g.op_mut(bn_id);
                 bn_op.op_type = "Conv".to_string();
                 bn_op.inputs = s2d_inputs;
                 bn_op.attrs = s2d_attrs;
                 (oid, x_vid)
             } else {
-                // Insert a new identity 2x2 stride-2 SpaceToDepth Conv immediately before `oid`.
+                // Insert a new identity (sy x sx) SpaceToDepth Conv immediately before `oid`.
                 let s2d_out_name = g.fresh_name("s2d_out");
                 let s2d_out = g.intern_value(&s2d_out_name);
                 let s2d_op_name = g.fresh_name("s2d_conv");
@@ -544,7 +568,7 @@ impl OnnxPass for LargeKernelS2RewritePass {
             let p_name = g.val(packed_vid).name.clone();
             g.values[packed_vid.0].value_info = Some(crate::frontend::quantize::make_value_info(
                 p_name,
-                &[in_sh[0] as usize, ic_new, h_half, w_half],
+                &[in_sh[0] as usize, ic_new, h_packed, w_packed],
                 1,
             ));
 
