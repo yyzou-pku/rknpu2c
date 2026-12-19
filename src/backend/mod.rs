@@ -10,6 +10,7 @@
 pub mod coefs;
 pub mod compress;
 pub mod emit;
+pub mod profile;
 pub mod regcmd;
 pub mod rknn_export;
 pub mod task_split;

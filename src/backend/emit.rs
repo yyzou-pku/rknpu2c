@@ -3,6 +3,10 @@
 //! streams, task descriptors, memory arenas, and the output RKNN v1004 container.
 
 use crate::backend::coefs::align_up;
+use crate::backend::profile::{
+    emit_marker_regcmd_f3, write_profile_json, ProfileMeta, ProfileSpanMeta, SpanOpEntry,
+    MARKER_PACKED_WORDS, MARKER_PC_AMT, MARKER_REGCMD_BYTES, SLOT_DST_STRIDE,
+};
 use crate::backend::regcmd::{emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs};
 use rknpu_pac::f3 as pac;
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
@@ -20,6 +24,7 @@ pub fn emit_rknn_v1004(
     target: &TargetSpec,
     out_rknn: &Path,
     fp16_io: bool,
+    profile_meta_out: Option<&Path>,
 ) -> Result<()> {
     if !matches!(target.soc, SocKind::Rv1126b) {
         bail!(
@@ -48,6 +53,7 @@ pub fn emit_rknn_v1004(
 
     let mut g = 0usize;
     let mut op_metas: Vec<RknnOpMeta> = Vec::with_capacity(num_ops);
+    let mut task_pc_link_byte_off: Vec<usize> = vec![0; total_tasks];
     let mut op_i = 0usize;
     while op_i < num_ops {
         let op = &prog.ops[op_i];
@@ -336,6 +342,7 @@ pub fn emit_rknn_v1004(
                     pac::global::operation_enable::ADDR,
                     en_mask,
                 );
+                task_pc_link_byte_off[g] = prog.task_offs[g] as usize + e * 8;
                 break;
             }
 
@@ -471,10 +478,158 @@ pub fn emit_rknn_v1004(
         }
     }
 
+    // Apply ProfilePlan produced by `ProfileInstrumentPass`, if enabled
+    let (final_tasks_buf, final_task_count) = if let Some(plan) = &prog.profile_plan {
+        let marker_after = &plan.marker_after;
+        let task_infos = &plan.task_infos;
+        let n_markers = marker_after.len();
+        let new_total = total_tasks + n_markers;
+        let new_task_size = align_up(new_total * 40, ALIGN_ARENA);
+        let mut new_tasks_buf = vec![0u8; new_task_size];
+
+        let mut out_t = 0usize;
+        let mut mk_i = 0usize;
+        let mut spans: Vec<ProfileSpanMeta> = Vec::with_capacity(n_markers);
+        let mut prev_end: isize = -1;
+
+        for g_idx in 0..total_tasks {
+            let src_td = &tasks_buf[g_idx * 40..(g_idx + 1) * 40];
+            new_tasks_buf[out_t * 40..(out_t + 1) * 40].copy_from_slice(src_td);
+            out_t += 1;
+
+            if mk_i < n_markers && marker_after[mk_i] == g_idx {
+                let mk_reg_off = plan.marker_reg_base + (mk_i as u32) * MARKER_REGCMD_BYTES;
+                let mk_dst_off = plan.slot_dst_off + (mk_i as u32) * SLOT_DST_STRIDE;
+
+                let link_off = task_pc_link_byte_off[g_idx];
+                let w_addr =
+                    pac::pack_word(pac::TARGET_PC, pac::pc::base_address::ADDR, mk_reg_off);
+                let w_amt = pac::pack_word(
+                    pac::TARGET_PC,
+                    pac::pc::register_amounts::ADDR,
+                    MARKER_PC_AMT,
+                );
+                regcmd_buf[link_off..link_off + 8].copy_from_slice(&w_addr.to_le_bytes());
+                regcmd_buf[link_off + 8..link_off + 16].copy_from_slice(&w_amt.to_le_bytes());
+
+                let next_addr = if g_idx + 1 < total_tasks {
+                    prog.task_offs[g_idx + 1]
+                } else {
+                    0
+                };
+                let next_amt = if g_idx + 1 < total_tasks {
+                    prog.task_packed[g_idx + 1] / 2 - 1
+                } else {
+                    0
+                };
+                let mk_words =
+                    emit_marker_regcmd_f3(plan.slot_src_off, mk_dst_off, next_addr, next_amt);
+                for (k, &w) in mk_words.iter().enumerate() {
+                    let off = mk_reg_off as usize + k * 8;
+                    regcmd_buf[off..off + 8].copy_from_slice(&w.to_le_bytes());
+                }
+
+                let attached_op_idx = task_infos[g_idx].op_idx;
+                op_metas[attached_op_idx as usize].task_count += 1;
+                let td = &mut new_tasks_buf[out_t * 40..(out_t + 1) * 40];
+                let regcfg_amount = MARKER_PACKED_WORDS - 4;
+                td[0..4].copy_from_slice(&0u32.to_le_bytes());
+                td[4..8].copy_from_slice(&attached_op_idx.to_le_bytes());
+                td[8..12].copy_from_slice(&0x18u32.to_le_bytes());
+                td[12..16].copy_from_slice(&0x0300u32.to_le_bytes());
+                td[16..20].copy_from_slice(&0x1_FFFFu32.to_le_bytes());
+                td[20..24].copy_from_slice(&0u32.to_le_bytes());
+                td[24..28].copy_from_slice(&regcfg_amount.to_le_bytes());
+                td[28..32].copy_from_slice(&0u32.to_le_bytes());
+                td[32..40].copy_from_slice(&(mk_reg_off as u64).to_le_bytes());
+                out_t += 1;
+
+                let t_start = (prev_end + 1) as usize;
+                let t_end = g_idx;
+                let mut ops_in_span: Vec<SpanOpEntry> = Vec::new();
+                let mut span_macs = 0u64;
+                let mut span_wt = 0u64;
+                let mut span_act = 0u64;
+                for ti in &task_infos[t_start..=t_end] {
+                    span_macs += ti.macs;
+                    span_wt += ti.weight_bytes;
+                    span_act += ti.act_bytes;
+                    if let Some(last) = ops_in_span.last_mut().filter(|e| e.op_idx == ti.op_idx) {
+                        last.tasks += 1;
+                        last.macs += ti.macs;
+                        last.weight_bytes += ti.weight_bytes;
+                        last.act_bytes += ti.act_bytes;
+                    } else {
+                        ops_in_span.push(SpanOpEntry {
+                            op_idx: ti.op_idx,
+                            op_type: ti.op_type.clone(),
+                            op_name: ti.op_name.clone(),
+                            tasks: 1,
+                            macs: ti.macs,
+                            weight_bytes: ti.weight_bytes,
+                            act_bytes: ti.act_bytes,
+                        });
+                    }
+                }
+                spans.push(ProfileSpanMeta {
+                    span_idx: mk_i,
+                    marker_idx: mk_i,
+                    task_start: t_start,
+                    task_end: t_end,
+                    task_count: t_end - t_start + 1,
+                    macs: span_macs,
+                    weight_bytes: span_wt,
+                    act_bytes: span_act,
+                    ops: ops_in_span,
+                });
+                prev_end = g_idx as isize;
+                mk_i += 1;
+            }
+        }
+        assert_eq!(out_t, new_total);
+
+        let default_meta_path = {
+            let mut os = out_rknn.as_os_str().to_os_string();
+            os.push(".profile.json");
+            std::path::PathBuf::from(os)
+        };
+        let meta_path = profile_meta_out.unwrap_or(&default_meta_path);
+        let model_name = out_rknn
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.rknn")
+            .to_string();
+        let meta = ProfileMeta {
+            mode: plan.mode,
+            model_name,
+            total_orig_tasks: total_tasks,
+            total_emitted_tasks: new_total,
+            marker_count: n_markers,
+            skipped_reuse: plan.skipped_reuse,
+            skipped_dpu_noraw: plan.skipped_dpu_noraw,
+            slot_src_offset: plan.slot_src_off,
+            slot_dst_offset: plan.slot_dst_off,
+            slot_dst_stride: SLOT_DST_STRIDE,
+            spans,
+        };
+        write_profile_json(meta_path, &meta)?;
+        eprintln!(
+            "[profile:{}] emitted {} markers (skipped: reuse={}, dpu_noraw={}), metadata -> {}",
+            plan.mode.as_str(),
+            n_markers,
+            plan.skipped_reuse,
+            plan.skipped_dpu_noraw,
+            meta_path.display()
+        );
+        (new_tasks_buf, new_total as u32)
+    } else {
+        (tasks_buf, total_tasks as u32)
+    };
+
     write_rknn_v1004(
         out_rknn,
-        &tasks_buf,
-        total_tasks as u32,
+        &final_tasks_buf,
+        final_task_count,
         &regcmd_buf,
         misc_slice,
         wt_slice,

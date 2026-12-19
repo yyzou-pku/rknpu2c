@@ -250,7 +250,10 @@ pub struct DmaBuffer {
 
 impl DmaBuffer {
     pub fn new(size: usize) -> Result<Self, nix::Error> {
-        let heap_path = default_heap_path();
+        Self::new_from_heap(default_heap_path(), size)
+    }
+
+    pub fn new_from_heap(heap_path: &Path, size: usize) -> Result<Self, nix::Error> {
         NonZeroUsize::new(size).ok_or(nix::errno::Errno::EINVAL)?;
         let heap_fd = open(heap_path, OFlag::O_RDWR | OFlag::O_CLOEXEC, Mode::empty())?;
         let mut alloc_data = DmaHeapAllocationData {
@@ -262,9 +265,21 @@ impl DmaBuffer {
             dma_heap_alloc(heap_fd.as_raw_fd(), &mut alloc_data)?;
         }
         let fd = unsafe { OwnedFd::from_raw_fd(alloc_data.fd) };
+        Self::from_fd(fd, size)
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.mapping.ptr.as_ptr().cast::<u8>()
+    }
+
+    pub(crate) fn from_fd(fd: OwnedFd, size: usize) -> Result<Self, nix::Error> {
         let mapping =
             MappedDmaBuffer::map_owned(fd, size, ProtFlags::PROT_READ | ProtFlags::PROT_WRITE)?;
         Ok(Self { mapping })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.mapping.size
     }
 
     pub fn write_ranges<const N: usize>(

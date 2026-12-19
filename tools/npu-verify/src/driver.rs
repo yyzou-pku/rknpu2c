@@ -21,6 +21,18 @@ pub const JOB_PINGPONG: u32 = 1 << 2;
 const ACTION_GET_DRIVER_VERSION: u32 = 1;
 const IOCTL_MAGIC: u8 = b'r';
 
+pub(crate) fn check_rv1126b(version: u32) -> anyhow::Result<()> {
+    let compatible = std::fs::read("/proc/device-tree/compatible")?;
+    anyhow::ensure!(
+        version == 908
+            && compatible
+                .split(|&b| b == 0)
+                .any(|id| id == b"rockchip,rv1126b"),
+        "traffic and DMA diagnostics require RV1126B driver 0.9.8"
+    );
+    Ok(())
+}
+
 nix::ioctl_readwrite!(ioctl_action, IOCTL_MAGIC, 0x00, Action);
 nix::ioctl_readwrite!(ioctl_submit, IOCTL_MAGIC, 0x01, Submit);
 nix::ioctl_readwrite!(ioctl_memory_create, IOCTL_MAGIC, 0x02, MemoryCreate);
@@ -98,10 +110,16 @@ impl Device {
     }
 
     pub fn driver_version_code(&self) -> io::Result<u32> {
-        let mut action = Action {
-            flags: ACTION_GET_DRIVER_VERSION,
-            value: 0,
-        };
+        self.query_action(ACTION_GET_DRIVER_VERSION, 0)
+    }
+
+    pub fn traffic(&self) -> anyhow::Result<crate::traffic::Traffic> {
+        // Unsupported drivers can return success without updating the value.
+        crate::traffic::Traffic::snapshot(|id| self.query_action(id, 0xa5a5_a5a5))
+    }
+
+    fn query_action(&self, flags: u32, value: u32) -> io::Result<u32> {
+        let mut action = Action { flags, value };
         unsafe { ioctl_action(self.raw_fd(), &mut action) }?;
         Ok(action.value)
     }
@@ -118,6 +136,23 @@ impl Device {
             ));
         }
         let memory = DmaBuffer::new(size).map_err(io::Error::from)?;
+        self.import(memory, requested_flags)
+    }
+
+    pub fn allocate_uncached(&self, size: usize) -> io::Result<Buffer> {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RKNPU allocation cannot be empty",
+            ));
+        }
+        let memory = DmaBuffer::new_from_heap(std::path::Path::new("/dev/dma_heap/system-uncached"), size)
+            .map_err(io::Error::from)?;
+        self.import(memory, 0)
+    }
+
+    pub(crate) fn import(&self, memory: DmaBuffer, requested_flags: u32) -> io::Result<Buffer> {
+        let size = memory.len();
         let mut create = MemoryCreate {
             handle: memory.as_raw_fd() as u32,
             flags: requested_flags,
@@ -152,6 +187,19 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    pub fn dmabuf_raw_fd(&self) -> RawFd {
+        self.memory.as_raw_fd()
+    }
+
+    pub fn cpu_mut_ptr(&self) -> *mut u8 {
+        self.memory.as_mut_ptr()
+    }
+
+    pub fn read_u32_volatile(&self, offset: usize) -> u32 {
+        assert!(offset + 4 <= self.memory.len());
+        unsafe { self.memory.as_mut_ptr().add(offset).cast::<u32>().read_volatile() }
+    }
+
     pub fn dma_address(&self) -> u64 {
         self.dma_address
     }

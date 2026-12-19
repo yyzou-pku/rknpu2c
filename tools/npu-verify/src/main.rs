@@ -8,11 +8,15 @@
 
 mod model;
 mod tensor;
+#[cfg(any(target_os = "linux", test))]
+mod traffic;
 
 #[cfg(target_os = "linux")]
 mod dma;
 #[cfg(target_os = "linux")]
 mod driver;
+#[cfg(target_os = "linux")]
+mod profiler;
 #[cfg(target_os = "linux")]
 mod runtime;
 
@@ -80,6 +84,18 @@ enum Command {
         /// Profile each hardware task individually via `RKNPU_SUBMIT(task_idx, 1)`
         #[arg(long)]
         profile_tasks: bool,
+
+        /// Read device-wide traffic counters (exclusive RV1126B, driver 0.9.8)
+        #[arg(long)]
+        profile_traffic: bool,
+
+        /// Compiler-emitted `<model>.profile.json` for single-submit hardware-timestamp profiling
+        #[arg(long)]
+        profile_meta: Option<PathBuf>,
+
+        /// Output CSV path for `--profile-meta` marker timestamps (default: `profile.csv`)
+        #[arg(long)]
+        profile_csv: Option<PathBuf>,
 
         /// Show top-N hottest entries in addition to sequential order (0 = all)
         #[arg(long, default_value_t = 20)]
@@ -259,7 +275,7 @@ fn cmd_inspect(path: &Path) -> Result<()> {
 #[cfg(target_os = "linux")]
 mod linux_exec {
     use super::*;
-    use crate::runtime::{Runtime, TensorBinding};
+    use crate::runtime::{LoadedModel, Runtime, TensorBinding};
     use crate::tensor::{
         compute_metrics, pack_nchw_f32_to_native, summarize_latency, unpack_native_to_nchw_f32,
         TensorSpec,
@@ -288,6 +304,9 @@ mod linux_exec {
         iters: usize,
         profile_ops: bool,
         profile_tasks: bool,
+        profile_traffic: bool,
+        profile_meta: Option<&Path>,
+        profile_csv: Option<&Path>,
         top: usize,
         dump_ops: Option<&Path>,
         compare_ops: Option<&Path>,
@@ -296,8 +315,17 @@ mod linux_exec {
         let drv_ver = rt.driver_version_code().unwrap_or(0);
         let bytes = std::fs::read(model_path)
             .with_context(|| format!("read {}", model_path.display()))?;
-        let mut loaded = rt.load(&bytes)?;
-
+        let restore_inputs = profile_traffic;
+        if restore_inputs {
+            driver::check_rv1126b(drv_ver)?;
+        }
+        let prof_meta = profile_meta.map(crate::profiler::ProfileMetaJson::load).transpose()?;
+        let mut loaded = if prof_meta.is_some() {
+            rt.load_uncached(&bytes)?
+        } else {
+            rt.load(&bytes)?
+        };
+        let snapshot = || profile_traffic.then(|| rt.traffic()).transpose();
         let n_in = loaded.inputs().len();
         let n_out = loaded.outputs().len();
         let in_specs: Vec<TensorSpec> = (0..n_in)
@@ -353,22 +381,85 @@ mod linux_exec {
                     }
                 }
             }
-            if dump_ops.is_some() || compare_ops.is_some() {
+            if restore_inputs || dump_ops.is_some() || compare_ops.is_some() {
                 saved_native_inputs.push(slice.to_vec());
             }
         }
 
+        // An export can alias input storage with scratch. Restore outside the timed region.
+        let restore = |loaded: &mut LoadedModel| -> Result<()> {
+            if restore_inputs {
+                for (i, bytes) in saved_native_inputs.iter().enumerate() {
+                    let mut dst = loaded.input_native_mut(i).context("missing input")?;
+                    dst.as_mut_slice().copy_from_slice(bytes);
+                }
+            }
+            Ok(())
+        };
+
+        let feeder = if let Some(ref pm) = prof_meta {
+            crate::profiler::init_marker_guard(&mut loaded, pm);
+            let slot_addr =
+                unsafe { loaded.model_cpu_mut_ptr().add(pm.slot_src_offset as usize) } as usize;
+            let f = crate::profiler::ClockFeeder::start(
+                loaded.model_dmabuf_raw_fd(),
+                slot_addr,
+                pm.slot_src_offset,
+            )?;
+            println!(
+                "  PROFILE: mode={} markers={} feeder={} hz={}",
+                pm.mode,
+                pm.marker_count,
+                f.backend_name(),
+                f.timer_hz()
+            );
+            Some(f)
+        } else {
+            None
+        };
+
         for _ in 0..warmup {
+            restore(&mut loaded)?;
+            if let Some(ref pm) = prof_meta {
+                crate::profiler::prepare_marker_dst(&mut loaded, pm);
+            }
             loaded.run()?;
         }
 
         let mut wall_ms = Vec::with_capacity(iters);
         let mut hw_us = Vec::with_capacity(iters);
-        for _ in 0..iters.max(1) {
-            let t0 = Instant::now();
-            loaded.run()?;
-            wall_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let mut prof_samples = Vec::with_capacity(iters);
+        let mut graph_traffic = traffic::Samples::default();
+        for iteration in 0..iters.max(1) {
+            restore(&mut loaded)?;
+            let before = snapshot()?;
+            let elapsed = if let (Some(ref pm), Some(ref f)) = (&prof_meta, &feeder) {
+                let t0 = Instant::now();
+                let sample = crate::profiler::capture_run(&mut loaded, pm, f, iteration)?;
+                let dt = t0.elapsed();
+                prof_samples.push(sample);
+                dt
+            } else {
+                let t0 = Instant::now();
+                loaded.run()?;
+                t0.elapsed()
+            };
+            wall_ms.push(elapsed.as_secs_f64() * 1000.0);
             hw_us.push(loaded.last_hardware_elapsed_ns() as f64 / 1000.0);
+            if let Some(start) = before {
+                graph_traffic.record(start, rt.traffic()?);
+            }
+        }
+        drop(feeder);
+        if let Some(ref pm) = prof_meta {
+            let csv_path = profile_csv.unwrap_or_else(|| Path::new("profile.csv"));
+            crate::profiler::write_profile_csv(csv_path, pm, &prof_samples)?;
+            println!(
+                "  PROFILE CSV: {} ({} iters x {} spans)",
+                csv_path.display(),
+                prof_samples.len(),
+                pm.spans.len()
+            );
         }
         let stats = summarize_latency(&wall_ms, &hw_us);
 
@@ -571,15 +662,42 @@ mod linux_exec {
             }
         }
 
+        if profile_traffic {
+            graph_traffic.check_graph()?;
+            graph_traffic.report("graph", 0);
+        }
+        let check_replay = |kind: &str, loaded: &LoadedModel| -> Result<()> {
+            if profile_traffic {
+                for (i, expected) in out_f32s.iter().enumerate() {
+                    let raw = loaded.output_native(i).context("missing output")?;
+                    let actual = unpack_native_to_nchw_f32(&raw, &out_specs[i])?;
+                    if !actual.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())) {
+                        bail!("{kind} replay changed logical output {i}, discard segmented traffic");
+                    }
+                }
+            }
+            Ok(())
+        };
         if profile_ops {
             let ops = loaded.ops().to_vec();
             let p_iters = iters.clamp(1, 20);
             let mut per_op_us: Vec<Vec<f64>> = vec![Vec::with_capacity(p_iters); ops.len()];
+            let count = if profile_traffic { ops.len() } else { 0 };
+            let mut counters = vec![traffic::Samples::default(); count];
             for _ in 0..p_iters {
+                restore(&mut loaded)?;
                 for (i, op) in ops.iter().enumerate() {
+                    let before = snapshot()?;
                     loaded.run_range(op.task_start, op.task_count)?;
+                    if let Some(start) = before {
+                        counters[i].record(start, rt.traffic()?);
+                    }
                     per_op_us[i].push(loaded.last_hardware_elapsed_ns() as f64 / 1000.0);
                 }
+                check_replay("op", &loaded)?;
+            }
+            for (idx, samples) in counters.iter().enumerate() {
+                samples.report("op", idx);
             }
             let med_us: Vec<f64> = per_op_us
                 .iter_mut()
@@ -624,11 +742,22 @@ mod linux_exec {
             let n_tasks = loaded.task_count() as usize;
             let p_iters = iters.clamp(1, 5);
             let mut per_task_us: Vec<Vec<f64>> = vec![Vec::with_capacity(p_iters); n_tasks];
+            let count = if profile_traffic { n_tasks } else { 0 };
+            let mut counters = vec![traffic::Samples::default(); count];
             for _ in 0..p_iters {
+                restore(&mut loaded)?;
                 for t in 0..n_tasks {
+                    let before = snapshot()?;
                     loaded.run_range(t as u32, 1)?;
+                    if let Some(start) = before {
+                        counters[t].record(start, rt.traffic()?);
+                    }
                     per_task_us[t].push(loaded.last_hardware_elapsed_ns() as f64 / 1000.0);
                 }
+                check_replay("task", &loaded)?;
+            }
+            for (idx, samples) in counters.iter().enumerate() {
+                samples.report("task", idx);
             }
             let med_us: Vec<f64> = per_task_us
                 .iter_mut()
@@ -794,6 +923,9 @@ fn main() -> Result<()> {
             iters,
             profile_ops,
             profile_tasks,
+            profile_traffic,
+            profile_meta,
+            profile_csv,
             top,
             dump_ops,
             compare_ops,
@@ -807,6 +939,9 @@ fn main() -> Result<()> {
             iters,
             profile_ops,
             profile_tasks,
+            profile_traffic,
+            profile_meta.as_deref(),
+            profile_csv.as_deref(),
             top,
             dump_ops.as_deref(),
             compare_ops.as_deref(),

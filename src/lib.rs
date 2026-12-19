@@ -12,6 +12,7 @@ use anyhow::Result;
 use std::path::Path;
 
 use crate::backend::emit::emit_rknn_v1004;
+pub use crate::backend::profile::ProfileMode;
 use crate::ir::graph::Graph;
 use crate::ir::schedule::ScheduledProgram;
 use crate::transformation::passes::arena_layout::ArenaLayoutPass;
@@ -27,6 +28,7 @@ use crate::transformation::passes::mixed_precision::MixedPrecisionPass;
 use crate::transformation::passes::nbuf_wrb::NbufWrbPass;
 use crate::transformation::passes::nd_to_4d::NdTo4dPass;
 use crate::transformation::passes::pack_coefs::PackCoefsPass;
+use crate::transformation::passes::profile_instrument::ProfileInstrumentPass;
 use crate::transformation::passes::task_split::TaskSplitPass;
 use crate::transformation::passes::weight_compress::WeightCompressPass;
 use crate::transformation::passes::{EnginePassManager, GraphPassManager, SchedulePassManager};
@@ -41,12 +43,22 @@ pub fn compile_graph_to_rknn(
     dump_ir: bool,
 ) -> Result<()> {
     compile_graph_to_rknn_mixed(
-        graph, target, out_rknn, fp16_io, dump_ir, &[], false, 0.25, false,
+        graph,
+        target,
+        out_rknn,
+        fp16_io,
+        dump_ir,
+        &[],
+        false,
+        0.25,
+        false,
+        ProfileMode::None,
+        None,
     )
 }
 
-/// Run the full 3-tier pass pipeline with optional FP16 mixed-precision layer promotion
-/// and optional lossless hardware weight compression.
+/// Run the full 3-tier pass pipeline with optional FP16 mixed-precision layer promotion,
+/// optional lossless hardware weight compression, and optional profiling marker injection.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_graph_to_rknn_mixed(
     graph: &mut Graph,
@@ -58,6 +70,8 @@ pub fn compile_graph_to_rknn_mixed(
     auto_hybrid: bool,
     hybrid_ratio: f32,
     compress_weight: bool,
+    profile_mode: ProfileMode,
+    profile_meta_out: Option<&Path>,
 ) -> Result<()> {
     // Level 1: Graph IR passes
     let mut gpm = GraphPassManager::new();
@@ -93,10 +107,16 @@ pub fn compile_graph_to_rknn_mixed(
         spm.add(WeightCompressPass);
     }
     spm.add(ArenaLayoutPass { fp16_io });
+    if profile_mode != ProfileMode::None {
+        spm.add(ProfileInstrumentPass {
+            mode: profile_mode,
+            fp16_io,
+        });
+    }
     spm.run(&mut sched, target, dump_ir)?;
 
     // Pure Backend Emit
-    emit_rknn_v1004(&sched, target, out_rknn, fp16_io)?;
+    emit_rknn_v1004(&sched, target, out_rknn, fp16_io, profile_meta_out)?;
     Ok(())
 }
 

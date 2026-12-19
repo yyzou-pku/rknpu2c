@@ -15,6 +15,7 @@ pub mod nbuf_wrb;
 pub mod nd_to_4d;
 pub mod pack_coefs;
 pub mod pattern;
+pub mod profile_instrument;
 pub mod task_split;
 pub mod weight_compress;
 

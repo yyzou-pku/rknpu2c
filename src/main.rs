@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
-use rknpu2c::compile_graph_to_rknn_mixed;
+use rknpu2c::{compile_graph_to_rknn_mixed, ProfileMode};
 use rknpu2c::frontend::onnx::load_onnx_to_graph_with_diag;
 use rknpu2c::frontend::quantize::CalibMethod;
 use rknpu2c::target::TargetSpec;
@@ -99,6 +99,14 @@ struct Cli {
     /// Enable lossless RV1126B hardware weight compression (CNA DCOMP)
     #[arg(long)]
     compress_weight: bool,
+
+    /// Emit hardware-timestamp profiling markers into the RKNN model (none, full, safe)
+    #[arg(long, value_enum, default_value_t = ProfileMode::None)]
+    profile: ProfileMode,
+
+    /// Optional path for the profiling sidecar JSON (defaults to <output>.profile.json)
+    #[arg(long)]
+    profile_meta: Option<PathBuf>,
 }
 
 fn parse_norm3(s: &str, flag: &str) -> Result<[f32; 3]> {
@@ -179,6 +187,8 @@ fn main() -> Result<()> {
         cli.auto_hybrid,
         cli.hybrid_ratio,
         cli.compress_weight,
+        cli.profile,
+        cli.profile_meta.as_deref(),
     )?;
     Ok(())
 }
