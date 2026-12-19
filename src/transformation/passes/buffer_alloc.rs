@@ -200,11 +200,13 @@ impl SchedulePass for BufferAliasPass {
                 let ScheduledOpKind::Elementwise(ew) = &op.kind else {
                     continue;
                 };
+                let is_fp16 = op.io.input_dtype == DType::Fp16 && op.io.output_dtype == DType::Fp16;
+                let atom_ch = if is_fp16 { 8u32 } else { FEATURE_ATOMIC_SIZE as u32 };
                 if ew.op != crate::ir::engine::EwOpKind::Max
                     || ew.input_b_is_const
                     || ew.input_b_index != op.io.input_index
                     || ew.a_ch_offset != ew.b_ch_offset
-                    || ew.a_ch_offset % FEATURE_ATOMIC_SIZE as u32 != 0
+                    || ew.a_ch_offset % atom_ch != 0
                 {
                     continue;
                 }
@@ -223,12 +225,14 @@ impl SchedulePass for BufferAliasPass {
                 )
             };
             let is_graph_out = prog.eng.outputs.iter().any(|s| s.0 == out_idx);
-            let same_q = (in_sc - out_sc).abs() <= 1e-6 && in_zp == out_zp;
-            let byte_off = ch_off * oh * ow;
+            let is_fp16 = in_dt == DType::Fp16 && out_dt == DType::Fp16;
+            let is_i8 = in_dt == DType::Int8 && out_dt == DType::Int8;
+            let same_q = is_fp16 || ((in_sc - out_sc).abs() <= 1e-6 && in_zp == out_zp);
+            let elem_bytes = if is_fp16 { 2u32 } else { 1u32 };
+            let byte_off = ch_off * elem_bytes * oh * ow;
             if !is_graph_out
                 && same_q
-                && in_dt == DType::Int8
-                && out_dt == DType::Int8
+                && (is_i8 || is_fp16)
                 && prog.tensor_offsets[out_idx] == 0
                 && prog.tensor_buf[in_idx].is_some()
                 && byte_off % 64 == 0
@@ -249,9 +253,13 @@ impl SchedulePass for BufferAliasPass {
         let mut concat_target_bufs = std::collections::HashSet::<usize>::new();
         for idx in 0..prog.ops.len() {
             let out_idx = prog.ops[idx].io.output_index;
-            if prog.tensor_offsets[out_idx] != 0 || prog.ops[idx].io.output_dtype != DType::Int8 {
+            let out_dt = prog.ops[idx].io.output_dtype;
+            if prog.tensor_offsets[out_idx] != 0 || !matches!(out_dt, DType::Int8 | DType::Fp16) {
                 continue;
             }
+            let is_fp16 = out_dt == DType::Fp16;
+            let atom_ch = if is_fp16 { 8usize } else { FEATURE_ATOMIC_SIZE as usize };
+            let elem_bytes = if is_fp16 { 2u32 } else { 1u32 };
             let Some(out_buf) = prog.tensor_buf[out_idx] else {
                 continue;
             };
@@ -275,7 +283,7 @@ impl SchedulePass for BufferAliasPass {
             let mut acc_ch = 0u32;
             for &ch in &channels {
                 ch_offs.push(acc_ch);
-                acc_ch += align_up(ch as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
+                acc_ch += align_up(ch as usize, atom_ch) as u32;
             }
 
             let mut aliased_flags = vec![false; inputs.len()];
@@ -307,12 +315,12 @@ impl SchedulePass for BufferAliasPass {
                     || concat_target_bufs.contains(&src_buf)
                     || is_graph_io_buf
                     || !buf_has_valid_producer
-                    || prog.eng.surfaces[in_idx].dtype != DType::Int8
+                    || prog.eng.surfaces[in_idx].dtype != out_dt
                 {
                     k += 1;
                     continue;
                 }
-                let dst_byte_off = ch_offs[k] * hw;
+                let dst_byte_off = ch_offs[k] * elem_bytes * hw;
                 if dst_byte_off % 64 != 0 {
                     k += 1;
                     continue;
@@ -328,15 +336,14 @@ impl SchedulePass for BufferAliasPass {
                     if prog.tensor_buf[r_idx] != Some(src_buf) {
                         break;
                     }
-                    let same_q =
-                        (scales[run_end] - out_scale).abs() <= 1e-6 && zps[run_end] == out_zp;
+                    let same_q = is_fp16
+                        || ((scales[run_end] - out_scale).abs() <= 1e-6 && zps[run_end] == out_zp);
                     if !same_q || prog.tensor_offsets[r_idx] != exp_off {
                         run_ok = false;
                         break;
                     }
-                    let ch_al =
-                        align_up(channels[run_end] as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
-                    exp_off += ch_al * hw;
+                    let ch_al = align_up(channels[run_end] as usize, atom_ch) as u32;
+                    exp_off += ch_al * elem_bytes * hw;
                     run_end += 1;
                 }
                 let src_used_later = inputs[run_end..]

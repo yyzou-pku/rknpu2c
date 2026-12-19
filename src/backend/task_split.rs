@@ -56,6 +56,9 @@ pub fn split_tasks_f3(
 ) -> Vec<SplitTask> {
     let conv = match kind {
         ScheduledOpKind::Concat(c) => {
+            let is_fp16 = io.output_dtype == crate::ir::graph::DType::Fp16;
+            let atom_ch = if is_fp16 { 8usize } else { FEATURE_ATOMIC_SIZE as usize };
+            let elem_bytes = if is_fp16 { 2u32 } else { 1u32 };
             let mut tasks = Vec::with_capacity(c.channels.len());
             let mut ch_off = 0u32;
             for (k, &ch) in c.channels.iter().enumerate() {
@@ -63,17 +66,20 @@ pub fn split_tasks_f3(
                     tasks.push(SplitTask {
                         num: k as u32,
                         input_offset: 0,
-                        output_offset: ch_off * io.output_height * io.output_width,
+                        output_offset: ch_off * elem_bytes * io.output_height * io.output_width,
                         input_banks: ch,
                         ..Default::default()
                     });
                 }
-                ch_off += align_up(ch as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
+                ch_off += align_up(ch as usize, atom_ch) as u32;
             }
             return tasks;
         }
         ScheduledOpKind::SpatialConcat(sc) => {
-            // 13-bit channel field caps each DPU task at 8192 channels (512 surfaces).
+            // 13-bit channel field caps each DPU task at 512 surfaces (8192 INT8 ch / 4096 FP16 ch).
+            let is_fp16 = io.output_dtype == crate::ir::graph::DType::Fp16;
+            let elem_bytes = if is_fp16 { 2u32 } else { 1u32 };
+            let max_ch = if is_fp16 { 4096u32 } else { 8192u32 };
             let mut tasks = Vec::with_capacity(sc.inputs.len());
             let dst_surf = io.output_height * io.output_width;
             let mut elem_off = 0u32;
@@ -83,15 +89,15 @@ pub fn split_tasks_f3(
                 let src_surf = bh * bw;
                 let mut ch0 = 0u32;
                 while ch0 < io.output_channels {
-                    let ch_chunk = (io.output_channels - ch0).min(8192);
+                    let ch_chunk = (io.output_channels - ch0).min(max_ch);
                     tasks.push(SplitTask {
                         num: k as u32,
                         input_width: bw,
                         input_height: bh,
                         output_width: bw,
                         output_height: bh,
-                        input_offset: ch0 * src_surf,
-                        output_offset: elem_off * FEATURE_ATOMIC_SIZE + ch0 * dst_surf,
+                        input_offset: ch0 * elem_bytes * src_surf,
+                        output_offset: elem_off * FEATURE_ATOMIC_SIZE + ch0 * elem_bytes * dst_surf,
                         input_banks: ch_chunk,
                         ..Default::default()
                     });
@@ -170,7 +176,11 @@ pub fn split_tasks_f3(
             return tasks;
         }
         ScheduledOpKind::Resize => {
-            let planes = io.input_channels.div_ceil(FEATURE_ATOMIC_SIZE);
+            let planes = if io.input_dtype == crate::ir::graph::DType::Fp16 {
+                io.input_channels.div_ceil(8)
+            } else {
+                io.input_channels.div_ceil(FEATURE_ATOMIC_SIZE)
+            };
             let in_plane = io.input_height * io.input_width * FEATURE_ATOMIC_SIZE;
             let out_plane = io.output_height * io.output_width * FEATURE_ATOMIC_SIZE;
             return (0..planes)
@@ -257,16 +267,23 @@ pub fn split_tasks_f3(
         }
         ScheduledOpKind::Conv(c) if c.is_deconv => {
             // Native CNA 2x2 stride-2 deconvolution, row-window tiled by CBUF budget.
+            let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16
+                && io.output_dtype == crate::ir::graph::DType::Fp16;
+            let elem_bytes = if is_fp16 { 2u32 } else { 1u32 };
             let cbuf_entries_per_bank = 512u32;
             let cbuf_banks = target.cbuf_banks as u32;
-            let wt_bytes = c.weights_width * c.weights_height * io.input_channels * io.output_channels;
+            let wt_bytes = c.weights_width
+                * c.weights_height
+                * io.input_channels
+                * io.output_channels
+                * elem_bytes;
             let wt_banks = (wt_bytes.div_ceil(CBUF_ENTRY_SIZE).div_ceil(cbuf_entries_per_bank) + 1).clamp(2, 4);
             let data_banks = if target.soc == SocKind::Rv1126b {
                 (cbuf_banks - wt_banks).clamp(4, 6)
             } else {
                 5
             };
-            let eps = entries_per_slice(io.input_width, io.input_channels);
+            let eps = entries_per_slice(io.input_width, io.input_channels * elem_bytes);
             let usable_entries = data_banks * cbuf_entries_per_bank;
             let max_iwin = (usable_entries / eps.max(1)).max(1).min(io.input_height);
             let line_in = io.input_width * FEATURE_ATOMIC_SIZE;

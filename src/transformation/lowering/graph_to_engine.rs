@@ -488,36 +488,45 @@ pub fn lower_graph_to_engine(
                                 && !cna.depthwise
                                 && !matches!(cna.weight_layout, WeightLayout::CbufFirstConvFp16) =>
                             {
-                                let in_sc = match &eg.surfaces[eg.nodes[conv_idx].inputs[0].0].quant
-                                {
-                                    QuantParam::PerTensor { scale, .. } => *scale as f64,
-                                    _ => 0.0,
-                                };
-                                let w_sc = if let Some((wsid, _, extra_mul)) = cna.dynamic_weight {
-                                    match &eg.surfaces[wsid.0].quant {
-                                        QuantParam::PerTensor { scale, .. } => {
-                                            (*scale as f64) * (extra_mul as f64)
-                                        }
-                                        _ => 0.0,
-                                    }
+                                let all_fp16 = eg.surfaces[eg.nodes[conv_idx].inputs[0].0].dtype
+                                    == DType::Fp16
+                                    && eg.surfaces[cand_sid.0].dtype == DType::Fp16
+                                    && eg.surfaces[other_sid.0].dtype == DType::Fp16
+                                    && eg.surfaces[y.0].dtype == DType::Fp16;
+                                if all_fp16 && cna.dynamic_weight.is_none() {
+                                    true
                                 } else {
-                                    match &eg.surfaces[cna.weight_surface.0].quant {
+                                    let in_sc = match &eg.surfaces[eg.nodes[conv_idx].inputs[0].0].quant
+                                    {
                                         QuantParam::PerTensor { scale, .. } => *scale as f64,
-                                        QuantParam::PerChannel { scales, .. } => {
-                                            scales.iter().copied().fold(0.0f32, f32::max) as f64
-                                        }
                                         _ => 0.0,
+                                    };
+                                    let w_sc = if let Some((wsid, _, extra_mul)) = cna.dynamic_weight {
+                                        match &eg.surfaces[wsid.0].quant {
+                                            QuantParam::PerTensor { scale, .. } => {
+                                                (*scale as f64) * (extra_mul as f64)
+                                            }
+                                            _ => 0.0,
+                                        }
+                                    } else {
+                                        match &eg.surfaces[cna.weight_surface.0].quant {
+                                            QuantParam::PerTensor { scale, .. } => *scale as f64,
+                                            QuantParam::PerChannel { scales, .. } => {
+                                                scales.iter().copied().fold(0.0f32, f32::max) as f64
+                                            }
+                                            _ => 0.0,
+                                        }
+                                    };
+                                    let b_sc = match &eg.surfaces[other_sid.0].quant {
+                                        QuantParam::PerTensor { scale, .. } => *scale as f64,
+                                        _ => 0.0,
+                                    };
+                                    if in_sc > 0.0 && w_sc > 0.0 && b_sc > 0.0 {
+                                        let ew_ratio = b_sc / (in_sc * w_sc);
+                                        ew_ratio > 0.0 && ew_ratio < 32767.0
+                                    } else {
+                                        false
                                     }
-                                };
-                                let b_sc = match &eg.surfaces[other_sid.0].quant {
-                                    QuantParam::PerTensor { scale, .. } => *scale as f64,
-                                    _ => 0.0,
-                                };
-                                if in_sc > 0.0 && w_sc > 0.0 && b_sc > 0.0 {
-                                    let ew_ratio = b_sc / (in_sc * w_sc);
-                                    ew_ratio > 0.0 && ew_ratio < 32767.0
-                                } else {
-                                    false
                                 }
                             }
                             _ => false,

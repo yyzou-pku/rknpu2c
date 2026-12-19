@@ -139,10 +139,31 @@ impl SchedulePass for PackCoefsPass {
                         && op.io.output_dtype == crate::ir::graph::DType::Fp16
                         && w_t.dtype == crate::ir::graph::DType::Fp32
                     {
-                        let weights_f32: Vec<f32> = w_raw
+                        let raw_weights_f32: Vec<f32> = w_raw
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
+                        let weights_f32: Vec<f32> = if conv.is_deconv {
+                            let (w_ic, w_oc, w_kh, w_kw) =
+                                (w_t.shape[0], w_t.shape[1], w_t.shape[2], w_t.shape[3]);
+                            let mut out = vec![0.0f32; w_oc * w_ic * w_kh * w_kw];
+                            for ic in 0..w_ic {
+                                for oc in 0..w_oc {
+                                    for ky in 0..w_kh {
+                                        for kx in 0..w_kw {
+                                            let src = ((ic * w_oc + oc) * w_kh + ky) * w_kw + kx;
+                                            let dst = ((oc * w_ic + ic) * w_kh + (w_kh - 1 - ky))
+                                                * w_kw
+                                                + (w_kw - 1 - kx);
+                                            out[dst] = raw_weights_f32[src];
+                                        }
+                                    }
+                                }
+                            }
+                            out
+                        } else {
+                            raw_weights_f32
+                        };
                         let biases_f32: Vec<f32> = b_bytes
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -253,6 +274,10 @@ impl SchedulePass for PackCoefsPass {
                     }
                 }
                 ScheduledOpKind::Concat(c) => {
+                    if op.io.output_dtype == crate::ir::graph::DType::Fp16 {
+                        op.packed.biases = None;
+                        continue;
+                    }
                     let need_req = c.scales.iter().zip(c.zps.iter()).any(|(&cs, &cz)| {
                         (cs - op.io.output_scale).abs() > 1e-6 || cz != op.io.output_zp
                     });
@@ -269,6 +294,10 @@ impl SchedulePass for PackCoefsPass {
                     }
                 }
                 ScheduledOpKind::SpatialConcat(sc) => {
+                    if op.io.output_dtype == crate::ir::graph::DType::Fp16 {
+                        op.packed.biases = None;
+                        continue;
+                    }
                     let need_req = sc.scales.iter().zip(sc.zps.iter()).any(|(&cs, &cz)| {
                         (cs - op.io.output_scale).abs() > 1e-6 || cz != op.io.output_zp
                     });
@@ -290,10 +319,8 @@ impl SchedulePass for PackCoefsPass {
                         if ew.input_b_is_const {
                             // Pack NCHW constant FP16 (or dequantized INT8) tensor into NC1HWC2 (C2=8).
                             let b_t = &prog.graph.tensors[ew.input_b_index];
-                            let b_raw = b_t
-                                .const_data
-                                .as_deref()
-                                .context("Constant FP16 Elementwise input_b missing const_data")?;
+                            let b_raw = b_t.const_data.as_deref();
+                            let b_f32 = b_t.fp32_const.as_deref();
                             let sb = &prog.eng.surfaces[ew.input_b_index];
                             let (h, w, c) = (
                                 sb.dims_nhwc[1] as usize,
@@ -310,9 +337,22 @@ impl SchedulePass for PackCoefsPass {
                                 for p in 0..hw {
                                     let idx = ch * hw + p;
                                     let f16_bytes = if b_t.dtype == crate::ir::graph::DType::Fp16 {
-                                        [b_raw[idx * 2], b_raw[idx * 2 + 1]]
+                                        let raw = b_raw.context("Constant FP16 Elementwise input_b missing const_data")?;
+                                        [raw[idx * 2], raw[idx * 2 + 1]]
+                                    } else if let Some(fp32) = b_f32.filter(|v| idx < v.len()) {
+                                        half::f16::from_f32(fp32[idx]).to_bits().to_le_bytes()
+                                    } else if b_t.dtype == crate::ir::graph::DType::Fp32 {
+                                        let raw = b_raw.context("Constant FP32 Elementwise input_b missing const_data")?;
+                                        let v = f32::from_le_bytes([
+                                            raw[idx * 4],
+                                            raw[idx * 4 + 1],
+                                            raw[idx * 4 + 2],
+                                            raw[idx * 4 + 3],
+                                        ]);
+                                        half::f16::from_f32(v).to_bits().to_le_bytes()
                                     } else {
-                                        let v = ((b_raw[idx] as i8 as i32) - ew.b_zp) as f32 * ew.b_scale;
+                                        let raw = b_raw.context("Constant INT8 Elementwise input_b missing const_data")?;
+                                        let v = ((raw[idx] as i8 as i32) - ew.b_zp) as f32 * ew.b_scale;
                                         half::f16::from_f32(v).to_bits().to_le_bytes()
                                     };
                                     let off = dst_base + p * 16 + lane * 2;

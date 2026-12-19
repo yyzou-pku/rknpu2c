@@ -57,43 +57,103 @@ impl MixedPrecisionPass {
     }
 
     fn op_supports_fp16(op: &GraphOp, graph: &Graph, inputs: &[TensorId], outputs: &[TensorId]) -> bool {
-        // Require > 8 output channels (>= 2 FP16 surfaces) so dual-surface FP16->I8 and
-        // 2-surface DPU WDMA paths are always valid on RV1126B F3.
         let out_c = outputs
             .first()
             .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
             .unwrap_or(0);
-        if out_c <= 8 {
+        if out_c == 0 {
             return false;
         }
         match op {
-            GraphOp::Add | GraphOp::Mul | GraphOp::Max { .. } => {
-                // Require canonical 4D per-pixel activation inputs (matching verified F3 FP16 EW mode).
-                inputs.len() >= 2
-                    && graph.tensors[inputs[0].0].shape.len() == 4
-                    && graph.tensors[inputs[0].0].shape == graph.tensors[inputs[1].0].shape
-                    && graph.tensors[inputs[0].0].role != TensorRole::Constant
-                    && graph.tensors[inputs[1].0].role != TensorRole::Constant
+            GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => {
+                if inputs.len() < 2 {
+                    return false;
+                }
+                let t0 = &graph.tensors[inputs[0].0];
+                let t1 = &graph.tensors[inputs[1].0];
+                if t0.shape.len() != 4 || t1.shape.len() != 4 {
+                    return false;
+                }
+                // Sub is non-commutative: LHS must be an activation tensor.
+                if matches!(op, GraphOp::Sub) && t0.role == TensorRole::Constant {
+                    return false;
+                }
+                if t0.role == TensorRole::Constant && t1.role == TensorRole::Constant {
+                    return false;
+                }
+                let s0 = &t0.shape;
+                let s1 = &t1.shape;
+                let same = s0 == s1;
+                let per_ch = s0[1] == s1[1] && ((s0[2] == 1 && s0[3] == 1) || (s1[2] == 1 && s1[3] == 1));
+                let per_pix = s0[2] == s1[2] && s0[3] == s1[3] && (s0[1] == 1 || s1[1] == 1);
+                same || per_ch || per_pix
+            }
+            GraphOp::MaxPool { .. } => {
+                inputs.first().is_some_and(|t| graph.tensors[t.0].shape.len() == 4)
+            }
+            GraphOp::Concat { axis } => {
+                if *axis == 1 {
+                    !inputs.is_empty()
+                        && inputs.iter().all(|t| {
+                            let s = &graph.tensors[t.0].shape;
+                            s.len() == 4 && s[1] % 8 == 0 && s[1] > 0
+                        })
+                        && inputs
+                            .iter()
+                            .map(|t| graph.tensors[t.0].shape[1])
+                            .sum::<usize>()
+                            == out_c
+                } else if *axis == 2 {
+                    !inputs.is_empty()
+                        && inputs.iter().all(|t| {
+                            let s = &graph.tensors[t.0].shape;
+                            s.len() == 4 && s[1] == out_c
+                        })
+                } else {
+                    false
+                }
+            }
+            GraphOp::SpatialSlice { .. }
+            | GraphOp::SpatialCrop2D { .. }
+            | GraphOp::SpatialScatter2D { .. } => {
+                inputs.first().is_some_and(|t| graph.tensors[t.0].shape.len() == 4)
+            }
+            GraphOp::ResizeNearest { scale_h, scale_w } => {
+                *scale_h == *scale_w
+                    && matches!(*scale_h, 2 | 4 | 8)
+                    && inputs.first().is_some_and(|t| graph.tensors[t.0].shape.len() == 4)
             }
             GraphOp::Conv { group, .. } => {
-                // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT),
-                // excluding tight <=4ch first-conv paths.
-                let in_c = inputs
-                    .first()
-                    .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
-                    .unwrap_or(0);
+                // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT).
+                // CNA FP16 weight atoms are aligned to 16 input channels (>= 2 FP16 surfaces),
+                // so require `in_c > 8` to avoid reading past a 1-surface input buffer.
+                let in_t = inputs.first().map(|t| &graph.tensors[t.0]);
+                let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
                 let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0 && in_c % 16 == 0);
                 let static_wt = inputs
                     .get(1)
                     .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
                     .unwrap_or(false);
-                let in_w = inputs
-                    .first()
-                    .and_then(|t| graph.tensors[t.0].shape.get(3).copied())
-                    .unwrap_or(1) as u32;
+                let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
                 let eps_fp16 = crate::backend::task_split::entries_per_slice(in_w, (in_c as u32) * 2);
                 let fits_cbuf = eps_fp16 <= 6 * 512;
-                ok_grp && in_c > 4 && static_wt && inputs.len() >= 3 && fits_cbuf
+                ok_grp && in_c > 8 && static_wt && inputs.len() >= 3 && fits_cbuf
+            }
+            GraphOp::ConvTranspose { stride, pads, .. } => {
+                let in_t = inputs.first().map(|t| &graph.tensors[t.0]);
+                let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
+                let w_shape = inputs.get(1).map(|t| &graph.tensors[t.0].shape);
+                let static_wt = inputs
+                    .get(1)
+                    .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
+                    .unwrap_or(false);
+                let is_2x2_s2 = *stride == [2, 2]
+                    && *pads == [0, 0, 0, 0]
+                    && w_shape.is_some_and(|s| s.len() == 4 && s[2] == 2 && s[3] == 2);
+                let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
+                let eps_fp16 = crate::backend::task_split::entries_per_slice(in_w, (in_c as u32) * 2);
+                let fits_cbuf = eps_fp16 <= 6 * 512;
+                is_2x2_s2 && in_c > 8 && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             _ => false,
         }
@@ -254,7 +314,7 @@ impl GraphPass for MixedPrecisionPass {
         }
 
         for &nid in &fp16_nodes {
-            if let Some(&out_tid) = graph.nodes[nid.0].outputs.first() {
+            for &out_tid in &graph.nodes[nid.0].outputs {
                 let t = &mut graph.tensors[out_tid.0];
                 if t.dtype != DType::Fp16 {
                     orig_quant.insert(out_tid, (t.dtype, t.quant.clone()));
@@ -296,9 +356,12 @@ impl GraphPass for MixedPrecisionPass {
                     .is_some_and(|&t| graph.tensors[t.0].dtype == DType::Fp16);
             let is_cvt = matches!(node.op, GraphOp::DataConvert { .. });
 
-            // If a Conv node is promoted to FP16, convert its INT8 weights & INT32 biases to F32
-            // using the original input and weight QuantParams before input edges are rewritten.
-            if node_is_fp16 && matches!(node.op, GraphOp::Conv { .. }) && node.inputs.len() >= 3 {
+            // If a Conv / ConvTranspose node is promoted to FP16, convert its INT8 weights & INT32
+            // biases to F32 using the original input and weight QuantParams before input edges are rewritten.
+            if node_is_fp16
+                && matches!(node.op, GraphOp::Conv { .. } | GraphOp::ConvTranspose { .. })
+                && node.inputs.len() >= 3
+            {
                 let x_tid = node.inputs[0];
                 let w_tid = node.inputs[1];
                 let b_tid = node.inputs[2];
@@ -314,7 +377,12 @@ impl GraphPass for MixedPrecisionPass {
                 if graph.tensors[w_tid.0].dtype != DType::Fp32 {
                     let w_t = &graph.tensors[w_tid.0];
                     let w_shape = w_t.shape.clone();
-                    let oc = w_shape.first().copied().unwrap_or(1);
+                    let is_deconv = matches!(node.op, GraphOp::ConvTranspose { .. });
+                    let oc = if is_deconv {
+                        w_shape.get(1).copied().unwrap_or(1)
+                    } else {
+                        w_shape.first().copied().unwrap_or(1)
+                    };
                     let w_raw = w_t.const_data.clone().unwrap_or_default();
                     let w_signed = w_t.dtype.is_signed();
                     let (w_scales, w_zps): (Vec<f32>, Vec<i32>) = match &w_t.quant {

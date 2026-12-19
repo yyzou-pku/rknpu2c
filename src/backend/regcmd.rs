@@ -444,7 +444,8 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
     let surf_stride = oh * ow;
     let ew_cfg = match ew.op {
         crate::ir::engine::EwOpKind::Mul => 0x010f_4194,
-        crate::ir::engine::EwOpKind::Max => 0x0002_c0e0, // FP16 EW Max (ALU op=max)
+        crate::ir::engine::EwOpKind::Max => 0x0000_c0c0, // FP16 EW Max (ALU op=max)
+        crate::ir::engine::EwOpKind::Sub => 0x0004_c0c0, // FP16 EW Sub (ALU op=minus)
         _ => 0x0002_c0c0,                                // FP16 EW Add
     };
     let (erdma_mode, erdma_stride) = match ew.broadcast {
@@ -746,7 +747,13 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
     let kh = if pool.kh > 0 { pool.kh } else { 5 };
     let sy = if pool.stride_y > 0 { pool.stride_y } else { 1 };
     let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
-    let pv = (pool.pad_val as u32) & 0x7ffff;
+    let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
+    let pv = if is_fp16 {
+        // IEEE-754 FP16 -65504.0 (0xfbff) so padded border elements never beat negative activations.
+        0xfbffu32
+    } else {
+        (pool.pad_val as u32) & 0x7ffff
+    };
     let out_plane = io.output_height * io.output_width * 16;
     let in_line = io.input_width * 16;
     let in_plane = io.input_height * io.input_width * 16;
@@ -771,7 +778,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
         .operation_mode_cfg(|w| {
             w.pool_mode(1)
                 .rdma_en(true)
-                .in_precision(0)
+                .in_precision(if is_fp16 { 2 } else { 0 })
                 .ow_skip(io.output_width - ow)
         })
         .pooling_kernel_cfg(|w| {
@@ -797,7 +804,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
         .padding_value_7(|w| w.bits18_0(pv))
         .dst_base_addr_raw(addrs.output_addr + task.output_offset)
         .dst_surf_stride_raw(out_plane)
-        .data_format_raw(out_plane)
+        .data_format_raw(out_plane | if is_fp16 { 2 } else { 0 })
         .misc_ctrl_raw(0);
     cmd.ppu_rdma()
         .cube_in_width(|w| w.bits12_0(iw - 1))
@@ -806,7 +813,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
         .src_base_addr_raw(addrs.input_addr + task.input_offset)
         .src_line_stride_raw(in_line)
         .src_surf_stride_raw(in_plane)
-        .rdma_cfg(|w| w.bits6_4(4));
+        .rdma_cfg(|w| w.bits6_4(4).in_precision(if is_fp16 { 2 } else { 0 }));
     cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
 }
 
@@ -820,6 +827,7 @@ fn emit_spatial_crop_2d(
     let (full_iw, full_ih, c) = (io.input_width, io.input_height, io.input_channels);
     let (cw, ch) = (crop.w, crop.h);
     let sw = if task.input_banks > 0 { task.input_banks } else { cw };
+    let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
     let in_off = (crop.y0 * full_iw + crop.x0) * 16 + task.input_offset;
     let in_line = full_iw * 16;
     let in_plane = full_ih * full_iw * 16;
@@ -842,7 +850,12 @@ fn emit_spatial_crop_2d(
         .data_cube_out_width(|w| w.bits12_0(sw - 1))
         .data_cube_out_height(|w| w.bits12_0(ch - 1))
         .data_cube_out_channel(|w| w.bits12_0(c - 1))
-        .operation_mode_cfg(|w| w.pool_mode(1).rdma_en(true).in_precision(0).ow_skip(cw - sw))
+        .operation_mode_cfg(|w| {
+            w.pool_mode(1)
+                .rdma_en(true)
+                .in_precision(if is_fp16 { 2 } else { 0 })
+                .ow_skip(cw - sw)
+        })
         .pooling_kernel_cfg_raw(0)
         .recip_kernel_width_raw(0)
         .recip_kernel_height_raw(0)
@@ -856,7 +869,7 @@ fn emit_spatial_crop_2d(
         .padding_value_7_raw(0)
         .dst_base_addr_raw(addrs.output_addr + task.output_offset)
         .dst_surf_stride_raw(out_plane)
-        .data_format_raw(out_plane)
+        .data_format_raw(out_plane | if is_fp16 { 2 } else { 0 })
         .misc_ctrl_raw(0);
     cmd.ppu_rdma()
         .cube_in_width(|w| w.bits12_0(sw - 1))
@@ -865,7 +878,7 @@ fn emit_spatial_crop_2d(
         .src_base_addr_raw(addrs.input_addr + in_off)
         .src_line_stride_raw(in_line)
         .src_surf_stride_raw(in_plane)
-        .rdma_cfg(|w| w.bits6_4(4));
+        .rdma_cfg(|w| w.bits6_4(4).in_precision(if is_fp16 { 2 } else { 0 }));
     cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
 }
 
@@ -882,6 +895,7 @@ fn emit_spatial_scatter_2d(
     let (tw, th, c) = (sc.tile_w, sc.tile_h, io.output_channels);
     let sw = if task.input_banks > 0 { task.input_banks } else { tw };
     let (full_ow, full_oh) = (io.output_width, io.output_height);
+    let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
     let out_off = (wy * th * full_ow + wx * tw) * 16 + task.output_offset;
     let in_line = tw * 16;
     let in_plane = th * tw * 16;
@@ -907,7 +921,7 @@ fn emit_spatial_scatter_2d(
         .operation_mode_cfg(|w| {
             w.pool_mode(1)
                 .rdma_en(true)
-                .in_precision(0)
+                .in_precision(if is_fp16 { 2 } else { 0 })
                 .ow_skip(full_ow - sw)
         })
         .pooling_kernel_cfg_raw(0)
@@ -923,7 +937,7 @@ fn emit_spatial_scatter_2d(
         .padding_value_7_raw(0)
         .dst_base_addr_raw(addrs.output_addr + out_off)
         .dst_surf_stride_raw(out_plane)
-        .data_format_raw(out_plane)
+        .data_format_raw(out_plane | if is_fp16 { 2 } else { 0 })
         .misc_ctrl_raw(0);
     cmd.ppu_rdma()
         .cube_in_width(|w| w.bits12_0(sw - 1))
@@ -932,7 +946,7 @@ fn emit_spatial_scatter_2d(
         .src_base_addr_raw(addrs.input_addr + task.input_offset)
         .src_line_stride_raw(in_line)
         .src_surf_stride_raw(in_plane)
-        .rdma_cfg(|w| w.bits6_4(4));
+        .rdma_cfg(|w| w.bits6_4(4).in_precision(if is_fp16 { 2 } else { 0 }));
     cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
 }
 
@@ -941,9 +955,11 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     let (ow, oh) = (io.output_width, io.output_height);
     let k = task.num as usize;
     let c = concat.channels[k];
+    let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16
+        && io.output_dtype == crate::ir::graph::DType::Fp16;
     let in_sc = *concat.scales.get(k).unwrap_or(&io.output_scale);
     let in_zp = *concat.zps.get(k).unwrap_or(&io.output_zp);
-    let need_requant = (in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp;
+    let need_requant = !is_fp16 && ((in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp);
     let surf = oh * ow;
 
     // Note: DPU_BS_CFG_SCALAR_BRDMA uses scalar-broadcast BRDMA (one 64B slot per concat branch).
@@ -952,7 +968,14 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
-    cmd.dpu().data_format(|w| w);
+    cmd.dpu().data_format(|w| {
+        if is_fp16 {
+            w.bits31_29(pac::dpu::data_format::DpuPrecision::Fp16)
+                .bits2_0(pac::dpu::data_format::DpuPrecision::Fp16)
+        } else {
+            w
+        }
+    });
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(surf);
@@ -1009,7 +1032,13 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu_rdma().erdma_cfg(|w| w.erdma_disable(true));
     cmd.dpu_rdma().ew_base_addr_raw(0);
     cmd.dpu_rdma().ew_surf_stride_raw(0);
-    cmd.dpu_rdma().feature_mode_cfg(|w| w.feat_rdma_en(true).flying_mode(true));
+    cmd.dpu_rdma().feature_mode_cfg(|w| {
+        if is_fp16 {
+            w.in_precision(2).proc_precision(2).feat_rdma_en(true).flying_mode(true)
+        } else {
+            w.feat_rdma_en(true).flying_mode(true)
+        }
+    });
     cmd.dpu_rdma()
         .src_dma_cfg_raw(0)
         .surf_notch_raw(0)
@@ -1036,17 +1065,26 @@ fn emit_spatial_concat(
     } else {
         io.output_channels
     };
+    let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16
+        && io.output_dtype == crate::ir::graph::DType::Fp16;
     let dst_surf = io.output_height * io.output_width;
     let in_sc = *sc.scales.get(k).unwrap_or(&io.output_scale);
     let in_zp = *sc.zps.get(k).unwrap_or(&io.output_zp);
-    let need_requant = (in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp;
+    let need_requant = !is_fp16 && ((in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp);
 
     let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31));
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
-    cmd.dpu().data_format(|w| w);
+    cmd.dpu().data_format(|w| {
+        if is_fp16 {
+            w.bits31_29(pac::dpu::data_format::DpuPrecision::Fp16)
+                .bits2_0(pac::dpu::data_format::DpuPrecision::Fp16)
+        } else {
+            w
+        }
+    });
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(dst_surf);
@@ -1103,7 +1141,13 @@ fn emit_spatial_concat(
     cmd.dpu_rdma().erdma_cfg(|w| w.erdma_disable(true));
     cmd.dpu_rdma().ew_base_addr_raw(0);
     cmd.dpu_rdma().ew_surf_stride_raw(0);
-    cmd.dpu_rdma().feature_mode_cfg(|w| w.feat_rdma_en(true).flying_mode(true));
+    cmd.dpu_rdma().feature_mode_cfg(|w| {
+        if is_fp16 {
+            w.in_precision(2).proc_precision(2).feat_rdma_en(true).flying_mode(true)
+        } else {
+            w.feat_rdma_en(true).flying_mode(true)
+        }
+    });
     cmd.dpu_rdma()
         .src_dma_cfg_raw(0)
         .surf_notch_raw(0)
@@ -1129,13 +1173,22 @@ fn emit_spatial_slice(
     } else {
         io.output_channels
     };
+    let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16
+        && io.output_dtype == crate::ir::graph::DType::Fp16;
     let dst_surf = bw * bh;
     let surf_notch = ss.src_surf.saturating_sub(bw * bh);
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
-    cmd.dpu().data_format(|w| w);
+    cmd.dpu().data_format(|w| {
+        if is_fp16 {
+            w.bits31_29(pac::dpu::data_format::DpuPrecision::Fp16)
+                .bits2_0(pac::dpu::data_format::DpuPrecision::Fp16)
+        } else {
+            w
+        }
+    });
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(dst_surf);
@@ -1188,7 +1241,13 @@ fn emit_spatial_slice(
     cmd.dpu_rdma().erdma_cfg(|w| w.erdma_disable(true));
     cmd.dpu_rdma().ew_base_addr_raw(0);
     cmd.dpu_rdma().ew_surf_stride_raw(0);
-    cmd.dpu_rdma().feature_mode_cfg(|w| w.feat_rdma_en(true).flying_mode(true));
+    cmd.dpu_rdma().feature_mode_cfg(|w| {
+        if is_fp16 {
+            w.in_precision(2).proc_precision(2).feat_rdma_en(true).flying_mode(true)
+        } else {
+            w.feat_rdma_en(true).flying_mode(true)
+        }
+    });
     cmd.dpu_rdma().src_dma_cfg_raw(0);
     cmd.dpu_rdma().surf_notch_raw(surf_notch);
     cmd.dpu_rdma().f3_rdma_ext0_raw(0);
@@ -1753,7 +1812,12 @@ fn emit_conv_normal(
         cmd.dpu().bn_clip2_max_raw(i32::MAX as u32);
         cmd.dpu().ew_alu_clip_min_raw(if do_relu { 0 } else { i32::MIN as u32 });
         cmd.dpu().ew_alu_clip_max_raw(i32::MAX as u32);
-        cmd.dpu().ew_cfg(|w| w.ew_bypass(!do_lut).ew_lut_bypass(!do_lut));
+        let do_ew_add = conv.ew_add.is_some() && !do_lut;
+        if do_ew_add {
+            cmd.dpu().ew_cfg_raw(0x0002_c0c0); // FP16 EW Add
+        } else {
+            cmd.dpu().ew_cfg(|w| w.ew_bypass(!do_lut).ew_lut_bypass(!do_lut));
+        }
         cmd.dpu().ew_cvt_offset_value_raw(0);
         cmd.dpu().ew_cvt_scale_value_raw(1);
         cmd.dpu().ew_clip_min_raw(i32::MIN as u32);
@@ -1804,20 +1868,55 @@ fn emit_conv_normal(
                 .bn_base_addr_raw(0)
                 .bn_coeff_addr_raw(0);
         }
-        cmd.dpu_rdma().erdma_cfg(|w| {
-            w.erdma_disable(true)
-                .bits6_4(if dw || do_lut { 4 } else { 0 })
-        });
-        cmd.dpu_rdma().ew_base_addr_raw(0);
-        cmd.dpu_rdma().ew_surf_stride_raw(0);
-        cmd.dpu_rdma().feature_mode_cfg(|w| w.core_in_en(true).in_precision(2).proc_precision(2).mrdma_disable(true).conv_mode(dw as u32));
-        cmd.dpu_rdma()
-            .src_dma_cfg_raw(0)
-            .surf_notch_raw(0)
-            .f3_rdma_ext0_raw(0)
-            .f3_rdma_ext1_raw(0)
-            .f3_rdma_ext2_raw(0)
-            .f3_rdma_ext3_raw(0);
+        if do_ew_add {
+            let surf_mult = if dw { 4u32 } else { 2u32 };
+            let notch = ow * (surf_mult * full_oh - win_orows);
+            cmd.dpu_rdma().erdma_cfg(|w| {
+                w.erdma_disable(false)
+                    .erdma_data_mode(1)
+                    .bits29_28(if dw { 2 } else { 1 })
+                    .bits6_4(4)
+                    .erdma_data_size(2)
+            });
+            cmd.dpu_rdma().ew_base_addr_raw(addrs.input_b_addr + task.output_offset);
+            cmd.dpu_rdma().ew_surf_stride_raw(ow * full_oh);
+            cmd.dpu_rdma().feature_mode_cfg(|w| {
+                w.core_in_en(true)
+                    .in_precision(2)
+                    .proc_precision(2)
+                    .mrdma_disable(true)
+                    .feat_rdma_en(true)
+                    .conv_mode(dw as u32)
+            });
+            cmd.dpu_rdma()
+                .src_dma_cfg_raw(0)
+                .surf_notch_raw(notch)
+                .f3_rdma_ext0_raw(0)
+                .f3_rdma_ext1_raw(notch)
+                .f3_rdma_ext2_raw(0)
+                .f3_rdma_ext3_raw(0);
+        } else {
+            cmd.dpu_rdma().erdma_cfg(|w| {
+                w.erdma_disable(true)
+                    .bits6_4(if dw || do_lut { 4 } else { 0 })
+            });
+            cmd.dpu_rdma().ew_base_addr_raw(0);
+            cmd.dpu_rdma().ew_surf_stride_raw(0);
+            cmd.dpu_rdma().feature_mode_cfg(|w| {
+                w.core_in_en(true)
+                    .in_precision(2)
+                    .proc_precision(2)
+                    .mrdma_disable(true)
+                    .conv_mode(dw as u32)
+            });
+            cmd.dpu_rdma()
+                .src_dma_cfg_raw(0)
+                .surf_notch_raw(0)
+                .f3_rdma_ext0_raw(0)
+                .f3_rdma_ext1_raw(0)
+                .f3_rdma_ext2_raw(0)
+                .f3_rdma_ext3_raw(0);
+        }
     } else {
         let fc_4x4 = is_fc_4x4_rgb(io, conv);
         let fc_3x3 = is_fc_3x3_rgb(io, conv);
@@ -2302,7 +2401,6 @@ fn emit_conv_normal(
 }
 
 pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyhow::Result<()> {
-    use crate::ir::engine::EwOpKind;
     use crate::ir::graph::DType;
 
     let is_8bit = |dt: DType| matches!(dt, DType::Int8 | DType::UInt8);
@@ -2336,9 +2434,6 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
             if is_8bit(in_dt) && is_8bit(out_dt) {
                 Ok(())
             } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {
-                if ew.op == EwOpKind::Sub {
-                    anyhow::bail!("FP16 Elementwise Sub is not yet implemented on RV1126B F3")
-                }
                 Ok(())
             } else {
                 anyhow::bail!(
@@ -2353,14 +2448,8 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
             if is_8bit(in_dt) && is_8bit(out_dt) {
                 Ok(())
             } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {
-                if conv.is_deconv {
-                    anyhow::bail!("FP16 ConvTranspose is not yet implemented on RV1126B F3");
-                }
                 if conv.dynamic_weight.is_some() {
                     anyhow::bail!("FP16 DynamicConv / DynamicMatMul is not yet implemented on RV1126B F3");
-                }
-                if conv.ew_add.is_some() {
-                    anyhow::bail!("FP16 fused Conv+Add is not yet implemented on RV1126B F3");
                 }
                 if conv.depthwise && io.input_channels % 16 != 0 {
                     anyhow::bail!(
@@ -2383,10 +2472,21 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
         | ScheduledOpKind::Concat(_)
         | ScheduledOpKind::SpatialConcat(_)
         | ScheduledOpKind::SpatialSlice(_)
-        | ScheduledOpKind::AtomTranspose(_)
         | ScheduledOpKind::SpatialCrop2D(_)
         | ScheduledOpKind::SpatialScatter2D(_)
         | ScheduledOpKind::Resize => {
+            if (is_8bit(in_dt) && is_8bit(out_dt)) || (in_dt == DType::Fp16 && out_dt == DType::Fp16) {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Unsupported dtype for {:?}: {:?} -> {:?}",
+                    std::mem::discriminant(kind),
+                    in_dt,
+                    out_dt
+                )
+            }
+        }
+        ScheduledOpKind::AtomTranspose(_) => {
             if is_8bit(in_dt) && is_8bit(out_dt) {
                 Ok(())
             } else {
@@ -2531,10 +2631,10 @@ mod tests {
         };
 
         // Unsupported FP16 ops must return Err
-        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Resize).is_err());
-        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::MaxPool(pool)).is_err());
-        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Sub))).is_err());
-        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(true))).is_err());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Resize).is_ok());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::MaxPool(pool)).is_ok());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Sub))).is_ok());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(true))).is_ok());
 
         // Supported FP16 ops must pass
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add))).is_ok());
