@@ -13,7 +13,7 @@ fn is_layout_invariant_op(g: &OnnxGraph, oid: crate::ir::onnx::OpId, cur_vid: Va
     let op = g.op(oid);
     match op.op_type.as_str() {
         "Relu" | "Sigmoid" | "Tanh" | "LeakyRelu" | "Silu" | "HardSigmoid" | "HardSwish"
-        | "Gelu" | "Erf" | "Abs" | "Neg" | "Sqrt" | "Exp" | "Floor" | "Ceil" => {
+        | "Gelu" | "QuickGelu" | "Erf" | "Abs" | "Neg" | "Sqrt" | "Exp" | "Floor" | "Ceil" => {
             op.inputs.len() == 1 && op.inputs[0] == cur_vid && op.outputs.len() == 1
         }
         "Clip" => {

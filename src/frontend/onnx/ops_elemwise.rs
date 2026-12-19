@@ -187,6 +187,10 @@ impl<'a> ImportCtx<'a> {
                 let (x, y) = self.unary_io(n)?;
                 self.graph.emit_gelu(node_name, x, y);
             }
+            "QuickGelu" => {
+                let (x, y) = self.unary_io(n)?;
+                self.graph.emit_quick_gelu(node_name, x, y);
+            }
             "LpNormalization" => {
                 let (x, y) = self.unary_io(n)?;
                 self.graph.emit_l2_norm(node_name, x, y);

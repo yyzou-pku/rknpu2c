@@ -868,6 +868,7 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                 continue;
             }
             GraphOp::Gelu
+            | GraphOp::QuickGelu
             | GraphOp::Relu
             | GraphOp::Sigmoid
             | GraphOp::HardSwish
@@ -892,7 +893,7 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                         views.insert(y, NdView::Nlc { tid: y, win_grid });
                     }
                     _ => {
-                        if matches!(n.op, GraphOp::Gelu)
+                        if matches!(n.op, GraphOp::Gelu | GraphOp::QuickGelu)
                             && graph.tensors[x.0].shape.len() == 4
                             && graph.tensors[x.0].shape[3] == 1
                             && graph.tensors[y.0].shape.len() == 3

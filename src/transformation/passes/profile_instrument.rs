@@ -49,6 +49,7 @@ fn format_op_type(k: &ScheduledOpKind) -> String {
                 ActKind::Relu => format!("{base}+ReLU"),
                 ActKind::Silu => format!("{base}+SiLU"),
                 ActKind::Gelu => format!("{base}+GELU"),
+                ActKind::QuickGelu => format!("{base}+QuickGELU"),
                 ActKind::HardSigmoid { .. } => format!("{base}+HardSigmoid"),
                 ActKind::HardSigmoidPlusOne { .. } => format!("{base}+HardSigmoid1p"),
                 ActKind::HardSwish => format!("{base}+HardSwish"),
@@ -303,9 +304,23 @@ impl SchedulePass for ProfileInstrumentPass {
                     .as_ref()
                     .map(|w| w.len() as u64 / n_op_tasks)
                     .unwrap_or(0);
+                let extra_rd_elems: u64 = match &cur_op.kind {
+                    ScheduledOpKind::Conv(c) if c.ew_add.is_some() => {
+                        cur_op.io.output_height as u64
+                            * cur_op.io.output_width as u64
+                            * cur_op.io.output_channels as u64
+                    }
+                    ScheduledOpKind::Elementwise(ew) if !ew.input_b_is_const => {
+                        cur_op.io.input_height as u64
+                            * cur_op.io.input_width as u64
+                            * cur_op.io.input_channels as u64
+                    }
+                    _ => 0,
+                };
                 let act_bytes = ((cur_op.io.input_height as u64
                     * cur_op.io.input_width as u64
                     * cur_op.io.input_channels as u64
+                    + extra_rd_elems
                     + cur_op.io.output_height as u64
                         * cur_op.io.output_width as u64
                         * cur_op.io.output_channels as u64)

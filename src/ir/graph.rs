@@ -114,6 +114,7 @@ pub enum ActKind {
     Relu,
     Silu,
     Gelu,
+    QuickGelu,
     /// Parameterized HardSigmoid: clamp(alpha * x + beta, 0, 1).
     /// Stored as f32::to_bits() so ActKind remains Copy + Eq + Hash.
     HardSigmoid { alpha_bits: u32, beta_bits: u32 },
@@ -210,6 +211,7 @@ impl ActKind {
         match self {
             ActKind::Silu => x / (1.0 + (-x).exp()),
             ActKind::Gelu => 0.5 * x * (1.0 + erf_approx(x / std::f64::consts::SQRT_2)),
+            ActKind::QuickGelu => x / (1.0 + (-1.702 * x).exp()),
             ActKind::HardSigmoid { alpha_bits, beta_bits } => {
                 let a = f32::from_bits(alpha_bits) as f64;
                 let b = f32::from_bits(beta_bits) as f64;
@@ -277,6 +279,7 @@ impl ActKind {
         match self {
             ActKind::Silu => Some((5.80, self.eval(5.80), 1.0, 0.0)),
             ActKind::Gelu => Some((3.50, self.eval(3.50), 1.0, 0.0)),
+            ActKind::QuickGelu => Some((3.50, self.eval(3.50), 1.0, 0.0)),
             ActKind::HardSigmoid { alpha_bits, beta_bits } => {
                 let a = (f32::from_bits(alpha_bits) as f64).abs().max(1e-6);
                 let b = f32::from_bits(beta_bits) as f64;
@@ -506,6 +509,7 @@ define_graph_ops! {
     Sigmoid => emit_sigmoid(x) -> y [layout_preserving: true, elemwise: true],
     Relu => emit_relu(x) -> y [layout_preserving: true, elemwise: true],
     Gelu => emit_gelu(x) -> y [layout_preserving: true, elemwise: true],
+    QuickGelu => emit_quick_gelu(x) -> y [layout_preserving: true, elemwise: true],
     HardSwish => emit_hard_swish(x) -> y [layout_preserving: true, elemwise: true],
     Tanh => emit_tanh(x) -> y [layout_preserving: true, elemwise: true],
     Log => emit_log(x) -> y [layout_preserving: true, elemwise: true],

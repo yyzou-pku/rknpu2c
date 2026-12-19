@@ -963,6 +963,7 @@ impl GraphPass for NdTo4dPass {
                     GraphOp::Relu
                     | GraphOp::Sigmoid
                     | GraphOp::Gelu
+                    | GraphOp::QuickGelu
                     | GraphOp::HardSwish
                     | GraphOp::Tanh
                     | GraphOp::HardSigmoid { .. }

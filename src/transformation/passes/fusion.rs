@@ -301,6 +301,7 @@ impl GraphPass for ActivationFusionPass {
                 let fused_act = match graph.node(uid).op {
                     GraphOp::Relu => Some(ActKind::Relu),
                     GraphOp::Gelu if is_conv_none => Some(ActKind::Gelu),
+                    GraphOp::QuickGelu if is_conv_none => Some(ActKind::QuickGelu),
                     GraphOp::HardSwish if is_conv_none => Some(ActKind::HardSwish),
                     GraphOp::Tanh if is_conv_none => Some(ActKind::Tanh),
                     GraphOp::UnaryAct { act } if is_conv_none => Some(act),

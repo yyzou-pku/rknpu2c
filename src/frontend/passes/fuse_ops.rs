@@ -250,6 +250,49 @@ impl OnnxPass for MacroOpFusePass {
             }
         }
 
+        // 2b. Fuse QuickGELU: Mul(x, Sigmoid(Mul(x, 1.702))) -> QuickGelu(x)
+        //     (used by OpenAI CLIP / ViT models; maps to a single hardware DPU LUT epilogue).
+        for oid in g.live_op_ids() {
+            if g.op(oid).dead || g.op(oid).op_type != "Sigmoid" || g.op(oid).inputs.len() != 1 {
+                continue;
+            }
+            let sig_in = g.op(oid).inputs[0];
+            let sig_out = g.op(oid).outputs[0];
+            let Some(m1_id) = g.val(sig_in).producer else { continue };
+            if g.op(m1_id).dead
+                || g.op(m1_id).op_type != "Mul"
+                || g.op(m1_id).inputs.len() != 2
+                || g.single_user(sig_in) != Some(oid)
+            {
+                continue;
+            }
+            let m1_ins = &g.op(m1_id).inputs;
+            let x_vid = if is_scalar_near(g, m1_ins[1], 1.702, 1e-3) {
+                m1_ins[0]
+            } else if is_scalar_near(g, m1_ins[0], 1.702, 1e-3) {
+                m1_ins[1]
+            } else {
+                continue;
+            };
+            let Some(m2_id) = g.single_user(sig_out) else { continue };
+            if g.op(m2_id).dead || g.op(m2_id).op_type != "Mul" || g.op(m2_id).inputs.len() != 2 {
+                continue;
+            }
+            let m2_ins = &g.op(m2_id).inputs;
+            if (m2_ins[0] == x_vid && m2_ins[1] == sig_out)
+                || (m2_ins[1] == x_vid && m2_ins[0] == sig_out)
+            {
+                let op = g.op_mut(m2_id);
+                op.op_type = "QuickGelu".to_string();
+                op.inputs = vec![x_vid];
+                op.attrs.clear();
+                for dead_id in [m1_id, oid] {
+                    g.erase_op(dead_id);
+                }
+                changed = true;
+            }
+        }
+
         // 3. Fuse standard LayerNormalization (axis = -1):
         //    mean = ReduceMean(x, axis=-1)
         //    xc   = Sub(x, mean)

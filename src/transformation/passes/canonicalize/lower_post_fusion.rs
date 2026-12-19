@@ -21,6 +21,7 @@ impl RewritePattern for LowerStandaloneActPattern {
         MatchScope::Ops(&[
             "Relu",
             "Gelu",
+            "QuickGelu",
             "HardSwish",
             "Tanh",
             "UnaryAct",
@@ -41,6 +42,7 @@ impl RewritePattern for LowerStandaloneActPattern {
         let act = match n.op {
             GraphOp::Relu => ActKind::Relu,
             GraphOp::Gelu => ActKind::Gelu,
+            GraphOp::QuickGelu => ActKind::QuickGelu,
             GraphOp::HardSwish => ActKind::HardSwish,
             GraphOp::Tanh => ActKind::Tanh,
             GraphOp::UnaryAct { act } => act,

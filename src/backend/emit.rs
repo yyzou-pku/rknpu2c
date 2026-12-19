@@ -81,6 +81,7 @@ pub fn emit_rknn_v1004(
                         ActKind::Relu => format!("{base}+ReLU"),
                         ActKind::Silu => format!("{base}+SiLU"),
                         ActKind::Gelu => format!("{base}+GELU"),
+                        ActKind::QuickGelu => format!("{base}+QuickGELU"),
                         ActKind::HardSigmoid { .. } => format!("{base}+HardSigmoid"),
                         ActKind::HardSigmoidPlusOne { .. } => format!("{base}+HardSigmoid1p"),
                         ActKind::HardSwish => format!("{base}+HardSwish"),
