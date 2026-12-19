@@ -493,8 +493,13 @@ pub fn lower_graph_to_engine(
                                     && eg.surfaces[cand_sid.0].dtype == DType::Fp16
                                     && eg.surfaces[other_sid.0].dtype == DType::Fp16
                                     && eg.surfaces[y.0].dtype == DType::Fp16;
-                                if all_fp16 {
+                                let dyn_has_scale = cna
+                                    .dynamic_weight
+                                    .is_some_and(|(_, _, sm)| (sm - 1.0).abs() > 1e-5);
+                                if all_fp16 && !dyn_has_scale {
                                     true
+                                } else if all_fp16 {
+                                    false
                                 } else {
                                     let in_sc = match &eg.surfaces[eg.nodes[conv_idx].inputs[0].0].quant
                                     {

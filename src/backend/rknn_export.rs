@@ -194,6 +194,7 @@ pub struct RknnIoFfi {
     pub is_signed: i32,
     pub is_input: i32,
     pub is_tight_rgb: i32,
+    pub is_fp16: i32,
     pub scratch_off: u32,
     pub byte_size: u32,
 }
@@ -219,7 +220,7 @@ pub fn write_rknn_v1004(
     io_list: &[RknnIoFfi],
     io_names: &[String],
     ops: &[RknnOpMeta],
-    fp16_io: bool,
+    _fp16_io: bool,
 ) -> std::io::Result<()> {
     let mut fb = FbBuilder::new(65536 + ops.len() * 512);
 
@@ -250,15 +251,18 @@ pub fn write_rknn_v1004(
         };
 
         let s_name = fb.string(&tname);
-        let (dtype, fmt, v_phys, v_log, v_sc, v_zp, byte_size) = if fp16_io {
+        let is_t_fp16 = io.is_fp16 != 0;
+        let (dtype, fmt, v_phys, v_log, v_sc, v_zp, byte_size) = if is_t_fp16 {
             let v_sc = fb.f32_vec(&[]);
             let v_zp = fb.i32_vec(&[]);
             if io.is_input != 0 {
-                let phys = [1u32, 1, io.dims[1], io.dims[2], io.dims[3]];
+                let c1 = if io.dims[3] == 1 { 1 } else { io.dims[3].div_ceil(8) };
+                let c2 = if io.dims[3] == 1 { 1 } else { 8 };
+                let phys = [1u32, c1, io.dims[1], io.dims[2], c2];
                 let log = [1u32, io.dims[3], io.dims[1], io.dims[2]];
                 let vp = fb.u32_vec(&phys);
                 let vl = fb.u32_vec(&log);
-                let bsz = io.dims[1] * io.dims[2] * io.dims[3] * 2;
+                let bsz = c1 * io.dims[1] * io.dims[2] * c2 * 2;
                 (10u8, 64u8, vp, vl, v_sc, v_zp, bsz)
             } else if io.dims[1] > 1 || io.dims[2] > 1 {
                 let c1 = io.dims[3].div_ceil(8);

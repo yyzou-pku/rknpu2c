@@ -1842,6 +1842,16 @@ fn emit_conv_normal(
             cmd.dpu().out_cvt_offset_raw(1);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
             cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+        } else if conv.dynamic_weight.is_some()
+            && (conv.weights_scale - 1.0).abs() > 1e-5
+            && conv.weights_scale > 0.0
+        {
+            let (fmul, tot_sh) = quantize_ratio_f64(conv.weights_scale as f64, 40);
+            let fp_sh = tot_sh.min(14);
+            let int_sh = tot_sh - fp_sh;
+            cmd.dpu().out_cvt_offset_raw(0);
+            cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
+            cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
         } else {
             cmd.dpu().out_cvt_offset_raw(0);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(1));
@@ -2228,7 +2238,8 @@ fn emit_conv_normal(
                 .wrb_limit_entry(|w| w.bank_num(wo.bank_num).end_bank(end_bank));
         }
 
-        let out_fp16 = ctx.fp16_io && ctx.is_last_op;
+        let out_fp16 = (ctx.fp16_io && ctx.is_last_op)
+            || io.output_dtype == crate::ir::graph::DType::Fp16;
         cmd.dpu().feature_mode_cfg(|w| {
             w.tp_en(true)
                 .conv_mode(dw as u32)
@@ -2318,11 +2329,15 @@ fn emit_conv_normal(
             cmd.dpu().out_cvt_scale_raw(omul);
             cmd.dpu().out_cvt_shift_raw(osh as u32);
         } else if out_fp16 {
-            let int_sh_base = shift - 1;
-            let fp_ratio = if int_sh_base < 64 {
-                ((cvt_scale as f64) / ((1u64 << int_sh_base) as f64)) * (io.output_scale as f64)
-            } else {
+            let fp_ratio = if io.output_dtype == crate::ir::graph::DType::Fp16 {
                 (io.input_scale as f64) * (conv.weights_scale as f64)
+            } else {
+                let int_sh_base = shift - 1;
+                if int_sh_base < 64 {
+                    ((cvt_scale as f64) / ((1u64 << int_sh_base) as f64)) * (io.output_scale as f64)
+                } else {
+                    (io.input_scale as f64) * (conv.weights_scale as f64)
+                }
             };
             let (fmul, tot_sh) = quantize_ratio_f64(fp_ratio, 40);
             let fp_sh = tot_sh.min(14);
@@ -2453,6 +2468,13 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
         }
         ScheduledOpKind::Conv(conv) => {
             if is_8bit(in_dt) && is_8bit(out_dt) {
+                Ok(())
+            } else if is_8bit(in_dt)
+                && out_dt == DType::Fp16
+                && !conv.is_deconv
+                && conv.dynamic_weight.is_none()
+                && conv.ew_add.is_none()
+            {
                 Ok(())
             } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {
                 if conv.depthwise && io.input_channels % 16 != 0 {
@@ -2633,10 +2655,15 @@ mod tests {
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add))).is_ok());
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_ok());
 
-        // Mixed I8 -> FP16 on Conv must fail (must go through I8ToFp16)
+        // Direct I8 -> FP16 output is supported on normal Conv (used for first-layer stems),
+        // while I8 -> FP16 deconv and FP16 -> I8 Conv remain rejected.
         io.input_dtype = DType::Int8;
-        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_err());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_ok());
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(true))).is_err());
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::I8ToFp16).is_ok());
+        io.input_dtype = DType::Fp16;
+        io.output_dtype = DType::Int8;
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_err());
     }
 
     #[test]

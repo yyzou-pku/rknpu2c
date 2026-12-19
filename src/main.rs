@@ -24,6 +24,10 @@ struct Cli {
     #[arg(long, default_value = "rv1126b")]
     soc: String,
 
+    /// Compile full model in FP16 precision (promotes all eligible ops to FP16 with native FP16 outputs; no `--cal` required)
+    #[arg(long)]
+    fp16: bool,
+
     /// Emit exact FP16 I/O
     #[arg(long)]
     fp16_io: bool,
@@ -166,22 +170,26 @@ fn main() -> Result<()> {
         eprintln!("--- Initial Graph IR ---\n{}", graph.dump());
     }
 
-    let fp16_layers: Vec<String> = cli
-        .fp16_layers
-        .as_deref()
-        .map(|s| {
-            s.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let fp16_layers: Vec<String> = if cli.fp16 {
+        vec!["*".to_string()]
+    } else {
+        cli.fp16_layers
+            .as_deref()
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let fp16_io = cli.fp16_io || cli.fp16;
 
     compile_graph_to_rknn_mixed(
         &mut graph,
         &target,
         &cli.output,
-        cli.fp16_io,
+        fp16_io,
         cli.dump_ir,
         &fp16_layers,
         cli.auto_hybrid,

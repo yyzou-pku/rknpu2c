@@ -129,7 +129,7 @@ impl MixedPrecisionPass {
                 scale_mul,
                 ..
             } => {
-                if inputs.len() < 2 || (*scale_mul - 1.0).abs() > 1e-5 || *oc < 2 || *oc % 2 != 0 {
+                if inputs.len() < 2 || *scale_mul <= 0.0 || *oc < 2 || *oc % 2 != 0 {
                     return false;
                 }
                 let x_t = &graph.tensors[inputs[0].0];
@@ -346,6 +346,76 @@ impl GraphPass for MixedPrecisionPass {
             }
         }
 
+        // When fp16_io is enabled, promote non-RGB graph inputs whose consumers are all FP16
+        // directly to FP16 so no I8ToFp16 boundary conversion is needed.
+        if self.fp16_io && graph.input_norm.is_none() {
+            for &in_tid in &graph.inputs {
+                let t = &graph.tensors[in_tid.0];
+                let c = t.shape.get(1).copied().unwrap_or(0);
+                if t.dtype == DType::Int8
+                    && t.shape.len() == 4
+                    && c > 8
+                    && !t.users.is_empty()
+                    && t.users.iter().all(|u| fp16_nodes.contains(u))
+                {
+                    let t_mut = &mut graph.tensors[in_tid.0];
+                    orig_quant.insert(in_tid, (t_mut.dtype, t_mut.quant.clone()));
+                    t_mut.dtype = DType::Fp16;
+                    t_mut.quant = QuantParam::None;
+                }
+            }
+        }
+
+        // In `--fp16` / `--fp16-io` mode, fuse INT8/UInt8 -> FP16 direct output on first-layer
+        // narrow-channel Conv stems (`in_c <= 8`, `act = None | Relu`) whose consumers are all
+        // promoted to FP16: eliminates `I8ToFp16` and avoids INT8 activation clipping on
+        // calibration-free `--fp16` builds.
+        let mut direct_fp16_out_nodes: HashSet<NodeId> = HashSet::new();
+        if self.fp16_io {
+            for node in &graph.nodes {
+                if node.dead || fp16_nodes.contains(&node.id) {
+                    continue;
+                }
+                if let GraphOp::Conv {
+                    group: 1,
+                    act: crate::ir::graph::ActKind::None | crate::ir::graph::ActKind::Relu,
+                    ..
+                } = node.op
+                {
+                    let in_t = node.inputs.first().map(|t| &graph.tensors[t.0]);
+                    let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
+                    let is_stem_input =
+                        in_c <= 8 && in_t.is_some_and(|t| t.role == TensorRole::Input);
+                    let static_wt = node
+                        .inputs
+                        .get(1)
+                        .is_some_and(|t| graph.tensors[t.0].role == TensorRole::Constant);
+                    if !is_stem_input || !static_wt || node.inputs.len() < 3 {
+                        continue;
+                    }
+                    if let Some(&out_tid) = node.outputs.first() {
+                        let users = &graph.tensors[out_tid.0].users;
+                        if graph.tensors[out_tid.0].dtype == DType::Int8
+                            && !users.is_empty()
+                            && users.iter().all(|u| fp16_nodes.contains(u))
+                        {
+                            direct_fp16_out_nodes.insert(node.id);
+                        }
+                    }
+                }
+            }
+        }
+        for &nid in &direct_fp16_out_nodes {
+            if let Some(&out_tid) = graph.nodes[nid.0].outputs.first() {
+                let t = &mut graph.tensors[out_tid.0];
+                if t.dtype != DType::Fp16 {
+                    orig_quant.insert(out_tid, (t.dtype, t.quant.clone()));
+                    t.dtype = DType::Fp16;
+                    t.quant = QuantParam::None;
+                }
+            }
+        }
+
         // 2. Rebuild node list in topological order, inserting deduplicated DataConvert nodes
         //    at every Int8 -> Fp16 and Fp16 -> Int8 boundary.
         let mut i8_to_fp16_cache: HashMap<TensorId, TensorId> = HashMap::new();
@@ -372,10 +442,11 @@ impl GraphPass for MixedPrecisionPass {
                 }
             }
             let node_is_fp16 = fp16_nodes.contains(&node.id)
-                || node
-                    .outputs
-                    .first()
-                    .is_some_and(|&t| graph.tensors[t.0].dtype == DType::Fp16);
+                || (!direct_fp16_out_nodes.contains(&node.id)
+                    && node
+                        .outputs
+                        .first()
+                        .is_some_and(|&t| graph.tensors[t.0].dtype == DType::Fp16));
             let is_cvt = matches!(node.op, GraphOp::DataConvert { .. });
 
             // If a Conv / ConvTranspose node is promoted to FP16, convert its INT8 weights & INT32

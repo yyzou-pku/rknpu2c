@@ -148,10 +148,15 @@ pub fn emit_rknn_v1004(
                 }
                 let dims = s.dims_nhwc;
                 let (scale, zp) = tensor_scale_zp(&s.quant);
-                let byte_size = dims[3].div_ceil(FEATURE_ATOMIC_SIZE)
-                    * dims[1]
-                    * dims[2]
-                    * FEATURE_ATOMIC_SIZE;
+                let is_fp16 = s.dtype == crate::ir::graph::DType::Fp16;
+                let byte_size = if is_fp16 {
+                    dims[3].div_ceil(8) * dims[1] * dims[2] * 16
+                } else {
+                    dims[3].div_ceil(FEATURE_ATOMIC_SIZE)
+                        * dims[1]
+                        * dims[2]
+                        * FEATURE_ATOMIC_SIZE
+                };
                 Some(RknnIoFfi {
                     dims,
                     scale,
@@ -159,6 +164,7 @@ pub fn emit_rknn_v1004(
                     is_signed: i32::from(s.dtype.is_signed()),
                     is_input: 0,
                     is_tight_rgb: 0,
+                    is_fp16: i32::from(is_fp16),
                     scratch_off: abs_off - prog.scratch_offset,
                     byte_size,
                 })
@@ -426,8 +432,12 @@ pub fn emit_rknn_v1004(
             });
         let abs_off = prog.tensor_addr(idx);
         let scratch_off = abs_off - prog.scratch_offset;
+        let is_fp16 = s.dtype == crate::ir::graph::DType::Fp16;
         let byte_size = if is_tight_rgb {
             dims[1] * dims[2] * 3
+        } else if is_fp16 {
+            let c1 = dims[3].div_ceil(8);
+            c1 * dims[1] * dims[2] * 16
         } else {
             let c1 = dims[3].div_ceil(FEATURE_ATOMIC_SIZE);
             c1 * dims[1] * dims[2] * FEATURE_ATOMIC_SIZE
@@ -444,6 +454,7 @@ pub fn emit_rknn_v1004(
             is_signed: if uses_u8_cvt { 0 } else { i32::from(s.dtype.is_signed()) },
             is_input: i32::from(is_in),
             is_tight_rgb: i32::from(is_tight_rgb),
+            is_fp16: i32::from(is_fp16),
             scratch_off,
             byte_size,
         });
