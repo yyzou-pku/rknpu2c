@@ -1493,9 +1493,10 @@ fn optimize_quant_params_with_meta(
             }
         }
 
-        // 3b. Align single-use input branches of `Concat` (all inputs) and `Where` (inputs[1..3])
-        //     to the output qparam to avoid redundant requantization.
+        // 3b. Align input branches of `Concat` (all inputs) and `Where` (inputs[1..3])
+        //     to the output qparam to avoid redundant requantization and unlock zero-copy Concat.
         for node in &g.node {
+            let is_concat = node.op_type() == "Concat";
             let branch_inputs: &[String] = match node.op_type() {
                 "Concat" => &node.input[..],
                 "Where" if node.input.len() >= 3 => &node.input[1..3],
@@ -1504,9 +1505,64 @@ fn optimize_quant_params_with_meta(
             let Some(out_name) = node.output.first().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some(&out_qp) = act_qparams.get(out_name.as_str()) else {
+            let Some(&orig_out_qp) = act_qparams.get(out_name.as_str()) else {
                 continue;
             };
+
+            let mut out_qp = orig_out_qp;
+            if is_concat && !g_outs.contains(out_name.as_str()) {
+                let in_qps: Vec<(f32, i8)> = branch_inputs
+                    .iter()
+                    .filter_map(|s| act_qparams.get(s.as_str()).copied())
+                    .filter(|qp| qp.0 > 0.0)
+                    .collect();
+                if in_qps.len() == branch_inputs.len() && !in_qps.is_empty() {
+                    // Rule A: if all branches already share the exact same (scale, zp)
+                    // (e.g. SPPF cv1 + MaxPool x3), inherit it losslessly.
+                    if in_qps.iter().all(|&qp| qp == in_qps[0]) {
+                        out_qp = in_qps[0];
+                        if act_qparams.get(out_name.as_str()) != Some(&out_qp) {
+                            act_qparams.insert(out_name.clone(), out_qp);
+                            opt_changed = true;
+                        }
+                    } else {
+                        // Rule B: when a Concat feeds only Conv/QLinearConv (e.g. C2f/FPN/PAN),
+                        // ensure its output range covers all branch ranges if percentile
+                        // calibration clipped the wider concat tensor tighter than a branch.
+                        let only_conv_consumers = g
+                            .node
+                            .iter()
+                            .filter(|n| n.input.iter().any(|i| i == out_name))
+                            .all(|n| n.op_type() == "Conv");
+                        let max_in_s = in_qps.iter().map(|qp| qp.0).fold(0.0f32, f32::max);
+                        let min_in_s = in_qps.iter().map(|qp| qp.0).fold(f32::INFINITY, f32::min);
+                        if only_conv_consumers
+                            && out_qp.0 < max_in_s * 0.999
+                            && max_in_s <= out_qp.0 * 1.20
+                            && max_in_s <= min_in_s * 1.35
+                        {
+                            let mut u_min = (-128 - out_qp.1 as i32) as f32 * out_qp.0;
+                            let mut u_max = (127 - out_qp.1 as i32) as f32 * out_qp.0;
+                            for &(s, zp) in &in_qps {
+                                u_min = u_min.min((-128 - zp as i32) as f32 * s);
+                                u_max = u_max.max((127 - zp as i32) as f32 * s);
+                            }
+                            let lo = u_min.min(0.0);
+                            let hi = u_max.max(0.0);
+                            let s = ((hi - lo) / 255.0).max(1e-7);
+                            let zp = (-128.0 - lo / s).round().clamp(-128.0, 127.0) as i8;
+                            if s <= out_qp.0 * 1.20 {
+                                out_qp = (s, zp);
+                                if act_qparams.get(out_name.as_str()) != Some(&out_qp) {
+                                    act_qparams.insert(out_name.clone(), out_qp);
+                                    opt_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for inp in branch_inputs {
                 if inp.is_empty() || g_ins.contains(inp.as_str()) || g_outs.contains(inp.as_str()) {
                     continue;
@@ -1521,11 +1577,14 @@ fn optimize_quant_params_with_meta(
                 {
                     continue;
                 }
-                // Walk backwards through single-use non-requantizing ops (Resize/MaxPool/etc.)
+                // Walk backwards through non-requantizing ops (Resize/MaxPool/etc.)
                 // to the requantizing producer (Conv/Relu/Add/etc.).
+                // For Split in C2f/C3k2 blocks, allow walking through Split when the scale
+                // expansion is modest (<= 1.6x) so the whole Split->Concat run becomes zero-copy.
                 let mut chain: Vec<String> = Vec::new();
                 let mut cur = inp.as_str();
                 let mut ok = true;
+                let mut crossed_split = false;
                 while !cur.is_empty() {
                     if g_ins.contains(cur) || g_outs.contains(cur) {
                         ok = false;
@@ -1536,14 +1595,29 @@ fn optimize_quant_params_with_meta(
                         break;
                     };
                     let pnode = &g.node[pi];
-                    // Do not walk backwards across multi-output `Split` or `Slice`: in YOLO
-                    // C2f/C3k2 blocks, `Split` feeds both a direct Concat shortcut and a
-                    // Bottleneck chain; overwriting `Split`'s input with Concat's wider scale
-                    // degrades the Bottleneck branch's quantization resolution.
+                    let is_split = is_concat
+                        && pnode.op_type() == "Split"
+                        && pnode
+                            .output
+                            .iter()
+                            .filter(|s| !s.is_empty())
+                            .all(|sout| branch_inputs.iter().any(|b| b == sout));
                     let is_passthrough = is_qparam_passthrough(pnode.op_type())
                         && !matches!(pnode.op_type(), "Split" | "Slice");
                     let uses = use_cnt.get(cur).copied().unwrap_or(0);
-                    if is_passthrough {
+                    if is_split {
+                        if out_qp.0 > in_qp.0 * 1.25 {
+                            ok = false;
+                            break;
+                        }
+                        crossed_split = true;
+                        for sout in &pnode.output {
+                            if !sout.is_empty() && !g_outs.contains(sout.as_str()) {
+                                chain.push(sout.clone());
+                            }
+                        }
+                        cur = pnode.input.first().map(|s| s.as_str()).unwrap_or("");
+                    } else if is_passthrough {
                         if uses != 1 {
                             ok = false;
                             break;
@@ -1551,7 +1625,8 @@ fn optimize_quant_params_with_meta(
                         chain.push(cur.to_string());
                         cur = pnode.input.first().map(|s| s.as_str()).unwrap_or("");
                     } else {
-                        if uses == 1 {
+                        let allow_multi = is_concat && crossed_split && out_qp.0 <= in_qp.0 * 1.25;
+                        if uses == 1 || allow_multi {
                             chain.push(cur.to_string());
                         } else {
                             ok = false;
