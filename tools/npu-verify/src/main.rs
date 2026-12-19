@@ -89,13 +89,18 @@ enum Command {
         #[arg(long)]
         profile_traffic: bool,
 
-        /// Compiler-emitted `<model>.profile.json` for single-submit hardware-timestamp profiling
+        /// Enable single-submit hardware-timestamp + 1us DDR bandwidth profiling and write CSV to this path
+        /// (auto-loads `<model>.profile.json` and also writes `<stem>.bw.csv`)
+        #[arg(long)]
+        profile: Option<PathBuf>,
+
+        /// Optional override path for `<model>.profile.json` when using `--profile`
         #[arg(long)]
         profile_meta: Option<PathBuf>,
 
-        /// Output CSV path for `--profile-meta` marker timestamps (default: `profile.csv`)
+        /// Lock CPU/NPU/DDR governors to `performance` during the run and restore on exit
         #[arg(long)]
-        profile_csv: Option<PathBuf>,
+        fix_freq: bool,
 
         /// Show top-N hottest entries in addition to sequential order (0 = all)
         #[arg(long, default_value_t = 20)]
@@ -305,12 +310,14 @@ mod linux_exec {
         profile_ops: bool,
         profile_tasks: bool,
         profile_traffic: bool,
+        profile: Option<&Path>,
         profile_meta: Option<&Path>,
-        profile_csv: Option<&Path>,
+        fix_freq: bool,
         top: usize,
         dump_ops: Option<&Path>,
         compare_ops: Option<&Path>,
     ) -> Result<()> {
+        let _freq_guard = fix_freq.then(crate::profiler::FreqGuard::lock_max);
         let rt = Runtime::open().context("open /dev/rknpu")?;
         let drv_ver = rt.driver_version_code().unwrap_or(0);
         let bytes = std::fs::read(model_path)
@@ -319,7 +326,19 @@ mod linux_exec {
         if restore_inputs {
             driver::check_rv1126b(drv_ver)?;
         }
-        let prof_meta = profile_meta.map(crate::profiler::ProfileMetaJson::load).transpose()?;
+        let prof_csv_path: Option<PathBuf> = match (profile, profile_meta) {
+            (Some(p), _) => Some(p.to_path_buf()),
+            (None, Some(_)) => Some(PathBuf::from("profile.csv")),
+            (None, None) => None,
+        };
+        let prof_meta = if prof_csv_path.is_some() {
+            let meta_path = profile_meta
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| crate::profiler::default_meta_path(model_path));
+            Some(crate::profiler::ProfileMetaJson::load(&meta_path)?)
+        } else {
+            None
+        };
         let mut loaded = if prof_meta.is_some() {
             rt.load_uncached(&bytes)?
         } else {
@@ -397,7 +416,8 @@ mod linux_exec {
             Ok(())
         };
 
-        let feeder = if let Some(ref pm) = prof_meta {
+        let hw_freqs = crate::profiler::HardwareFreqs::read();
+        let (feeder, bw_sampler) = if let Some(ref pm) = prof_meta {
             crate::profiler::init_marker_guard(&mut loaded, pm);
             let slot_addr =
                 unsafe { loaded.model_cpu_mut_ptr().add(pm.slot_src_offset as usize) } as usize;
@@ -406,16 +426,39 @@ mod linux_exec {
                 slot_addr,
                 pm.slot_src_offset,
             )?;
+            let bw = match crate::profiler::BwSampler::start(f.is_hw_dma(), f.timer_hz(), 1) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    eprintln!("  PROFILE BW: disabled ({err})");
+                    None
+                }
+            };
+            let mem = loaded.memory_profile();
+            let to_mib = |b: usize| b as f64 / (1024.0 * 1024.0);
             println!(
-                "  PROFILE: mode={} markers={} feeder={} hz={}",
+                "  PROFILE: mode={} markers={} feeder={} hz={} bw={}",
                 pm.mode,
                 pm.marker_count,
                 f.backend_name(),
-                f.timer_hz()
+                f.timer_hz(),
+                bw.as_ref().map(|b| b.clock_name()).unwrap_or("disabled")
             );
-            Some(f)
+            println!(
+                "  FREQ   : {} (fix_freq={})",
+                hw_freqs.format_line(),
+                fix_freq
+            );
+            println!(
+                "  MEMORY : total={:.2} MiB (weight={:.2}, internal={:.2}, other={:.2}) | model_file={:.2} MiB",
+                to_mib(mem.total_bytes),
+                to_mib(mem.weight_bytes),
+                to_mib(mem.internal_bytes),
+                to_mib(mem.other_bytes),
+                to_mib(mem.file_bytes),
+            );
+            (Some(f), bw)
         } else {
-            None
+            (None, None)
         };
 
         for _ in 0..warmup {
@@ -435,7 +478,13 @@ mod linux_exec {
             let before = snapshot()?;
             let elapsed = if let (Some(ref pm), Some(ref f)) = (&prof_meta, &feeder) {
                 let t0 = Instant::now();
-                let sample = crate::profiler::capture_run(&mut loaded, pm, f, iteration)?;
+                let sample = crate::profiler::capture_run(
+                    &mut loaded,
+                    pm,
+                    f,
+                    bw_sampler.as_ref(),
+                    iteration,
+                )?;
                 let dt = t0.elapsed();
                 prof_samples.push(sample);
                 dt
@@ -450,16 +499,34 @@ mod linux_exec {
                 graph_traffic.record(start, rt.traffic()?);
             }
         }
+        let timer_hz = feeder.as_ref().map(|f| f.timer_hz()).unwrap_or(24_000_000);
+        drop(bw_sampler);
         drop(feeder);
-        if let Some(ref pm) = prof_meta {
-            let csv_path = profile_csv.unwrap_or_else(|| Path::new("profile.csv"));
-            crate::profiler::write_profile_csv(csv_path, pm, &prof_samples)?;
+        if let (Some(ref pm), Some(ref csv_path)) = (&prof_meta, &prof_csv_path) {
+            let npu_mhz = crate::profiler::HardwareFreqs::read().npu_mhz();
+            crate::profiler::write_profile_csv(csv_path, pm, &prof_samples, npu_mhz)?;
             println!(
                 "  PROFILE CSV: {} ({} iters x {} spans)",
                 csv_path.display(),
                 prof_samples.len(),
                 pm.spans.len()
             );
+            let bw_path = crate::profiler::default_bw_csv_path(csv_path);
+            if let Some(bw_sum) =
+                crate::profiler::write_bw_csv(&bw_path, &prof_samples, timer_hz)?
+            {
+                println!(
+                    "  PROFILE BW : {} (iter={}, {} samples, peak={:.2} GB/s, total={:.2} MB [rd={:.2} wr={:.2} wt={:.2}])",
+                    bw_path.display(),
+                    bw_sum.iter,
+                    bw_sum.samples,
+                    bw_sum.peak_tot_gbs,
+                    bw_sum.total_rd_mb + bw_sum.total_wr_mb + bw_sum.total_wt_mb,
+                    bw_sum.total_rd_mb,
+                    bw_sum.total_wr_mb,
+                    bw_sum.total_wt_mb,
+                );
+            }
         }
         let stats = summarize_latency(&wall_ms, &hw_us);
 
@@ -924,8 +991,9 @@ fn main() -> Result<()> {
             profile_ops,
             profile_tasks,
             profile_traffic,
+            profile,
             profile_meta,
-            profile_csv,
+            fix_freq,
             top,
             dump_ops,
             compare_ops,
@@ -940,8 +1008,9 @@ fn main() -> Result<()> {
             profile_ops,
             profile_tasks,
             profile_traffic,
+            profile.as_deref(),
             profile_meta.as_deref(),
-            profile_csv.as_deref(),
+            fix_freq,
             top,
             dump_ops.as_deref(),
             compare_ops.as_deref(),

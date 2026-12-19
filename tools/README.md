@@ -3,9 +3,9 @@
 These standalone tools are kept separate from the main `rknpu2c` compiler crate because they target different architectures or runtimes:
 
 - **`tools/verify-gen/` (host: macOS / x86_64 Linux)** — Generates test suites (`.rknn`, `.in.f32`, `.fp32.f32`, `.qdq.f32`, `manifest.json`) covering all RKNPU F3 unit ops and layer-by-layer prefixes of real ONNX models.
-- **`tools/npu-verify/` (board: `aarch64` Linux RV1126B)** — Minimal standalone `/dev/rknpu` + `/dev/dma_heap/system` runner with zero compiler or `.so` dependencies. Supports ad-hoc single-model execution (`run`), single-submit hardware-timestamp profiling (`--profile-meta` / `--profile-csv`), batch suite verification (`suite`), and metadata inspection (`inspect`).
+- **`tools/npu-verify/` (board: `aarch64` Linux RV1126B)** — Minimal standalone `/dev/rknpu` + `/dev/dma_heap/system` runner with zero compiler or `.so` dependencies. Supports ad-hoc single-model execution (`run`), unified single-submit hardware-timestamp + 1 us DDR bandwidth profiling (`--profile <trace.csv>`), batch suite verification (`suite`), and metadata inspection (`inspect`).
 - **`tools/rknpu-profiler-kmod/` (optional board `.ko`)** — Standalone RV1126B kernel module (`/dev/rknpu-profiler`) that uses hardware 24 MHz Timer1 + cyclic `rk-dma` to refresh the DDR timestamp slot with 0% CPU (~0.88 us resolution). Optional: `npu-verify` automatically falls back to a userspace 1 us `CNTVCT_EL0` feeder when the module is not loaded.
-- **`tools/profile_analyze.py` (host Python 3)** — Joins `npu-verify`'s `--profile-csv` output with `rknpu2c`'s `.profile.json` sidecar to report per-span latency, effective GOPS, effective DDR bandwidth (GB/s), operator-type breakdown, and optional Perfetto / Chrome Trace JSON.
+- **`tools/profile_analyze.py` (host Python 3)** — Joins `npu-verify`'s `--profile` CSVs (`trace.csv` + auto-detected `trace.bw.csv`) with `rknpu2c`'s `.profile.json` sidecar to report per-span latency, effective GOPS, theoretical & measured DDR bandwidth (GB/s), operator-type breakdown, and synchronized Perfetto / Chrome Trace JSON.
 
 ## 1. Build `npu-verify` for RV1126B (`aarch64`)
 
@@ -123,17 +123,16 @@ insmod rknpu-profiler.ko   # creates /dev/rknpu-profiler
 
 If `/dev/rknpu-profiler` is not loaded, `npu-verify` automatically falls back to a zero-kernel userspace `CNTVCT_EL0` 1 us throttled feeder.
 
-3. **Run and export CSV on RV1126B**:
+3. **Run and export CSVs on RV1126B** (auto-loads `model.rknn.profile.json` and captures both per-span timestamps `trace.csv` and clock-synchronized 1 us DDR bandwidth `trace.bw.csv`):
 
 ```bash
 ./npu-verify run model.rknn \
   --input ramp \
   --warmup 3 --iters 15 \
-  --profile-meta model.rknn.profile.json \
-  --profile-csv trace.csv
+  --profile trace.csv
 ```
 
-4. **Analyze offline on host** (prints per-op-type summary, Top-N hotspots with effective GOPS & DDR GB/s, and optional Perfetto trace):
+4. **Analyze offline on host** (auto-detects `trace.bw.csv`, prints per-op-type summary, Top-N hotspots with effective GOPS & measured/theoretical DDR GB/s, and synchronized Perfetto trace with `DDR Total / FeatRd / FeatWr / WtRd` counter tracks):
 
 ```bash
 python3 tools/profile_analyze.py trace.csv model.rknn.profile.json \

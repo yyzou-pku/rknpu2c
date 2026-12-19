@@ -39,6 +39,15 @@ pub struct OpSlice {
     pub output: Option<TensorBinding>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryProfile {
+    pub weight_bytes: usize,
+    pub internal_bytes: usize,
+    pub other_bytes: usize,
+    pub total_bytes: usize,
+    pub file_bytes: usize,
+}
+
 pub struct LoadedModel {
     device: Device,
     tasks: Buffer,
@@ -46,6 +55,7 @@ pub struct LoadedModel {
     task_count: u32,
     ping_pong: bool,
     hardware_elapsed_ns: i64,
+    memory_profile: MemoryProfile,
     inputs: Vec<TensorBinding>,
     outputs: Vec<TensorBinding>,
     ops: Vec<OpSlice>,
@@ -168,6 +178,16 @@ impl Runtime {
             }
         }
 
+        let weight_bytes = model.weights.len();
+        let other_bytes = model.regcmd.len() + model.misc.len() + model.tasks.len();
+        let memory_profile = MemoryProfile {
+            weight_bytes,
+            internal_bytes: internal_size,
+            other_bytes,
+            total_bytes: weight_bytes + internal_size + other_bytes,
+            file_bytes: bytes.len(),
+        };
+
         Ok(LoadedModel {
             device: self.device.clone(),
             tasks,
@@ -175,6 +195,7 @@ impl Runtime {
             task_count: model.model_header.task_count,
             ping_pong,
             hardware_elapsed_ns: 0,
+            memory_profile,
             inputs,
             outputs,
             ops,
@@ -183,6 +204,9 @@ impl Runtime {
 }
 
 impl LoadedModel {
+    pub fn memory_profile(&self) -> MemoryProfile {
+        self.memory_profile
+    }
     pub fn task_count(&self) -> u32 {
         self.task_count
     }
