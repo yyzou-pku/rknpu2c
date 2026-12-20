@@ -446,24 +446,33 @@ pub fn high_bias_fold(
             continue;
         }
 
+        // Validate c2's existing bias (if present) before mutating b1 so we never leave
+        // a partially folded bias pair if b2 is non-constant or broadcast-shaped.
+        let existing_b2 = if g.op(c2).inputs.len() >= 3 && !g.op(c2).inputs[2].is_none() {
+            let b2_vid = g.op(c2).inputs[2];
+            let Some((b2_dims, b2)) = g.const_f32(b2_vid) else {
+                continue;
+            };
+            if b2.len() != oc2 {
+                continue;
+            }
+            Some((b2_vid, b2_dims, b2))
+        } else {
+            None
+        };
+
         for c in 0..oc1 {
             b1[c] -= absorb[c];
         }
         let new_b1 = g.add_const_f32(&format!("{}_hbf", g.val(b1_vid).name), b1_dims, &b1);
         g.op_mut(oid).inputs[2] = new_b1;
 
-        if g.op(c2).inputs.len() >= 3 && !g.op(c2).inputs[2].is_none() {
-            let b2_vid = g.op(c2).inputs[2];
-            if let Some((b2_dims, mut b2)) = g.const_f32(b2_vid) {
-                if b2.len() == oc2 {
-                    for o in 0..oc2 {
-                        b2[o] += bias_corr[o];
-                    }
-                    let new_b2 =
-                        g.add_const_f32(&format!("{}_hbf", g.val(b2_vid).name), b2_dims, &b2);
-                    g.op_mut(c2).inputs[2] = new_b2;
-                }
+        if let Some((b2_vid, b2_dims, mut b2)) = existing_b2 {
+            for o in 0..oc2 {
+                b2[o] += bias_corr[o];
             }
+            let new_b2 = g.add_const_f32(&format!("{}_hbf", g.val(b2_vid).name), b2_dims, &b2);
+            g.op_mut(c2).inputs[2] = new_b2;
         } else {
             let new_b2 = g.add_const_f32(
                 &format!("{}_hbf_b", g.val(w2_vid).name),

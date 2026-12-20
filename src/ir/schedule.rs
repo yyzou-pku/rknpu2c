@@ -198,7 +198,8 @@ pub fn tensor_scale_zp(q: &QuantParam) -> (f32, i32) {
 /// Returns true if this Conv qualifies for tight 3-channel RGB 4x4 stride-4 first-conv.
 #[inline]
 pub fn is_fc_4x4_rgb(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
-    !conv.is_deconv
+    io.input_layout == SurfaceLayout::Nhwc
+        && !conv.is_deconv
         && !conv.depthwise
         && io.input_channels == 3
         && conv.weights_width == 4
@@ -212,7 +213,8 @@ pub fn is_fc_4x4_rgb(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
 /// Returns true if this Conv qualifies for tight 3-channel RGB 3x3 stride-2 first-conv.
 #[inline]
 pub fn is_fc_3x3_rgb(io: &TensorIoMeta, conv: &ConvDesc) -> bool {
-    !conv.is_deconv
+    io.input_layout == SurfaceLayout::Nhwc
+        && !conv.is_deconv
         && !conv.depthwise
         && io.input_channels == 3
         && conv.weights_width == 3
@@ -855,4 +857,91 @@ fn lower_engine_node(
     }
 
     bail!("Unsupported EngineNode '{}' during schedule lowering", node.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tight_rgb_conv_requires_nhwc_input_layout() {
+        let mut io = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: 32,
+            input_height: 48,
+            input_channels: 3,
+            output_width: 16,
+            output_height: 24,
+            output_channels: 13,
+            input_dtype: DType::Int8,
+            output_dtype: DType::Int8,
+            input_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            input_signed: true,
+            output_signed: true,
+            input_scale: 1.0,
+            input_zp: 0,
+            output_scale: 1.0,
+            output_zp: 0,
+        };
+        let conv3x3 = ConvDesc {
+            is_deconv: false,
+            depthwise: false,
+            pads: [1, 1, 1, 1],
+            act: ActKind::None,
+            weights_width: 3,
+            weights_height: 3,
+            stride_y: 2,
+            stride_x: 2,
+            weights_scale: 1.0,
+            bn_offset: 0,
+            lut_id: None,
+            ew_add: None,
+            in_ch_offset: 0,
+            in_byte_offset: 0,
+            dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
+            input_norm: None,
+        };
+        let conv4x4 = ConvDesc {
+            weights_width: 4,
+            weights_height: 4,
+            stride_x: 4,
+            stride_y: 4,
+            ..conv3x3
+        };
+        let conv3x3 = ConvDesc {
+            is_deconv: false,
+            depthwise: false,
+            pads: [1, 1, 1, 1],
+            act: ActKind::None,
+            weights_width: 3,
+            weights_height: 3,
+            stride_y: 2,
+            stride_x: 2,
+            weights_scale: 1.0,
+            bn_offset: 0,
+            lut_id: None,
+            ew_add: None,
+            in_ch_offset: 0,
+            in_byte_offset: 0,
+            dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
+            input_norm: None,
+        };
+
+        // Internal 3-channel NC1HWC2 tensors must NOT be treated as tight NHWC RGB first-conv.
+        assert!(!is_fc_3x3_rgb(&io, &conv3x3));
+        assert!(!is_fc_4x4_rgb(&io, &conv4x4));
+        assert!(!is_tight_rgb_conv(&io, &conv3x3));
+
+        // Graph-input 3-channel NHWC tensors still qualify.
+        io.input_layout = SurfaceLayout::Nhwc;
+        assert!(is_fc_3x3_rgb(&io, &conv3x3));
+        assert!(is_fc_4x4_rgb(&io, &conv4x4));
+        assert!(is_tight_rgb_conv(&io, &conv3x3));
+    }
 }

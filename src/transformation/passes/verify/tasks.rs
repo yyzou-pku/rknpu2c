@@ -88,6 +88,14 @@ fn conv_window(io: &TensorIoMeta, c: &ConvDesc, t: &SplitTask) -> Result<()> {
         } else {
             t.staged_rows
         });
+    ensure!(
+        t.cbuf_reuse_row <= t.cbuf_input_row_start
+            && u64::from(t.cbuf_reuse_row) + u64::from(t.input_height) <= staged,
+        "CNA reuse window {}..{} outside staged CBUF rows 0..{staged} (stage start {})",
+        t.cbuf_reuse_row,
+        u64::from(t.cbuf_reuse_row) + u64::from(t.input_height),
+        t.cbuf_input_row_start
+    );
     let used = entries * rows.max(staged);
     ensure!(
         used <= u64::from(db) * 1024,

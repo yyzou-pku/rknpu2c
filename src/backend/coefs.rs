@@ -241,41 +241,34 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     let mut out = vec![0u8; weights_size];
     let ic_groups = WEIGHT_ATOMIC_SIZE;
     let ic1_cnt = ic_aligned.div_ceil(ic_groups);
-    let ic2_cnt = ic_aligned.min(ic_groups);
     let oc1_cnt = oc_aligned.div_ceil(WEIGHT_ATOMIC_SIZE);
-    let oc2_cnt = oc_aligned.min(WEIGHT_ATOMIC_SIZE);
 
     let mut n = 0;
     for oc1 in 0..oc1_cnt {
+        let oc2_cnt = (oc_aligned - oc1 * WEIGHT_ATOMIC_SIZE).min(WEIGHT_ATOMIC_SIZE);
         for ic1 in 0..ic1_cnt {
+            let ic2_cnt = (ic_aligned - ic1 * ic_groups).min(ic_groups);
             for xy in 0..(p.kw * p.kh) {
                 let ky = xy / p.kw;
                 let kx = xy % p.kw;
                 for oc2 in 0..oc2_cnt {
+                    let oc = oc1 * WEIGHT_ATOMIC_SIZE + oc2;
                     for ic2 in 0..ic2_cnt {
-                        let oc = oc1 * WEIGHT_ATOMIC_SIZE + oc2;
                         let ic = ic1 * ic_groups + ic2;
-                        if p.out_ch > 2 && oc >= align_up(p.out_ch, 2) {
-                            continue;
-                        }
-                        if oc >= p.out_ch {
-                            out[n] = 0;
-                            n += 1;
+                        out[n] = if oc >= p.out_ch {
+                            0
                         } else if ic >= p.in_ch {
-                            if ic2 < 16 || (p.in_ch % 32) > 16 {
-                                out[n] = (p.wt_zp as u8).wrapping_sub(pad_sub);
-                                n += 1;
-                            }
+                            (p.wt_zp as u8).wrapping_sub(pad_sub)
                         } else {
-                            out[n] = p.w_at(oc, ic, ky, kx).wrapping_sub(wt_sub);
-                            n += 1;
-                        }
+                            p.w_at(oc, ic, ky, kx).wrapping_sub(wt_sub)
+                        };
+                        n += 1;
                     }
                 }
             }
         }
     }
-    out.truncate(n);
+    debug_assert_eq!(n, weights_size);
     out
 }
 
@@ -469,3 +462,51 @@ pub fn pack_biases_f3_fp16(out_ch: usize, depthwise: bool, biases_f32: &[f32]) -
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_weights_f3_odd_oc_partial_last_ic_group_no_oob() {
+        // Regression test: odd out_ch combined with in_ch > 16 and 1 <= in_ch % 32 <= 16
+        // (where ic_aligned % 32 == 16) previously emitted 32 bytes instead of 16 for the
+        // padded oc channel in the final ic1 group, overflowing `out` and panicking.
+        for &in_ch in &[33usize, 40, 48, 65] {
+            for &out_ch in &[1usize, 3, 5, 17, 31, 33, 35] {
+                for &k in &[3usize, 5] {
+                    let weights: Vec<u8> = (0..out_ch * in_ch * k * k)
+                        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                        .collect();
+                    let biases = vec![0i32; out_ch];
+                    let p = ConvCoefParams {
+                        tight_rgb: false,
+                        in_ch,
+                        out_ch,
+                        kh: k,
+                        kw: k,
+                        depthwise: false,
+                        fp16_io: false,
+                        in_scale: 0.01,
+                        in_zp: 0,
+                        in_signed: true,
+                        out_scale: 0.01,
+                        wt_scale: 0.01,
+                        wt_scales: &[],
+                        wt_zp: 0,
+                        wt_signed: true,
+                        wt_ic_g: in_ch,
+                        weights_oihw: &weights,
+                        biases_i32: &biases,
+                    };
+                    let packed = pack_weights_f3(&p);
+                    let expected_len = k * k * align_up(out_ch, 2) * align_up(in_ch, 16);
+                    assert_eq!(
+                        packed.len(),
+                        expected_len,
+                        "mismatch for in_ch={in_ch} out_ch={out_ch} k={k}"
+                    );
+                }
+            }
+        }
+    }
+}

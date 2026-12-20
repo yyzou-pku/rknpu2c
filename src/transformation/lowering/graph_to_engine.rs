@@ -116,7 +116,7 @@ pub fn lower_graph_to_engine(
         }
         if let GraphOp::Conv { act: ActKind::None, .. } = n.op {
             let y = n.outputs[0];
-            if graph.tensors[y.0].users.len() == 2 {
+            if !graph.outputs.contains(&y) && graph.tensors[y.0].users.len() == 2 {
                 let u0 = graph.tensors[y.0].users[0];
                 let u1 = graph.tensors[y.0].users[1];
                 let (sig_id, mul_id) = match (&graph.nodes[u0.0].op, &graph.nodes[u1.0].op) {
@@ -125,7 +125,9 @@ pub fn lower_graph_to_engine(
                     _ => continue,
                 };
                 let sig_out = graph.nodes[sig_id.0].outputs[0];
-                if graph.nodes[mul_id.0].inputs.contains(&sig_out)
+                if !graph.outputs.contains(&sig_out)
+                    && graph.tensors[sig_out.0].users.len() == 1
+                    && graph.nodes[mul_id.0].inputs.contains(&sig_out)
                     && graph.nodes[mul_id.0].inputs.contains(&y)
                 {
                     skip_nodes[sig_id.0] = true;
@@ -209,10 +211,17 @@ pub fn lower_graph_to_engine(
 
                 // Handle --fp16-io on first conv with 1-channel input: insert FP16->I8 DPU conversion
                 // right after 1-ch FP16 first conv (matching rkt_ml.cpp).
+                // RV1126B FirstConvF3 FP16 1-ch mode requires 8-pixel-aligned input width and
+                // input window <= 4096 atoms.
+                let x_in_h = eg.surfaces[x_sid.0].dims_nhwc[1];
+                let x_in_w = eg.surfaces[x_sid.0].dims_nhwc[2];
                 let fc_fp16_1ch = fp16_io
                     && is_first_conv
                     && !is_dw
                     && in_c == 1
+                    && x_in_w > 0
+                    && x_in_w % 8 == 0
+                    && u64::from(x_in_h) * u64::from(x_in_w / 8) <= 4096
                     && w_shape[2] == 3
                     && w_shape[3] == 3
                     && stride[0] == 2
@@ -348,7 +357,7 @@ pub fn lower_graph_to_engine(
                             None
                         }
                     });
-                    if fp16_io && is_last && eg.surfaces[y_sid.0].dims_nhwc[3] <= 16 {
+                    if fp16_io && is_last && !is_dw && eg.surfaces[y_sid.0].dims_nhwc[3] <= 16 {
                         eg.surfaces[y_sid.0].dtype = DType::Fp16;
                     }
                     let eid = EngineNodeId(eg.nodes.len());
@@ -973,4 +982,57 @@ pub fn lower_graph_to_engine(
     }
 
     Ok(eg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp16_io_does_not_promote_trailing_int8_depthwise_conv_output() -> Result<()> {
+        let mut graph = Graph::default();
+        let x = graph.add_tensor(
+            "x".into(),
+            vec![1, 16, 11, 11],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.05, zp: 0 },
+            TensorRole::Input,
+            None,
+        );
+        let w = graph.add_weight_i8("dw_w", vec![16, 1, 3, 3], vec![0.01; 16], vec![1u8; 16 * 9]);
+        let b = graph.add_zero_bias("dw_b", 0.05, &vec![0.01; 16]);
+        let y = graph.add_tensor(
+            "y".into(),
+            vec![1, 16, 11, 11],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.05, zp: 0 },
+            TensorRole::Output,
+            None,
+        );
+        graph.inputs = vec![x];
+        graph.outputs = vec![y];
+        graph.add_node(
+            "dw".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [1, 1, 1, 1],
+                group: 16,
+                dilation: [1, 1],
+                act: ActKind::None,
+            },
+            vec![x, w, b],
+            vec![y],
+        );
+        graph.rebuild_use_def();
+
+        let target = TargetSpec::rv1126b();
+        let eg = lower_graph_to_engine(&graph, &target, true)?;
+        let out_sid = eg.outputs[0];
+        assert_eq!(
+            eg.surfaces[out_sid.0].dtype,
+            DType::Int8,
+            "trailing INT8 DWConv must not promote output to Fp16 under fp16_io (hangs RV1126B DPU)"
+        );
+        Ok(())
+    }
 }

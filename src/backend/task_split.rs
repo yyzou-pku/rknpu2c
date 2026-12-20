@@ -280,6 +280,18 @@ pub(crate) fn split_with_data_banks(
             if [full_iw, kh, kw, pool.stride_y, sx].contains(&0) {
                 return Vec::new();
             }
+            let full_ih = io.input_height;
+            let full_oh = io.output_height;
+            if full_ih == 0 || full_oh == 0 {
+                return Vec::new();
+            }
+            // Clamp effective input height to the last row actually consumed by the PPU
+            // pooling window (mirroring the horizontal `in_x1` clamp below). Leaving an
+            // unconsumed trailing input row (e.g. odd `full_ih` with k=2, s=2, pad=0) leaves
+            // PPU_RDMA with unread data and hangs or corrupts RV1126B silicon.
+            let raw_y1 = (u64::from(full_oh - 1) * u64::from(pool.stride_y) + u64::from(kh))
+                .saturating_sub(u64::from(pool.pad_top));
+            let eff_ih = raw_y1.clamp(1, u64::from(full_ih)) as u32;
             // RV1126B (F3) PPU performs horizontal pooling first and buffers (kh - 1) rows of
             // horizontally-reduced output atoms in a 64-entry on-chip line buffer:
             //   ow * (kh - 1) <= 64  =>  kh=2: max_ow=64, kh=3: max_ow=32, kh=5: max_ow=16.
@@ -300,6 +312,8 @@ pub(crate) fn split_with_data_banks(
                 let iw = in_x1 - in_x0;
                 tasks.push(SplitTask {
                     num: tasks.len() as u32,
+                    input_height: eff_ih,
+                    output_height: full_oh,
                     input_offset: in_x0 * FEATURE_ATOMIC_SIZE,
                     output_offset: x0 * FEATURE_ATOMIC_SIZE,
                     input_banks: iw,
@@ -584,10 +598,16 @@ pub(crate) fn split_with_data_banks(
 
             let mut new_lo = in_lo.max(staged_end);
             let mut staged = if in_hi >= new_lo { in_hi - new_lo + 1 } else { 0 };
-            // A zero staged_rows field encodes a full input window. If
-            // every row is already resident, reload from the window base
-            // rather than appending a full window after the prior tile.
-            if kh <= 1 || staged == 0 || (cbuf_rows + staged) * eps > usable_entries {
+            // A zero staged_rows field encodes a full input window. Reset the
+            // CBUF cursor when there is no overlap with previously staged rows
+            // (`in_lo >= staged_end`, e.g. `stride > kh` leaving a row gap),
+            // when every row is already resident (`staged == 0`), or when
+            // appending would overflow the CBUF data banks.
+            if kh <= 1
+                || in_lo >= staged_end
+                || staged == 0
+                || (cbuf_rows + staged) * eps > usable_entries
+            {
                 cbuf_base = in_lo;
                 cbuf_rows = 0;
                 new_lo = in_lo;
@@ -710,5 +730,93 @@ mod tests {
         assert_eq!(tasks_det[1].pad_top, 0);
         let total_orows: u32 = tasks_det.iter().map(|t| t.output_height).sum();
         assert_eq!(total_orows, 320);
+    }
+
+    #[test]
+    fn stride_gt_kh_resets_cbuf_cursor_across_row_gap() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        // Forced d=4 (4096 entries) via wt_bytes = 3*3*64*256 = 147456 B > 128 KiB.
+        // eps = 292, max_iwin = 14, in_h = 15 > 14 -> 2 tiles with a 1-row gap (row 11)
+        // between tile 0's staged_end=11 and tile 1's in_lo=12.
+        let io = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: 292,
+            input_height: 15,
+            input_channels: 64,
+            output_width: 73,
+            output_height: 4,
+            output_channels: 256,
+            input_dtype: DType::Int8,
+            output_dtype: DType::Int8,
+            input_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            input_signed: true,
+            output_signed: true,
+            input_scale: 1.0 / 128.0,
+            input_zp: 0,
+            output_scale: 1.0 / 128.0,
+            output_zp: 0,
+        };
+        let kind = ScheduledOpKind::Conv(ConvDesc {
+            is_deconv: false,
+            depthwise: false,
+            pads: [0, 0, 0, 0],
+            act: ActKind::None,
+            weights_width: 3,
+            weights_height: 3,
+            stride_y: 4,
+            stride_x: 4,
+            weights_scale: 0.01,
+            bn_offset: 0,
+            lut_id: None,
+            ew_add: None,
+            in_ch_offset: 0,
+            in_byte_offset: 0,
+            dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
+            input_norm: None,
+        });
+        let tasks = split_tasks_f3(&io, &kind, &target);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].input_height, 11);
+        assert_eq!(tasks[0].staged_rows, 11);
+        assert_eq!(tasks[1].input_height, 3);
+        assert_eq!(tasks[1].staged_rows, 3);
+        // Tile 1 must reset its CBUF cursor instead of setting cbuf_reuse_row=12 > cbuf_input_row_start=11.
+        assert_eq!(tasks[1].cbuf_input_row_start, 0);
+        assert_eq!(tasks[1].cbuf_reuse_row, 0);
+        for t in &tasks {
+            assert!(t.cbuf_reuse_row <= t.cbuf_input_row_start);
+            assert!(t.cbuf_reuse_row + t.input_height <= t.cbuf_input_row_start + t.staged_rows);
+        }
+    }
+
+    #[test]
+    fn maxpool_clamps_effective_input_height_for_odd_dims() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let (mut io, _) = make_rgb_3x3_s2(23, 33, 64);
+        io.input_channels = 64;
+        io.input_layout = SurfaceLayout::Nc1hwc2 { c2: 16 };
+        io.output_height = 11;
+        io.output_width = 16;
+        let kind = ScheduledOpKind::MaxPool(crate::ir::schedule::PoolDesc {
+            kw: 2,
+            kh: 2,
+            stride_x: 2,
+            stride_y: 2,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            pad_val: -128,
+        });
+        let tasks = split_tasks_f3(&io, &kind, &target);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].input_height, 22);
+        assert_eq!(tasks[0].output_height, 11);
+        assert_eq!(tasks[0].input_banks, 32);
+        assert_eq!(tasks[0].weights_banks, 16);
     }
 }

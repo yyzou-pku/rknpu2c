@@ -264,7 +264,7 @@ impl GraphPass for ActivationFusionPass {
                 let y = graph.node(nid).outputs[0];
 
                 // Pattern 1: Conv(None) + Sigmoid + Mul(y, sig_out) -> Conv(Silu)
-                if is_conv_none {
+                if is_conv_none && !graph.outputs.contains(&y) {
                     let users: Vec<_> = graph.users(y).collect();
                     if users.len() == 2 {
                         let pair = match (&graph.node(users[0]).op, &graph.node(users[1]).op) {
@@ -274,7 +274,8 @@ impl GraphPass for ActivationFusionPass {
                         };
                         if let Some((sig_id, mul_id)) = pair {
                             let sig_out = graph.node(sig_id).outputs[0];
-                            if graph.single_user(sig_out) == Some(mul_id)
+                            if !graph.outputs.contains(&sig_out)
+                                && graph.single_user(sig_out) == Some(mul_id)
                                 && graph.node(mul_id).inputs.contains(&sig_out)
                             {
                                 let mul_out = graph.node(mul_id).outputs[0];
@@ -436,5 +437,73 @@ impl GraphPass for ActivationFusionPass {
             any_changed = true;
         }
         Ok(any_changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silu_fusion_preserves_intermediate_graph_outputs() -> Result<()> {
+        let mut graph = Graph::default();
+        let x = graph.add_tensor(
+            "x".into(),
+            vec![1, 16, 8, 8],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.05, zp: 0 },
+            TensorRole::Input,
+            None,
+        );
+        let w = graph.add_weight_i8("w", vec![16, 16, 1, 1], vec![0.01; 16], vec![1u8; 256]);
+        let b = graph.add_zero_bias("b", 0.05, &vec![0.01; 16]);
+        let y = graph.add_tensor(
+            "conv_out".into(),
+            vec![1, 16, 8, 8],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.05, zp: 0 },
+            TensorRole::Output,
+            None,
+        );
+        let sig = graph.add_tensor(
+            "sig_out".into(),
+            vec![1, 16, 8, 8],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 1.0 / 255.0, zp: -128 },
+            TensorRole::Intermediate,
+            None,
+        );
+        let mul = graph.add_tensor(
+            "mul_out".into(),
+            vec![1, 16, 8, 8],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.05, zp: 0 },
+            TensorRole::Output,
+            None,
+        );
+        graph.inputs = vec![x];
+        graph.outputs = vec![y, mul];
+        graph.add_node(
+            "conv".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                group: 1,
+                dilation: [1, 1],
+                act: ActKind::None,
+            },
+            vec![x, w, b],
+            vec![y],
+        );
+        graph.add_node("sig".into(), GraphOp::Sigmoid, vec![y], vec![sig]);
+        graph.add_node("mul".into(), GraphOp::Mul, vec![y, sig], vec![mul]);
+        graph.rebuild_use_def();
+
+        let target = TargetSpec::rv1126b();
+        let changed = ActivationFusionPass.run(&mut graph, &target)?;
+        assert!(!changed, "must not fuse Conv+Sigmoid+Mul when Conv output is a graph output");
+        assert!(graph.live_nodes().any(|n| n.outputs.contains(&y)));
+        assert!(graph.live_nodes().any(|n| n.outputs.contains(&mul)));
+        Ok(())
     }
 }

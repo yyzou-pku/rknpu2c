@@ -154,15 +154,22 @@ impl OnnxPass for ElemwiseSimplifyPass {
                             } else {
                                 Some(f32::NEG_INFINITY)
                             };
-                            if let Some(mn) = min_val {
+                            let max_val = if u_ins.len() >= 3 && !u_ins[2].is_none() {
+                                g.const_f32(u_ins[2]).and_then(|(_, d)| if d.len() == 1 { Some(d[0]) } else { None })
+                            } else {
+                                Some(f32::INFINITY)
+                            };
+                            if let (Some(mn), Some(mx)) = (min_val, max_val) {
                                 let new_mn = mn.max(0.0);
-                                let new_mn_vid = g.add_const_f32("clip_min", vec![], &[new_mn]);
-                                let u_op = g.op_mut(u_id);
-                                u_op.inputs[0] = ins[0];
-                                u_op.inputs[1] = new_mn_vid;
-                                g.erase_op(oid);
-                                changed = true;
-                                continue;
+                                if new_mn <= mx {
+                                    let new_mn_vid = g.add_const_f32("clip_min", vec![], &[new_mn]);
+                                    let u_op = g.op_mut(u_id);
+                                    u_op.inputs[0] = ins[0];
+                                    u_op.inputs[1] = new_mn_vid;
+                                    g.erase_op(oid);
+                                    changed = true;
+                                    continue;
+                                }
                             }
                         }
                     }

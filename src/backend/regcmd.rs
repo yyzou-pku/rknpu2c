@@ -2530,6 +2530,7 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
             } else if is_8bit(in_dt)
                 && out_dt == DType::Fp16
                 && !conv.is_deconv
+                && !conv.depthwise
                 && conv.dynamic_weight.is_none()
                 && conv.ew_add.is_none()
                 && io.output_channels <= 16
@@ -2727,10 +2728,13 @@ mod tests {
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_ok());
 
         // Direct I8 -> FP16 output is supported on normal Conv (used for first-layer stems),
-        // while I8 -> FP16 deconv and FP16 -> I8 Conv remain rejected.
+        // while I8 -> FP16 deconv, I8 -> FP16 depthwise Conv, and FP16 -> I8 Conv remain rejected.
         io.input_dtype = DType::Int8;
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(false))).is_ok());
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(make_conv(true))).is_err());
+        let mut dw_conv = make_conv(false);
+        dw_conv.depthwise = true;
+        assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::Conv(dw_conv)).is_err());
         assert!(validate_op_dtypes_f3(&io, &ScheduledOpKind::I8ToFp16).is_ok());
         io.input_dtype = DType::Fp16;
         io.output_dtype = DType::Int8;

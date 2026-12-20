@@ -179,17 +179,20 @@ impl RewritePattern for LowerSoftmaxPattern {
         let mut sm_exp: Vec<GraphNode> = Vec::new();
         let mut sm_inv: Vec<GraphNode> = Vec::new();
         let mut sm_mul: Vec<GraphNode> = Vec::new();
+        let mut sm_outs: Vec<TensorId> = Vec::new();
         let flush_sm = |new_nodes: &mut Vec<GraphNode>,
                         sm_pre: &mut Vec<GraphNode>,
                         sm_exp: &mut Vec<GraphNode>,
                         sm_inv: &mut Vec<GraphNode>,
-                        sm_mul: &mut Vec<GraphNode>| {
+                        sm_mul: &mut Vec<GraphNode>,
+                        sm_outs: &mut Vec<TensorId>| {
             for buf in [sm_pre, sm_exp, sm_inv, sm_mul] {
                 for mut gn in buf.drain(..) {
                     gn.id = NodeId(new_nodes.len());
                     new_nodes.push(gn);
                 }
             }
+            sm_outs.clear();
         };
 
         let add_f32_const = |graph: &mut Graph, name: String, shape: Vec<usize>, vals: &[f32]| {
@@ -220,6 +223,17 @@ impl RewritePattern for LowerSoftmaxPattern {
                     let ws = 1.0f32 / 127.0f32;
 
                     if (x_sh.len() == 4 || x_sh.len() == 3) && axis == 1 {
+                        if sm_outs.contains(&x_tid) {
+                            flush_sm(
+                                &mut new_nodes,
+                                &mut sm_pre,
+                                &mut sm_exp,
+                                &mut sm_inv,
+                                &mut sm_mul,
+                                &mut sm_outs,
+                            );
+                        }
+                        sm_outs.push(final_out);
                         let c_dim = x_sh[1];
                         let mut one_sh = x_sh.clone();
                         one_sh[1] = 1;
@@ -596,7 +610,7 @@ impl RewritePattern for LowerSoftmaxPattern {
                     } else if (x_sh.len() == 3 && axis == 2)
                         || (x_sh.len() == 4 && axis == 3 && x_sh[2] == 1)
                     {
-                        flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
+                        flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul, &mut sm_outs);
                         let c_dim = x_sh[1];
                         let (h_dim, w_dim) = if x_sh.len() == 3 {
                             let (h, w) = crate::transformation::analysis::layout::factor_spatial_len(x_sh[2]);
@@ -718,13 +732,74 @@ impl RewritePattern for LowerSoftmaxPattern {
                     }
                 }
             }
-            flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
+            flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul, &mut sm_outs);
             let mut node = n;
             node.id = NodeId(new_nodes.len());
             new_nodes.push(node);
         }
-        flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
+        flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul, &mut sm_outs);
         graph.nodes = new_nodes;
         Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::{DType, TensorRole};
+    use crate::transformation::passes::pattern::PatternRewritePass;
+    use crate::transformation::passes::GraphPass;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sequential_channel_softmax_flushes_before_dependent_head() -> Result<()> {
+        for c_dim in [16usize, 19usize] {
+            let mut graph = Graph::default();
+            let mut mk = |name: &str, role| {
+                graph.add_tensor(
+                    name.into(),
+                    vec![1, c_dim, 8, 8],
+                    DType::Int8,
+                    QuantParam::PerTensor { scale: 0.05, zp: 0 },
+                    role,
+                    None,
+                )
+            };
+            let x = mk("x", TensorRole::Input);
+            let y1 = mk("y1", TensorRole::Intermediate);
+            let y2 = mk("y2", TensorRole::Output);
+            graph.inputs = vec![x];
+            graph.outputs = vec![y2];
+            graph.add_node("sm1".into(), GraphOp::Softmax { axis: 1 }, vec![x], vec![y1]);
+            graph.add_node("sm2".into(), GraphOp::Softmax { axis: 1 }, vec![y1], vec![y2]);
+            graph.rebuild_use_def();
+
+            let target = TargetSpec::rv1126b();
+            let changed = PatternRewritePass::single(LowerSoftmaxPattern).run(&mut graph, &target)?;
+            assert!(changed);
+
+            // Every node's non-constant inputs must be defined before use.
+            let mut defined: HashSet<TensorId> = graph.inputs.iter().copied().collect();
+            for t in &graph.tensors {
+                if t.role == TensorRole::Constant {
+                    defined.insert(t.id);
+                }
+            }
+            for node in graph.live_nodes() {
+                for &inp in &node.inputs {
+                    assert!(
+                        defined.contains(&inp),
+                        "c_dim={c_dim}: node {} reads tensor {:?} before its producer",
+                        node.name,
+                        inp
+                    );
+                }
+                for &out in &node.outputs {
+                    defined.insert(out);
+                }
+            }
+            assert!(defined.contains(&y2));
+        }
+        Ok(())
     }
 }

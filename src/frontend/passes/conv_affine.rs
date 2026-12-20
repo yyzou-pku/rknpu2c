@@ -8,6 +8,23 @@ use super::OnnxPass;
 // ---------------------------------------------------------------------------
 // Pass 2: ConvAffineFoldPass (Conv+BN, Conv/ConvTranspose+Add, Conv+Mul/Div)
 // ---------------------------------------------------------------------------
+/// Returns `true` iff `dims` broadcasts strictly along channel axis 1 of a `conv_rank`-D tensor
+/// (i.e. `[oc, 1, ..., 1]` or `[1, oc, 1, ..., 1]`), never along spatial axes like `[1, 1, 1, W]`
+/// or 1D `[W]`.
+fn is_channel_broadcast_dims(dims: &[i64], conv_rank: usize, oc: usize) -> bool {
+    if conv_rank < 3 || oc == 0 {
+        return false;
+    }
+    let oc_i = oc as i64;
+    if dims.len() == conv_rank {
+        dims[0] == 1 && dims[1] == oc_i && dims[2..].iter().all(|&d| d == 1)
+    } else if dims.len() == conv_rank - 1 {
+        dims[0] == oc_i && dims[1..].iter().all(|&d| d == 1)
+    } else {
+        false
+    }
+}
+
 pub struct ConvAffineFoldPass;
 
 impl OnnxPass for ConvAffineFoldPass {
@@ -109,15 +126,18 @@ impl OnnxPass for ConvAffineFoldPass {
                 let u_ins = g.op(u_id).inputs.clone();
                 let other = if u_ins[0] == out_vid { u_ins[1] } else { u_ins[0] };
                 let conv_ins = g.op(oid).inputs.clone();
-                if let (Some((_, b_arr)), Some((w_dims, _))) =
+                if let (Some((b_dims, b_arr)), Some((w_dims, _))) =
                     (g.const_f32(other), g.const_f32(conv_ins[1]))
                 {
                     let oc = if op_type == "ConvTranspose" && w_dims.len() >= 2 {
-                        w_dims[1] as usize
+                        let grp = g.attr_i(oid, "group").unwrap_or(1).max(1) as usize;
+                        (w_dims[1] as usize).saturating_mul(grp)
                     } else {
                         w_dims[0] as usize
                     };
-                    if oc > 0 && (b_arr.len() == oc || b_arr.len() == 1) {
+                    let b_shape_ok = b_arr.len() == 1
+                        || (b_arr.len() == oc && is_channel_broadcast_dims(&b_dims, w_dims.len(), oc));
+                    if oc > 0 && b_shape_ok {
                         let mut b_new = if conv_ins.len() > 2 && !conv_ins[2].is_none() {
                             g.const_f32(conv_ins[2])
                                 .map(|(_, d)| d)
@@ -181,14 +201,18 @@ impl OnnxPass for ConvAffineFoldPass {
                     };
                     let conv_ins = g.op(oid).inputs.clone();
                     if !other.is_none() {
-                        if let (Some((_, c_arr)), Some((w_dims, mut w_new))) =
+                        if let (Some((c_dims, c_arr)), Some((w_dims, mut w_new))) =
                             (g.const_f32(other), g.const_f32(conv_ins[1]))
                         {
                             let oc = w_dims[0] as usize;
                             // When hopping across Reshape/Transpose, only scalar multipliers are
-                            // channel-permutation invariant; direct Conv->Mul allows per-channel too.
+                            // channel-permutation invariant; direct Conv->Mul allows per-channel too
+                            // (strictly along channel axis 1, never spatial broadcast like [1,1,1,W]).
                             let shape_ok = oc > 0
-                                && (c_arr.len() == 1 || (hops == 0 && c_arr.len() == oc));
+                                && (c_arr.len() == 1
+                                    || (hops == 0
+                                        && c_arr.len() == oc
+                                        && is_channel_broadcast_dims(&c_dims, w_dims.len(), oc)));
                             if shape_ok {
                                 let scales: Vec<f32> = (0..oc)
                                     .map(|c| {

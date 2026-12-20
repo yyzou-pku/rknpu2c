@@ -35,8 +35,15 @@ impl RewritePattern for LowerReduceSumMeanPattern {
             return Ok(false);
         }
         let x_tid = n.inputs[0];
+        let y_tid = n.outputs[0];
         let x_shape = rewriter.graph.tensors[x_tid.0].shape.clone();
-        if x_shape.len() != 4 && x_shape.len() != 3 {
+        let y_shape = rewriter.graph.tensors[y_tid.0].shape.clone();
+        if (x_shape.len() != 4 && x_shape.len() != 3)
+            || y_shape.len() != x_shape.len()
+            || y_shape[0] != x_shape[0]
+            || y_shape[1] != 1
+            || y_shape[2..] != x_shape[2..]
+        {
             return Ok(false);
         }
         let c_in = x_shape[1];

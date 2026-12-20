@@ -52,5 +52,5 @@ pub(crate) fn wrb_compatible(writer: &ScheduledOp, reader: &ScheduledOp) -> bool
             == [b.input_width, b.input_height, b.input_channels]
         && r.in_byte_offset == 0
         && r.in_ch_offset == 0
-        && (!r.depthwise || w.lut_id.is_none())
+        && (!r.depthwise || (w.lut_id.is_none() && a.output_channels <= 16))
 }

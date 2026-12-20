@@ -2003,8 +2003,20 @@ fn build_qdq_model(
                 if let Some(sh) = calib.shapes.get(act_raw) {
                     if sh.len() == 4 && sh[2] <= 4096 && sh[3] <= 4096 {
                         let c = sh[1];
-                        let c_arr = extract_f32(&init_map[&const_in]);
-                        if c_arr.len() == 1 || c_arr.len() == c {
+                        let c_tp = &init_map[&const_in];
+                        let c_arr = extract_f32(c_tp);
+                        let c_dims = &c_tp.dims;
+                        let is_per_ch = c_arr.len() == c
+                            && ((c_dims.len() == 4
+                                && c_dims[0] == 1
+                                && c_dims[1] == c as i64
+                                && c_dims[2] == 1
+                                && c_dims[3] == 1)
+                                || (c_dims.len() == 3
+                                    && c_dims[0] == c as i64
+                                    && c_dims[1] == 1
+                                    && c_dims[2] == 1));
+                        if c_arr.len() == 1 || is_per_ch {
                             let mut w_vals = vec![1.0f32; c];
                             let mut b_vals = vec![0.0f32; c];
                             for ch in 0..c {

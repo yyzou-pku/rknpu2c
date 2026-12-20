@@ -732,4 +732,122 @@ mod tests {
             assert!(max_err < 1e-5, "SpaceToDepth({sy}x{sx}) rewrite max_err={max_err}");
         }
     }
+
+    #[test]
+    fn conv_affine_fold_skips_spatial_width_broadcast() {
+        let mut gp = proto::GraphProto {
+            name: Some("spatial_bcast_test".into()),
+            ..Default::default()
+        };
+        gp.input.push(crate::frontend::quantize::make_value_info(
+            "x".into(),
+            &[1, 4, 4, 4],
+            1,
+        ));
+        gp.output.push(proto::ValueInfoProto {
+            name: Some("y".into()),
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w".into()),
+            dims: vec![4, 4, 1, 1],
+            data_type: Some(1),
+            float_data: vec![0.25; 16],
+            ..Default::default()
+        });
+        // Shape [1, 1, 1, 4] broadcasts along W (axis 3), NOT channel C (axis 1), even though len == oc.
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w_scale".into()),
+            dims: vec![1, 1, 1, 4],
+            data_type: Some(1),
+            float_data: vec![1.0, 2.0, 3.0, 4.0],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("w_bias".into()),
+            dims: vec![1, 1, 1, 4],
+            data_type: Some(1),
+            float_data: vec![0.1, 0.2, 0.3, 0.4],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Conv".into()),
+            input: vec!["x".into(), "w".into()],
+            output: vec!["c0".into()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Mul".into()),
+            input: vec!["c0".into(), "w_scale".into()],
+            output: vec!["m0".into()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Add".into()),
+            input: vec!["m0".into(), "w_bias".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(gp),
+            ..Default::default()
+        };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        let ops: Vec<&str> = g.node.iter().map(|n| n.op_type()).collect();
+        assert_eq!(ops, vec!["Conv", "Mul", "Add"]);
+    }
+
+    #[test]
+    fn relu_clip_with_negative_max_preserves_valid_bounds() {
+        let mut gp = proto::GraphProto {
+            name: Some("relu_neg_clip_test".into()),
+            ..Default::default()
+        };
+        gp.input.push(proto::ValueInfoProto {
+            name: Some("x".into()),
+            ..Default::default()
+        });
+        gp.output.push(proto::ValueInfoProto {
+            name: Some("y".into()),
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("mn".into()),
+            dims: vec![],
+            data_type: Some(1),
+            float_data: vec![-2.0],
+            ..Default::default()
+        });
+        gp.initializer.push(proto::TensorProto {
+            name: Some("mx".into()),
+            dims: vec![],
+            data_type: Some(1),
+            float_data: vec![-0.5],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Relu".into()),
+            input: vec!["x".into()],
+            output: vec!["r".into()],
+            ..Default::default()
+        });
+        gp.node.push(proto::NodeProto {
+            op_type: Some("Clip".into()),
+            input: vec!["r".into(), "mn".into(), "mx".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+
+        let mut model = proto::ModelProto {
+            graph: Some(gp),
+            ..Default::default()
+        };
+        optimize_float_model(&mut model, None).unwrap();
+        let g = model.graph.unwrap();
+        // Must NOT fold into Clip(min=0.0, max=-0.5) which has min > max!
+        let ops: Vec<&str> = g.node.iter().map(|n| n.op_type()).collect();
+        assert_eq!(ops, vec!["Relu", "Clip"]);
+    }
 }

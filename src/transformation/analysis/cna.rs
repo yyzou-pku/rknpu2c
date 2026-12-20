@@ -20,6 +20,9 @@ pub(crate) fn is_fp16_single_channel_stem(io: &TensorIoMeta, c: &ConvDesc) -> bo
         && !c.is_deconv
         && !c.depthwise
         && io.input_channels == 1
+        && io.input_width > 0
+        && io.input_width % 8 == 0
+        && u64::from(io.input_height) * u64::from(io.input_width / 8) <= 4096
         && [c.weights_width, c.weights_height, c.stride_x, c.stride_y] == [3, 3, 2, 2]
 }
 
