@@ -710,6 +710,52 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                 any_changed = true;
                 continue;
             }
+            GraphOp::Gemm { .. } if n.inputs.len() >= 2 => {
+                if let Some(NdView::Nlc { tid: x, win_grid }) = views.get(&n.inputs[0]).cloned() {
+                    let w_tid = n.inputs[1];
+                    let w_sh = graph.tensors[w_tid.0].shape.clone();
+                    if graph.tensors[w_tid.0].role == TensorRole::Constant && w_sh.len() == 2 {
+                        let (n_dim, k_dim) = (w_sh[0], w_sh[1]);
+                        let xsh = graph.tensors[x.0].shape.clone();
+                        let l_dim = if xsh.len() == 4 { xsh[2] * xsh[3] } else { xsh[2] };
+                        let out_tid = n.outputs[0];
+                        graph.tensors[out_tid.0].shape =
+                            if xsh.len() == 4 && (l_dim <= 64 || (xsh[2] > 1 && xsh[3] > 1)) {
+                                vec![1, n_dim, xsh[2], xsh[3]]
+                            } else {
+                                vec![1, n_dim, l_dim]
+                            };
+                        graph.tensors[w_tid.0].shape = vec![n_dim, k_dim, 1, 1];
+                        let b_tid = if n.inputs.len() >= 3 {
+                            n.inputs[2]
+                        } else {
+                            let in_sc = graph.tensor_scale(x);
+                            let w_scales = match &graph.tensors[w_tid.0].quant {
+                                QuantParam::PerChannel { scales, .. } => scales.clone(),
+                                _ => vec![1.0; n_dim],
+                            };
+                            graph.add_zero_bias(format!("{}_b", n.name), in_sc, &w_scales)
+                        };
+                        let id = push_node(
+                            &mut out_nodes,
+                            n.name,
+                            GraphOp::Conv {
+                                stride: [1, 1],
+                                pads: [0, 0, 0, 0],
+                                group: 1,
+                                dilation: [1, 1],
+                                act: ActKind::None,
+                            },
+                            vec![x, w_tid, b_tid],
+                            vec![out_tid],
+                        );
+                        emitted_producer.insert(out_tid, id);
+                        views.insert(out_tid, NdView::Nlc { tid: out_tid, win_grid });
+                        any_changed = true;
+                        continue;
+                    }
+                }
+            }
             GraphOp::MatMul { trans_a, trans_b, scale_mul } => {
                 lower_matmul(
                     graph,
@@ -1112,8 +1158,10 @@ fn lower_reshape(
                     return Ok(true);
                 }
             }
-            // Merging `[1, L, H, D] -> [1, L, H*D]` directly into NLC `[1, H*D, 1, L]`
-            if out_sh.len() == 3 && out_sh[0] == 1 && out_sh[1] == m_log && out_sh[2] == h_cnt * s_log && is_t {
+            // Merging `[1, L, H, D] -> [1, L, H*D]` or `[L, H*D]` directly into NLC `[1, H*D, 1, L]`
+            let is_nlc_merge = (out_sh.len() == 3 && out_sh[0] == 1 && out_sh[1] == m_log && out_sh[2] == h_cnt * s_log)
+                || (out_sh.len() == 2 && out_sh[0] == m_log && out_sh[1] == h_cnt * s_log);
+            if is_nlc_merge && is_t {
                 graph.tensors[out_tid.0].shape = vec![1, h_cnt * s_log, 1, m_log];
                 let mut cat_ins = Vec::with_capacity(h_cnt);
                 for htid in heads {
@@ -1254,9 +1302,10 @@ fn lower_reshape(
                 );
                 return Ok(true);
             }
-            // `[1, L, C] <-> [1, H, W, C]` or `[1, 1, L, C]` or `[G, chunk_h, C]`
+            // `[1, L, C] <-> [1, H, W, C]` or `[1, 1, L, C]` or `[G, chunk_h, C]` or `[L, C]`
             if (out_sh.len() == 4 && out_sh[0] == 1 && out_sh[1] * out_sh[2] == l_phys && out_sh[3] == c_phys)
                 || (out_sh.len() == 3 && out_sh[0] * out_sh[1] == l_phys && out_sh[2] == c_phys)
+                || (out_sh.len() == 2 && out_sh[0] == l_phys && out_sh[1] == c_phys)
             {
                 views.insert(out_tid, NdView::Nlc { tid, win_grid: None });
                 return Ok(true);
@@ -1680,6 +1729,30 @@ fn lower_slice(
                             };
                             let new_wq = pad_q(&graph.tensors[base_w.0].quant);
                             let new_bq = pad_q(&graph.tensors[base_b.0].quant);
+                            let new_wf32 = graph.tensors[base_w.0].fp32_const.as_ref().map(|wf| {
+                                let mut out = vec![0.0f32; c_pad * base_ic];
+                                if wf.len() == c_in * base_ic {
+                                    for h_tot in 0..n_heads_tot {
+                                        let src_ch = h_tot * d_dim;
+                                        let dst_ch = h_tot * d_pad;
+                                        out[dst_ch * base_ic..(dst_ch + d_dim) * base_ic]
+                                            .copy_from_slice(&wf[src_ch * base_ic..(src_ch + d_dim) * base_ic]);
+                                    }
+                                }
+                                out
+                            });
+                            let new_bf32 = graph.tensors[base_b.0].fp32_const.as_ref().map(|bf| {
+                                let mut out = vec![0.0f32; c_pad];
+                                if bf.len() == c_in {
+                                    for h_tot in 0..n_heads_tot {
+                                        let src_ch = h_tot * d_dim;
+                                        let dst_ch = h_tot * d_pad;
+                                        out[dst_ch..dst_ch + d_dim]
+                                            .copy_from_slice(&bf[src_ch..src_ch + d_dim]);
+                                    }
+                                }
+                                out
+                            });
                             let new_w = graph.add_tensor(
                                 format!("{w_name}_hpad"),
                                 vec![c_pad, base_ic, 1, 1],
@@ -1688,6 +1761,7 @@ fn lower_slice(
                                 TensorRole::Constant,
                                 Some(w_new),
                             );
+                            graph.tensors[new_w.0].fp32_const = new_wf32;
                             let new_b = graph.add_tensor(
                                 format!("{b_name}_hpad"),
                                 vec![c_pad],
@@ -1696,6 +1770,7 @@ fn lower_slice(
                                 TensorRole::Constant,
                                 Some(b_new),
                             );
+                            graph.tensors[new_b.0].fp32_const = new_bf32;
                             out_nodes[pidx].inputs[1] = new_w;
                             out_nodes[pidx].inputs[2] = new_b;
                             if let GraphOp::Conv { group, .. } = &mut out_nodes[pidx].op {

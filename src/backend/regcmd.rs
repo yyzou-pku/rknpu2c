@@ -1906,7 +1906,9 @@ fn emit_conv_normal(
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(1));
             cmd.dpu().out_cvt_shift_raw(0);
         }
-        cmd.dpu().ew_op_value_0_raw(ow * ((if dw { 4 } else { 2 }) * full_oh - win_orows));
+        let erdma_single_surf = !dw && oc <= 16;
+        let erdma_surf_mult = if dw { 4u32 } else if erdma_single_surf { 1u32 } else { 2u32 };
+        cmd.dpu().ew_op_value_0_raw(ow * (erdma_surf_mult * full_oh - win_orows));
         cmd.dpu().ew_op_value_1_raw(0);
         cmd.dpu().f3_ext_cfg0(|w| w.ch_align_gran(16));
         cmd.dpu().f3_ext_cfg1_raw(0);
@@ -1934,13 +1936,14 @@ fn emit_conv_normal(
                 .bn_base_addr_raw(0)
                 .bn_coeff_addr_raw(0);
         }
+        let erdma_single_surf = !dw && oc <= 8;
         if do_ew_add {
-            let surf_mult = if dw { 4u32 } else { 2u32 };
+            let surf_mult = if dw { 4u32 } else if erdma_single_surf { 1u32 } else { 2u32 };
             let notch = ow * (surf_mult * full_oh - win_orows);
             cmd.dpu_rdma().erdma_cfg(|w| {
                 w.erdma_disable(false)
                     .erdma_data_mode(1)
-                    .bits29_28(if dw { 2 } else { 1 })
+                    .bits29_28(if dw { 2 } else if erdma_single_surf { 0 } else { 1 })
                     .bits6_4(4)
                     .erdma_data_size(2)
             });
@@ -2403,7 +2406,9 @@ fn emit_conv_normal(
             cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(shift - 1));
         }
 
-        cmd.dpu().ew_op_value_0_raw(ow * ((if dw { 4 } else { 2 }) * full_oh - win_orows));
+        let erdma_single_surf = !dw && oc <= 16;
+        let erdma_surf_mult = if dw { 4u32 } else if erdma_single_surf { 1u32 } else { 2u32 };
+        cmd.dpu().ew_op_value_0_raw(ow * (erdma_surf_mult * full_oh - win_orows));
         cmd.dpu().ew_op_value_1_raw(0);
         cmd.dpu().f3_ext_cfg0(|w| w.ch_align_gran(16));
         cmd.dpu().f3_ext_cfg1_raw(0);
@@ -2432,12 +2437,11 @@ fn emit_conv_normal(
             cmd.dpu_rdma().bn_coeff_addr_raw(0);
         }
         if ew_add.is_some() {
-            let surf_mult = if dw { 4u32 } else { 2u32 };
-            let notch = ow * (surf_mult * full_oh - win_orows);
+            let notch = ow * (erdma_surf_mult * full_oh - win_orows);
             cmd.dpu_rdma().erdma_cfg(|w| {
                 w.erdma_disable(false)
                     .erdma_data_mode(1)
-                    .bits29_28(if dw { 2 } else { 1 })
+                    .bits29_28(if dw { 2 } else if erdma_single_surf { 0 } else { 1 })
                     .bits6_4(4)
                     .erdma_data_size(1)
             });

@@ -17,10 +17,19 @@ pub(crate) fn needs_channel_windows(io: &TensorIoMeta, kind: &ScheduledOpKind) -
     }
 }
 
-// Fused ERDMA reads complete pairs of 16-byte surfaces. Padding the last
-// surface does not supply the missing logical channels (T04, T20).
+// RV1126B DPU ERDMA respects `data_cube_channel = oc - 1` for all positive INT8
+// channel counts (verified single- and multi-task on silicon for OC=16..64);
+// for FP16 require 1 surface (`bits29_28=0`) or even surface pairs (`bits29_28=1`).
 pub(crate) fn paired_read(channels: u32, dtype: DType) -> bool {
-    channels > 0 && channels % (if dtype == DType::Fp16 { 16 } else { 32 }) == 0
+    if channels == 0 {
+        return false;
+    }
+    if dtype == DType::Fp16 {
+        let surfs = channels.div_ceil(8);
+        surfs == 1 || surfs % 2 == 0
+    } else {
+        true
+    }
 }
 
 pub(crate) fn infer_broadcast(
@@ -74,12 +83,13 @@ mod tests {
         );
         assert!(infer_broadcast(a, b, [1, 6, 5, 3], [0, 0]).is_err());
         assert!(infer_broadcast(a, b, b, [2, 0]).is_err());
-        for c in [31, 33, 48, 51, 63] {
-            assert!(!paired_read(c, DType::Int8));
-        }
-        for c in [32, 64, 96] {
+        assert!(!paired_read(0, DType::Int8));
+        for c in [16, 24, 31, 32, 48, 51, 64, 96] {
             assert!(paired_read(c, DType::Int8));
         }
+        assert!(paired_read(8, DType::Fp16));
+        assert!(paired_read(16, DType::Fp16));
         assert!(!paired_read(24, DType::Fp16));
+        assert!(paired_read(48, DType::Fp16));
     }
 }

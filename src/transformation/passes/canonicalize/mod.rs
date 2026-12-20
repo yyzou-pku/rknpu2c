@@ -24,7 +24,7 @@ pub mod lower_softmax;
 use crate::transformation::passes::pattern::PatternRewritePass;
 use crate::transformation::passes::GraphPassManager;
 
-use lower_concat_split::{LowerConcatPattern, LowerSplitPattern};
+use lower_concat_split::{AbsorbConcatScalePattern, LowerConcatPattern, LowerSplitPattern};
 use lower_layernorm::LowerLayerNormPattern;
 use lower_macro_ops::LowerMacroOpsPattern;
 use lower_matmul_transpose::{LowerMatMulPattern, LowerTransposePattern};
@@ -118,5 +118,6 @@ pub fn register_post_fusion_passes(gpm: &mut GraphPassManager) {
 
 /// CBUF row capacity depends on the final input element width.
 pub(crate) fn register_post_precision_passes(gpm: &mut GraphPassManager) {
+    gpm.add(PatternRewritePass::single(AbsorbConcatScalePattern));
     gpm.add(PatternRewritePass::single(SplitDepthwisePattern));
 }

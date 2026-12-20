@@ -71,7 +71,23 @@ impl MixedPrecisionPass {
                 }
                 let t0 = &graph.tensors[inputs[0].0];
                 let t1 = &graph.tensors[inputs[1].0];
-                if t0.shape.len() != 4 || t1.shape.len() != 4 {
+                let r0 = t0.shape.len();
+                let r1 = t1.shape.len();
+                // Allow 3D `[1, C, L]` (and mixed 3D `[1, C, L]` + 4D `[1, C, 1, L]`)
+                // same-volume `Add` (Transformer NLC residual) in FP16, while keeping
+                // 3D `Sub`/`Mul`/`Max` (used inside INT8 Softmax) in INT8 to avoid
+                // unnecessary FP16 <-> INT8 quantization bounces.
+                if (r0 == 3 || r1 == 3) && (r0 == 3 || r0 == 4) && (r1 == 3 || r1 == 4) {
+                    let s0 = &t0.shape;
+                    let s1 = &t1.shape;
+                    let sp0: usize = s0[2..].iter().product();
+                    let sp1: usize = s1[2..].iter().product();
+                    return matches!(op, GraphOp::Add)
+                        && s0[0] == s1[0]
+                        && s0[1] == s1[1]
+                        && sp0 == sp1;
+                }
+                if r0 != 4 || r1 != 4 {
                     return false;
                 }
                 // Sub is non-commutative: LHS must be an activation tensor.
@@ -93,10 +109,15 @@ impl MixedPrecisionPass {
             }
             GraphOp::Concat { axis } => {
                 if *axis == 1 {
-                    !inputs.is_empty()
-                        && inputs.iter().all(|t| {
+                    let n_in = inputs.len();
+                    n_in > 0
+                        && inputs.iter().enumerate().all(|(idx, t)| {
                             let s = &graph.tensors[t.0].shape;
-                            s.len() == 4 && s[1] % 8 == 0 && s[1] > 0
+                            // Non-last branches must end on an 8-ch FP16 surface boundary;
+                            // the final branch may have arbitrary positive channel count.
+                            s.len() == 4
+                                && s[1] > 0
+                                && (idx + 1 == n_in || s[1] % 8 == 0)
                         })
                         && inputs
                             .iter()
@@ -145,10 +166,19 @@ impl MixedPrecisionPass {
                     && w_c >= (*wt_ch_offset as usize) + 16
                     && w_sp == *oc
             }
-            GraphOp::Conv { group, .. } => {
-                // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT).
+            GraphOp::Conv { group, act, .. } => {
+                // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT),
+                // except 1-channel INT8 Softmax Recip/Exp sub-ops which must remain in INT8 Softmax.
                 // CNA FP16 weight atoms are aligned to 16 input channels (>= 2 FP16 surfaces),
                 // so require `in_c > 8` to avoid reading past a 1-surface input buffer.
+                if out_c < 2
+                    && matches!(
+                        act,
+                        crate::ir::graph::ActKind::Recip { .. } | crate::ir::graph::ActKind::Exp
+                    )
+                {
+                    return false;
+                }
                 let in_t = inputs.first().map(|t| &graph.tensors[t.0]);
                 let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
                 let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0 && in_c % 16 == 0);
@@ -240,7 +270,10 @@ impl GraphPass for MixedPrecisionPass {
                 let sc = qm.self_cos.unwrap_or(1.0);
                 let cc = qm.cum_cos.unwrap_or(1.0);
                 let ed = qm.euc_dist.unwrap_or(0.0);
-                if sc < self.min_drop_cos || cc < 0.96 {
+                // Only promote layers with genuine isolated quantization error (`self_cos < min_drop_cos`).
+                // Downstream layers with `self_cos >= min_drop_cos` only suffer inherited `cum_cos` drop
+                // from an upstream bottleneck; promoting them wastes latency without fixing the root cause.
+                if sc < self.min_drop_cos {
                     let drop = (1.0 - sc).max(0.0) * 4.0 + (1.0 - cc).max(0.0);
                     let score = drop * (1.0 + ed.min(10.0));
                     scored.push((score, nid, out_tid, cc, sc, ed));
@@ -328,6 +361,61 @@ impl GraphPass for MixedPrecisionPass {
             }
             if merged > 0 {
                 eprintln!("[auto_hybrid] Merged {merged} isolated INT8 sandwich node(s) into FP16");
+            }
+        }
+
+        // Keep INT8-only plumbing sub-ops in INT8 so they don't introduce redundant
+        // `I8 -> FP16 -> I8` bounces inside INT8 Softmax/Attention subgraphs:
+        //  (a) `Conv` shift helpers sandwiched between INT8 `Max` ops (inside `ReduceMax`),
+        //  (b) `Add` accumulation chains whose inputs come from INT8 `DynamicConv1x1` ops.
+        if !fp16_nodes.is_empty() {
+            loop {
+                let mut demote: Vec<NodeId> = Vec::new();
+                for &nid in &fp16_nodes {
+                    let node = &graph.nodes[nid.0];
+                    match &node.op {
+                        GraphOp::Conv { .. } => {
+                            let in_is_i8_max = node
+                                .inputs
+                                .first()
+                                .and_then(|t| graph.tensors[t.0].producer)
+                                .is_some_and(|p| {
+                                    !fp16_nodes.contains(&p)
+                                        && matches!(graph.nodes[p.0].op, GraphOp::Max { .. })
+                                });
+                            let sole_user_is_i8_max = node
+                                .outputs
+                                .first()
+                                .map(|t| &graph.tensors[t.0].users)
+                                .is_some_and(|u| {
+                                    u.len() == 1
+                                        && !fp16_nodes.contains(&u[0])
+                                        && matches!(graph.nodes[u[0].0].op, GraphOp::Max { .. })
+                                });
+                            if in_is_i8_max && sole_user_is_i8_max {
+                                demote.push(nid);
+                            }
+                        }
+                        GraphOp::Add => {
+                            let has_i8_dynconv_in = node.inputs.iter().any(|t| {
+                                graph.tensors[t.0].producer.is_some_and(|p| {
+                                    !fp16_nodes.contains(&p)
+                                        && matches!(graph.nodes[p.0].op, GraphOp::DynamicConv1x1 { .. })
+                                })
+                            });
+                            if has_i8_dynconv_in {
+                                demote.push(nid);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if demote.is_empty() {
+                    break;
+                }
+                for nid in demote {
+                    fp16_nodes.remove(&nid);
+                }
             }
         }
 
@@ -444,7 +532,26 @@ impl GraphPass for MixedPrecisionPass {
             }
             if let GraphOp::DataConvert { dst_dtype } = node.op {
                 if let (Some(&src), Some(&dst)) = (node.inputs.first(), node.outputs.first()) {
-                    if graph.tensors[src.0].dtype == dst_dtype && !graph.outputs.contains(&dst) {
+                    let src_dt = graph.tensors[src.0].dtype;
+                    if src_dt == dst_dtype && !graph.outputs.contains(&dst) {
+                        alias.insert(dst, src);
+                        continue;
+                    }
+                    // Elide FP16 -> Int8 (e.g. from native FP16 LayerNorm) when every live
+                    // consumer of `dst` is promoted to FP16.
+                    if src_dt == DType::Fp16
+                        && dst_dtype == DType::Int8
+                        && !graph.outputs.contains(&dst)
+                        && !graph.tensors[dst.0].users.is_empty()
+                        && graph.tensors[dst.0]
+                            .users
+                            .iter()
+                            .all(|u| fp16_nodes.contains(u))
+                    {
+                        let dst_q = graph.tensors[dst.0].quant.clone();
+                        if !matches!(dst_q, QuantParam::None) {
+                            orig_quant.entry(src).or_insert((dst_dtype, dst_q));
+                        }
                         alias.insert(dst, src);
                         continue;
                     }
