@@ -128,17 +128,23 @@ fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
         .lut_lo_end_1_raw(lo_e)
         .lut_lo_end_2_raw(lo_e)
         .lut_lo_end_3_raw(lo_e);
-    cmd.dpu().lut_uflow_slope_01_raw(0);
-    cmd.dpu().lut_uflow_slope_23_raw(0);
-    cmd.dpu().lut_uflow_shift_raw(0);
-
     // Pack analytical overflow/underflow slope, shift, and boundary values from LutSpec.
+    let uf_sc = u32::from(spec.uflow_scale);
+    let uf_sh = u32::from(spec.uflow_shift);
     let of_sc = u32::from(spec.oflow_scale);
     let of_sh = u32::from(spec.oflow_shift);
     let uf_v = (spec.uflow_val as u16) as u32;
     let of_v = (spec.oflow_val as u16) as u32;
 
     cmd.dpu()
+        .lut_uflow_slope_01(|w| w.bits31_16(uf_sc).bits15_0(uf_sc))
+        .lut_uflow_slope_23(|w| w.bits31_16(uf_sc).bits15_0(uf_sc))
+        .lut_uflow_shift(|w| {
+            w.bits28_24(uf_sh)
+                .bits20_16(uf_sh)
+                .bits12_8(uf_sh)
+                .bits4_0(uf_sh)
+        })
         .lut_oflow_slope_01(|w| w.bits31_16(of_sc).bits15_0(of_sc))
         .lut_oflow_slope_23(|w| w.bits31_16(of_sc).bits15_0(of_sc))
         .lut_oflow_shift(|w| {
@@ -3609,6 +3615,57 @@ mod tests {
                 }
             }
             assert!(saw_ew_cfg && saw_ew_scale);
+        }
+    }
+
+    #[test]
+    fn emit_dpu_lut_packs_underflow_slope_and_shift_for_leaky_relu() {
+        let lrelu = LutSpec::from_act(ActKind::leaky_relu(0.1)).expect("LeakyRelu LUT");
+        assert!(lrelu.uflow_scale > 0);
+        assert_eq!(lrelu.uflow_shift, 13);
+
+        let mut regs = Vec::new();
+        let mut cmd = RegCmdBuf::new(&mut regs);
+        emit_dpu_lut_f2(&lrelu, &mut cmd);
+
+        let exp_slope = (u32::from(lrelu.uflow_scale) << 16) | u32::from(lrelu.uflow_scale);
+        let sh = u32::from(lrelu.uflow_shift);
+        let exp_shift = (sh << 24) | (sh << 16) | (sh << 8) | sh;
+
+        let mut got_slope01 = None;
+        let mut got_slope23 = None;
+        let mut got_shift = None;
+        for &w in &regs {
+            let target = (w >> 48) as u16;
+            let reg = (w & 0xffff) as u16;
+            let val = ((w >> 16) & 0xffff_ffff) as u32;
+            if target == 0x1001 {
+                match reg {
+                    0x4150 => got_slope01 = Some(val),
+                    0x4154 => got_slope23 = Some(val),
+                    0x4160 => got_shift = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(got_slope01, Some(exp_slope));
+        assert_eq!(got_slope23, Some(exp_slope));
+        assert_eq!(got_shift, Some(exp_shift));
+
+        // Activations with zero negative slope (e.g. SiLU) must still emit 0.
+        let silu = LutSpec::from_act(ActKind::Silu).expect("SiLU LUT");
+        assert_eq!(silu.uflow_scale, 0);
+        assert_eq!(silu.uflow_shift, 0);
+        let mut silu_regs = Vec::new();
+        let mut silu_cmd = RegCmdBuf::new(&mut silu_regs);
+        emit_dpu_lut_f2(&silu, &mut silu_cmd);
+        for &w in &silu_regs {
+            let target = (w >> 48) as u16;
+            let reg = (w & 0xffff) as u16;
+            let val = ((w >> 16) & 0xffff_ffff) as u32;
+            if target == 0x1001 && matches!(reg, 0x4150 | 0x4154 | 0x4160) {
+                assert_eq!(val, 0);
+            }
         }
     }
 }
