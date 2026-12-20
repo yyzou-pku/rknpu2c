@@ -85,15 +85,19 @@ impl GraphPassManager {
     }
 
     pub fn run(&self, graph: &mut Graph, target: &TargetSpec, dump_ir: bool) -> Result<()> {
-        graph.verify()?;
+        graph
+            .verify()
+            .context("Graph::verify() failed before GraphPassManager")?;
         for p in &self.passes {
             let changed = p
                 .run(graph, target)
                 .with_context(|| format!("GraphPass::{} failed", p.name()))?;
             if changed {
                 graph.rebuild_use_def();
-                graph.verify()?;
             }
+            graph
+                .verify()
+                .with_context(|| format!("Graph::verify() failed after GraphPass::{}", p.name()))?;
             if dump_ir {
                 eprintln!(
                     "--- After GraphPass::{} (changed={}) ---\n{}",
