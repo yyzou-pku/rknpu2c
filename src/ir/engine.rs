@@ -89,7 +89,7 @@ impl LutSpec {
                 }
                 (0i32, 512i32, 512i32, 16896i32, 0u8, 5u8)
             }
-            ActKind::Exp => {
+            ActKind::Exp if y_max <= 1.0 + 1e-4 => {
                 for i in 0..=512 {
                     let xr_le = (-18432.0 + (i as f64) * 32.0) / s_in;
                     let v_le = (s_out * act.eval_clamped(xr_le, y_max)).round() as i32;
@@ -556,5 +556,39 @@ impl EngineGraph {
             );
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::{ActKind, ValueRange};
+
+    #[test]
+    fn exp_lut_preserves_softmax_domain_and_supports_positive_inputs() {
+        // Softmax non-positive domain: x <= 0, y <= 1 -> negative-only dual-density LUT
+        let sm_lut = LutSpec::from_act_with_ranges(
+            ActKind::Exp,
+            Some(ValueRange::new(-12.0, 0.0)),
+            Some(ValueRange::new(0.0, 1.0)),
+        )
+        .unwrap();
+        assert_eq!(sm_lut.lo_start, -18432);
+        assert_eq!(sm_lut.lo_end, 0);
+        assert!((sm_lut.y_max() - 1.0).abs() < 1e-6);
+
+        // General Exp with positive inputs: x in [-1, 1], y in [0.36, 2.72] -> symmetric two-sided LUT
+        let pos_lut = LutSpec::from_act_with_ranges(
+            ActKind::Exp,
+            Some(ValueRange::new(-1.0, 1.0)),
+            Some(ValueRange::new(0.36, 2.72)),
+        )
+        .unwrap();
+        assert_eq!(pos_lut.lo_start, -16384);
+        assert_eq!(pos_lut.lo_end, 16384);
+        assert!(pos_lut.y_max() >= 2.71);
+        // At x = +1.0 (end of LO table, index 512), exp(1.0) / y_max * 32767 should be near 32767
+        let expected_top = ((1.0f64.exp() / pos_lut.y_max()) * 32767.0).round() as i16;
+        assert!((pos_lut.lo_table[512] - expected_top).abs() <= 2);
     }
 }

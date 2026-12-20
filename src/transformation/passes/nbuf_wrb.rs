@@ -461,12 +461,11 @@ impl SchedulePass for NbufWrbPass {
                             let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
                             let sy = if pool.stride_y > 0 { pool.stride_y } else { 1 };
                             let p_left = pool.pad_left;
-                            let p_right = pool.pad_right;
                             let p_top = pool.pad_top;
-                            let p_bottom = pool.pad_bottom;
                             let buffered_rows = kh.saturating_sub(1).max(1);
                             let hw_max_ow = (64 / buffered_rows).max(1);
                             let w_tiles = full_ow.div_ceil(hw_max_ow).max(1) as usize;
+                            let tile_ow = full_ow.div_ceil(w_tiles as u32).min(hw_max_ow);
                             let h_splits = (conv_tasks / w_tiles).max(1) as u32;
                             if h_splits > 1 && full_oh >= h_splits * 4 {
                                 let tile_oh = full_oh.div_ceil(h_splits);
@@ -474,24 +473,28 @@ impl SchedulePass for NbufWrbPass {
                                 let mut y0 = 0u32;
                                 while y0 < full_oh {
                                     let oh = tile_oh.min(full_oh - y0);
-                                    let pad_t = if y0 == 0 { p_top } else { 0 };
-                                    let pad_b = if y0 + oh >= full_oh { p_bottom } else { 0 };
-                                    let raw_y0 = (y0 * sy) as i32 - p_top as i32;
-                                    let in_y0 = raw_y0.max(0) as u32;
-                                    let raw_y1 = ((y0 + oh - 1) * sy + kh) as i32 - p_top as i32;
-                                    let in_y1 = full_ih.min(raw_y1.max(1) as u32);
-                                    let ih = in_y1 - in_y0;
+                                    let req_y0 = i64::from(y0) * i64::from(sy) - i64::from(p_top);
+                                    let pad_t = (-req_y0).max(0) as u32;
+                                    let in_y0 = req_y0.clamp(0, i64::from(full_ih)) as u32;
+                                    let req_y1 = i64::from(y0 + oh - 1) * i64::from(sy)
+                                        + i64::from(kh)
+                                        - i64::from(p_top);
+                                    let pad_b = (req_y1 - i64::from(full_ih)).max(0) as u32;
+                                    let in_y1 = req_y1.clamp(1, i64::from(full_ih)) as u32;
+                                    let ih = in_y1.saturating_sub(in_y0).max(1);
                                     let mut x0 = 0u32;
                                     while x0 < full_ow {
-                                        let ow = hw_max_ow.min(full_ow - x0);
-                                        let pad_l = if x0 == 0 { p_left } else { 0 };
-                                        let pad_r = if x0 + ow >= full_ow { p_right } else { 0 };
-                                        let raw_x0 = (x0 * sx) as i32 - p_left as i32;
-                                        let in_x0 = raw_x0.max(0) as u32;
-                                        let raw_x1 =
-                                            ((x0 + ow - 1) * sx + kw) as i32 - p_left as i32;
-                                        let in_x1 = full_iw.min(raw_x1.max(1) as u32);
-                                        let iw = in_x1 - in_x0;
+                                        let ow = tile_ow.min(full_ow - x0);
+                                        let req_x0 =
+                                            i64::from(x0) * i64::from(sx) - i64::from(p_left);
+                                        let pad_l = (-req_x0).max(0) as u32;
+                                        let in_x0 = req_x0.clamp(0, i64::from(full_iw)) as u32;
+                                        let req_x1 = i64::from(x0 + ow - 1) * i64::from(sx)
+                                            + i64::from(kw)
+                                            - i64::from(p_left);
+                                        let pad_r = (req_x1 - i64::from(full_iw)).max(0) as u32;
+                                        let in_x1 = req_x1.clamp(1, i64::from(full_iw)) as u32;
+                                        let iw = in_x1.saturating_sub(in_x0).max(1);
                                         fine_tasks.push(crate::backend::task_split::SplitTask {
                                             num: fine_tasks.len() as u32,
                                             input_offset: (in_y0 * full_iw + in_x0) * 16,

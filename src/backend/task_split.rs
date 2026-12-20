@@ -289,25 +289,35 @@ pub(crate) fn split_with_data_banks(
             // pooling window (mirroring the horizontal `in_x1` clamp below). Leaving an
             // unconsumed trailing input row (e.g. odd `full_ih` with k=2, s=2, pad=0) leaves
             // PPU_RDMA with unread data and hangs or corrupts RV1126B silicon.
-            let raw_y1 = (u64::from(full_oh - 1) * u64::from(pool.stride_y) + u64::from(kh))
-                .saturating_sub(u64::from(pool.pad_top));
-            let eff_ih = raw_y1.clamp(1, u64::from(full_ih)) as u32;
+            let req_y1 = i64::from(full_oh - 1) * i64::from(pool.stride_y) + i64::from(kh)
+                - i64::from(pool.pad_top);
+            let eff_ih = req_y1.clamp(1, i64::from(full_ih)) as u32;
+            let eff_pad_b = (req_y1 - i64::from(full_ih)).max(0) as u32;
             // RV1126B (F3) PPU performs horizontal pooling first and buffers (kh - 1) rows of
             // horizontally-reduced output atoms in a 64-entry on-chip line buffer:
             //   ow * (kh - 1) <= 64  =>  kh=2: max_ow=64, kh=3: max_ow=32, kh=5: max_ow=16.
+            // Distribute `full_ow` evenly across `n_tiles` so trailing tiles never shrink to
+            // degenerate 1-column slivers (where `iw < kw`, which hangs RV1126B PPU hardware).
             let buffered_rows = kh.saturating_sub(1).max(1);
             let max_ow = (64 / buffered_rows).max(1);
+            let n_tiles = full_ow.div_ceil(max_ow).max(1);
+            let tile_ow = full_ow.div_ceil(n_tiles).min(max_ow);
             let mut tasks = Vec::new();
             let mut x0 = 0u32;
             while x0 < full_ow {
-                let ow = max_ow.min(full_ow - x0);
-                let pad_l = if x0 == 0 { pool.pad_left } else { 0 };
-                let pad_r = if x0 + ow >= full_ow { pool.pad_right } else { 0 };
-                let raw_x0 = (u64::from(x0) * u64::from(sx)).saturating_sub(u64::from(pool.pad_left));
-                let in_x0 = raw_x0.min(u64::from(full_iw)) as u32;
-                let raw_x1 = (u64::from(x0 + ow - 1) * u64::from(sx) + u64::from(kw))
-                    .saturating_sub(u64::from(pool.pad_left));
-                let in_x1 = raw_x1.clamp(1, u64::from(full_iw)) as u32;
+                let ow = tile_ow.min(full_ow - x0);
+                // Derive per-tile horizontal padding from the exact input span required by
+                // `[x0, x0 + ow)`. A penultimate tile can already reach past `full_iw` when
+                // `pad_right >= 2` (e.g. k=5, s=1, pad=2 on W=49: tile x0=32..48 needs col 49,
+                // i.e. pad_r=1). Hardcoding `pad_r = 0` for non-last tiles starves PPU by 1+
+                // output columns and hangs RV1126B silicon.
+                let req_x0 = i64::from(x0) * i64::from(sx) - i64::from(pool.pad_left);
+                let pad_l = (-req_x0).max(0) as u32;
+                let in_x0 = req_x0.clamp(0, i64::from(full_iw)) as u32;
+                let req_x1 = i64::from(x0 + ow - 1) * i64::from(sx) + i64::from(kw)
+                    - i64::from(pool.pad_left);
+                let pad_r = (req_x1 - i64::from(full_iw)).max(0) as u32;
+                let in_x1 = req_x1.clamp(1, i64::from(full_iw)) as u32;
                 if in_x1 <= in_x0 { return Vec::new(); }
                 let iw = in_x1 - in_x0;
                 tasks.push(SplitTask {
@@ -321,7 +331,7 @@ pub(crate) fn split_with_data_banks(
                     pad_left: pad_l,
                     pad_right: pad_r,
                     pad_top: pool.pad_top,
-                    pad_bottom: pool.pad_bottom,
+                    pad_bottom: eff_pad_b,
                     ..Default::default()
                 });
                 x0 += ow;
@@ -329,7 +339,7 @@ pub(crate) fn split_with_data_banks(
             return tasks;
         }
         ScheduledOpKind::Conv(c) if c.is_deconv => {
-            // Native CNA 2x2 stride-2 deconvolution, row-window tiled by CBUF budget.
+            // Native CNA deconvolution, row-window tiled by CBUF budget.
             let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16
                 && io.output_dtype == crate::ir::graph::DType::Fp16;
             let elem_bytes = if is_fp16 { 2u32 } else { 1u32 };
@@ -351,11 +361,61 @@ pub(crate) fn split_with_data_banks(
             let max_iwin = (usable_entries / eps.max(1)).max(1).min(io.input_height);
             let line_in = io.input_width * FEATURE_ATOMIC_SIZE;
             let line_out = io.output_width * FEATURE_ATOMIC_SIZE;
+            let pad_top_full = (c.weights_height - 1).saturating_sub(c.pads[0]);
+            let pad_bottom_full = (c.weights_height - 1).saturating_sub(c.pads[2]);
+            let pad_left = (c.weights_width - 1).saturating_sub(c.pads[1]);
+            let pad_right = (c.weights_width - 1).saturating_sub(c.pads[3]);
+
+            if max_iwin >= io.input_height {
+                return vec![SplitTask {
+                    num: 0,
+                    input_width: io.input_width,
+                    input_height: io.input_height,
+                    output_width: io.output_width,
+                    output_height: io.output_height,
+                    staged_rows: io.input_height,
+                    input_offset: 0,
+                    output_offset: 0,
+                    cbuf_input_row_start: 0,
+                    cbuf_reuse_row: 0,
+                    input_banks: data_banks,
+                    weights_banks: wt_banks,
+                    pad_top: pad_top_full,
+                    pad_bottom: pad_bottom_full,
+                    pad_left,
+                    pad_right,
+                }];
+            }
+
+            let sy = c.stride_y.max(1);
+            let kh = c.weights_height;
             let mut tasks = Vec::new();
-            let mut in_start = 0u32;
-            while in_start < io.input_height {
-                let win_irows = max_iwin.min(io.input_height - in_start);
-                let win_orows = win_irows * c.stride_y;
+            let mut out_y0 = 0u32;
+            let max_owin = (max_iwin.saturating_sub(1) * sy).max(1);
+            while out_y0 < io.output_height {
+                let mut win_orows = max_owin.min(io.output_height - out_y0);
+                let (in_y0, in_y1, t_pad_top, t_pad_bottom) = loop {
+                    let out_y1 = out_y0 + win_orows;
+                    let u_lo = out_y0 as i32 - pad_top_full as i32;
+                    let u_hi = (out_y1 as i32 - 1) - pad_top_full as i32 + kh as i32 - 1;
+                    let iy0 = if u_lo <= 0 {
+                        0
+                    } else {
+                        ((u_lo as u32).div_ceil(sy)).min(io.input_height.saturating_sub(1))
+                    };
+                    let iy1 = if u_hi < 0 {
+                        1
+                    } else {
+                        (((u_hi as u32) / sy) + 1).min(io.input_height).max(iy0 + 1)
+                    };
+                    if iy1 - iy0 <= max_iwin || win_orows == 1 {
+                        let pt = ((iy0 * sy) as i32 - u_lo).max(0) as u32;
+                        let pb = (u_hi - ((iy1 - 1) * sy) as i32).max(0) as u32;
+                        break (iy0, iy1, pt, pb);
+                    }
+                    win_orows = (win_orows / 2).max(1);
+                };
+                let win_irows = in_y1 - in_y0;
                 tasks.push(SplitTask {
                     num: tasks.len() as u32,
                     input_width: io.input_width,
@@ -363,18 +423,18 @@ pub(crate) fn split_with_data_banks(
                     output_width: io.output_width,
                     output_height: win_orows,
                     staged_rows: win_irows,
-                    input_offset: in_start * line_in,
-                    output_offset: (in_start * c.stride_y) * line_out,
+                    input_offset: in_y0 * line_in,
+                    output_offset: out_y0 * line_out,
                     cbuf_input_row_start: 0,
                     cbuf_reuse_row: 0,
                     input_banks: data_banks,
                     weights_banks: wt_banks,
-                    pad_top: (c.weights_height - 1).saturating_sub(c.pads[0]),
-                    pad_bottom: (c.weights_height - 1).saturating_sub(c.pads[2]),
-                    pad_left: (c.weights_width - 1).saturating_sub(c.pads[1]),
-                    pad_right: (c.weights_width - 1).saturating_sub(c.pads[3]),
+                    pad_top: t_pad_top,
+                    pad_bottom: t_pad_bottom,
+                    pad_left,
+                    pad_right,
                 });
-                in_start += win_irows;
+                out_y0 += win_orows;
             }
             return tasks;
         }
@@ -818,5 +878,105 @@ mod tests {
         assert_eq!(tasks[0].output_height, 11);
         assert_eq!(tasks[0].input_banks, 32);
         assert_eq!(tasks[0].weights_banks, 16);
+    }
+
+    #[test]
+    fn deconv_odd_output_height_and_multitile_cover_all_output_rows() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        // Single-tile ConvTranspose k=3, s=2, p=0 on ih=7 -> oh=15 (odd)
+        let io_single = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: 16,
+            input_height: 7,
+            input_channels: 32,
+            output_width: 33,
+            output_height: 15,
+            output_channels: 24,
+            input_dtype: DType::Int8,
+            output_dtype: DType::Int8,
+            input_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            input_signed: true,
+            output_signed: true,
+            input_scale: 0.01,
+            input_zp: 0,
+            output_scale: 0.01,
+            output_zp: 0,
+        };
+        let kind = ScheduledOpKind::Conv(ConvDesc {
+            is_deconv: true,
+            depthwise: false,
+            pads: [0, 0, 0, 0],
+            act: ActKind::None,
+            weights_width: 3,
+            weights_height: 3,
+            stride_y: 2,
+            stride_x: 2,
+            weights_scale: 0.01,
+            bn_offset: 0,
+            lut_id: None,
+            ew_add: None,
+            in_ch_offset: 0,
+            in_byte_offset: 0,
+            dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
+            input_norm: None,
+        });
+        let tasks_single = split_tasks_f3(&io_single, &kind, &target);
+        assert_eq!(tasks_single.len(), 1);
+        assert_eq!(tasks_single[0].output_height, 15);
+        assert_eq!(tasks_single[0].pad_top, 2);
+        assert_eq!(tasks_single[0].pad_bottom, 2);
+
+        // Multi-tile ConvTranspose k=3, s=2, p=0 on ih=64, iw=128, ic=64 -> oh=129 (odd)
+        let mut io_multi = io_single;
+        io_multi.input_width = 128;
+        io_multi.input_height = 64;
+        io_multi.input_channels = 64;
+        io_multi.output_width = 257;
+        io_multi.output_height = 129;
+        io_multi.output_channels = 32;
+        let tasks_multi = split_tasks_f3(&io_multi, &kind, &target);
+        assert!(tasks_multi.len() > 1);
+        let mut y = 0u32;
+        for t in &tasks_multi {
+            assert_eq!(t.output_offset, y * io_multi.output_width * 16);
+            y += t.output_height;
+        }
+        assert_eq!(y, 129);
+    }
+
+    #[test]
+    fn maxpool_balanced_width_tiling_and_exact_tile_padding() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let (mut io, _) = make_rgb_3x3_s2(47, 49, 16);
+        io.input_channels = 16;
+        io.input_layout = SurfaceLayout::Nc1hwc2 { c2: 16 };
+        io.output_height = 47;
+        io.output_width = 49;
+        let kind = ScheduledOpKind::MaxPool(crate::ir::schedule::PoolDesc {
+            kw: 5,
+            kh: 5,
+            stride_x: 1,
+            stride_y: 1,
+            pad_top: 2,
+            pad_bottom: 2,
+            pad_left: 2,
+            pad_right: 2,
+            pad_val: -128,
+        });
+        let tasks = split_tasks_f3(&io, &kind, &target);
+        assert_eq!(tasks.len(), 4);
+        let ows: Vec<u32> = tasks.iter().map(|t| t.weights_banks).collect();
+        assert_eq!(ows, vec![13, 13, 13, 10]);
+        for t in &tasks {
+            let iw = t.input_banks;
+            let ow = t.weights_banks;
+            assert!(iw >= 5, "trailing MaxPool tile must not shrink below kw");
+            assert_eq!(iw + t.pad_left + t.pad_right - 5 + 1, ow);
+            assert_eq!(t.input_height + t.pad_top + t.pad_bottom - 5 + 1, t.output_height);
+        }
     }
 }

@@ -29,6 +29,8 @@ impl RewritePattern for LowerStandaloneActPattern {
             "HardSigmoid",
             "Clip",
             "LeakyRelu",
+            "Sqrt",
+            "Log",
         ])
     }
 
@@ -56,6 +58,8 @@ impl RewritePattern for LowerStandaloneActPattern {
                 }
             }
             GraphOp::LeakyRelu { alpha } => ActKind::leaky_relu(alpha),
+            GraphOp::Sqrt => ActKind::Sqrt,
+            GraphOp::Log => ActKind::Log,
             _ => return Ok(false),
         };
         let x_tid = n.inputs[0];
@@ -344,5 +348,35 @@ impl RewritePattern for SplitDepthwisePattern {
         }
         rewriter.emit(format!("{}_dw_cat", n.name), GraphOp::Concat { axis: 1 }, branch_outs, vec![y_tid]);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::{DType, Graph};
+    use crate::transformation::passes::pattern::PatternRewritePass;
+    use crate::transformation::passes::GraphPass;
+
+    #[test]
+    fn standalone_sqrt_and_log_lower_to_depthwise_conv_act() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor { scale: 0.01, zp: 0 };
+        let x = g.add_tensor("x".into(), vec![1, 16, 8, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+        let mid = g.add_intermediate("mid", vec![1, 16, 8, 8], DType::Int8, q.clone());
+        let y = g.add_tensor("y".into(), vec![1, 16, 8, 8], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+        g.emit_sqrt("sqrt0", x, mid);
+        g.emit_log("log0", mid, y);
+
+        let pass = PatternRewritePass::single(LowerStandaloneActPattern);
+        let changed = pass.run(&mut g, &target).unwrap();
+        assert!(changed);
+        let live_ops: Vec<&GraphOp> = g.nodes.iter().filter(|n| !n.dead).map(|n| &n.op).collect();
+        assert_eq!(live_ops.len(), 2);
+        assert!(matches!(live_ops[0], GraphOp::Conv { group: 16, act: ActKind::Sqrt, .. }));
+        assert!(matches!(live_ops[1], GraphOp::Conv { group: 16, act: ActKind::Log, .. }));
     }
 }

@@ -36,6 +36,35 @@ fn quantize_conv_scale(conv_scale: f32) -> anyhow::Result<(u32, u32)> {
     Ok((cvt_scale, shift as u32))
 }
 
+/// Split `tot_sh` into `(fp_sh, int_sh, offset)` for RV1126B (F3) DPU INT->FP16 `OUT_CVT`.
+///
+/// RV1126B hardware computes:
+///   `t = clamp_i32(((acc * fmul) >> int_sh) + offset)`
+///   `y_fp16 = f16(t) * 2^(-fp_sh)`
+///
+/// Two silicon constraints govern the split:
+/// 1. The signed 32-bit clamp on `t` saturates `|y_fp16|` at `2^(31 - fp_sh)`.
+///    Capping `fp_sh` at `target_fp_sh` (`<= 15`) gives `2^(31 - 15) = 65536 > 65504`
+///    (full FP16 dynamic range with zero clamping).
+/// 2. When `fp_sh > 0`, `t == 0` converts to `+Inf` on RV1126B silicon. Setting
+///    `offset = 1` prevents `acc == 0` from hitting `t == 0`, while capping `int_sh`
+///    so `fmul >> int_sh >= 2` (i.e. `int_sh <= 13` for normalized `fmul >= 16384`)
+///    guarantees `|(acc * fmul) >> int_sh| >= 2` for every non-zero `acc`, so
+///    `acc == -1` can never cancel `offset = 1` into `t == 0`.
+///    When `fp_sh == 0`, `offset = 0` converts `t == 0` to exact `0.0`.
+#[inline]
+fn split_i8_fp16_out_cvt(fmul: u32, tot_sh: i32, target_fp_sh: i32) -> (i32, i32, u32) {
+    let max_safe_int_sh: i32 = if fmul >= 2 {
+        (31 - fmul.leading_zeros() as i32) - 1
+    } else {
+        0
+    };
+    let int_sh = (tot_sh - target_fp_sh).clamp(0, max_safe_int_sh);
+    let fp_sh = tot_sh - int_sh;
+    let offset = if fp_sh > 0 { 1 } else { 0 };
+    (fp_sh, int_sh, offset)
+}
+
 /// Quantize a positive f64 ratio into `(mul, shift)` with `mul ∈ [0, 32767]` and `shift ∈ [0, max_shift]`.
 #[inline]
 fn quantize_ratio_f64(ratio: f64, max_shift: i32) -> anyhow::Result<(u32, i32)> {
@@ -374,8 +403,7 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, reg
         1.0
     };
     let (fmul, tot_sh) = quantize_ratio_f64(in_scale, 40)?;
-    let fp_sh = tot_sh.min(14);
-    let int_sh = tot_sh - fp_sh;
+    let (fp_sh, int_sh, out_off) = split_i8_fp16_out_cvt(fmul, tot_sh, 14);
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -410,7 +438,7 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, reg
     cmd.dpu().ew_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_clip_min_raw(i32::MIN as u32);
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
-    cmd.dpu().out_cvt_offset_raw(1); // F3 I8->FP16 requires 1 so exact zero (x == zp) converts to 0.0 instead of +Inf/NaN
+    cmd.dpu().out_cvt_offset_raw(out_off); // F3 I8->FP16 requires 1 when fp_sh > 0 so t == 0 never produces +Inf/NaN
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
     cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
     cmd.dpu().ew_op_value_0_raw(surf);
@@ -542,24 +570,13 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf_stride = oh * ow;
-    let is_sub = ew.op == crate::ir::engine::EwOpKind::Sub;
 
     let (ew_mul, ew_shift, common_scale) = if io.input_scale > ew.b_scale {
         let ratio_b = 16384.0 * ((ew.b_scale as f64) / (io.input_scale as f64));
         let (mul_b, sh_b) = quantize_ratio_f64(ratio_b, 31)?;
-        let mul_bits = if is_sub {
-            ((-(mul_b as i32)) as i16 as u16) as u32
-        } else {
-            mul_b
-        };
-        (mul_bits, sh_b as u32, io.input_scale as f64)
+        (mul_b, sh_b as u32, io.input_scale as f64)
     } else {
-        let base_mul = if is_sub {
-            ((-16384i16) as u16) as u32
-        } else {
-            0x0000_4000u32
-        };
-        (base_mul, 0, ew.b_scale as f64)
+        (0x0000_4000u32, 0, ew.b_scale as f64)
     };
     let out_ratio = common_scale / ((io.output_scale as f64) * 16384.0);
     let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31)?;
@@ -601,7 +618,11 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu().ew_alu_clip_min_raw(i32::MIN as u32);
     cmd.dpu().ew_alu_clip_max_raw(i32::MAX as u32);
     cmd.dpu().ew_cfg(|w| {
-        let algo = if ew.op == crate::ir::engine::EwOpKind::Max { 0 } else { 2 };
+        let algo = match ew.op {
+            crate::ir::engine::EwOpKind::Max => 0,
+            crate::ir::engine::EwOpKind::Sub => 4,
+            _ => 2,
+        };
         w.ew_bypass(false)
             .ew_op_cvt_bypass(false)
             .ew_alu_cvt_bypass(true)
@@ -2289,12 +2310,15 @@ fn emit_conv_normal(
             let out_eps = cna_entries_per_slice(ow, oc);
             let start_entry = wo.start_bank * 1024;
             let end_bank = wo.start_bank + wo.bank_num - 1;
+            // NBUF_WRB channel count must be 16-aligned; unaligned values with
+            // `oc % 64 == 17` (e.g. 17, 81) corrupt the 2-atom CBUF layout on silicon.
+            let wrb_oc_aligned = align_up(oc as usize, 16) as u32;
             cmd
                 .nbuf_wrb()
                 .s_pointer(|w| w.bit1(true).bit2(true).bit3(true))
                 .wrb_cfg(|w| w.conv_mode(dw).bit1(oc <= 16).wrb_en(true))
                 .wrb_bank_cfg(|w| w.bits28_16(win_orows - 1).bits12_0(ow - 1))
-                .wrb_start_entry(|w| w.start_entry(start_entry).bits12_0(oc - 1))
+                .wrb_start_entry(|w| w.start_entry(start_entry).bits12_0(wrb_oc_aligned - 1))
                 .wrb_stride(|w| w.entries_per_line(out_eps).line_width(ow))
                 .wrb_limit_entry(|w| w.bank_num(wo.bank_num).end_bank(end_bank));
         }
@@ -2391,9 +2415,8 @@ fn emit_conv_normal(
         } else if out_fp16 {
             let fp_ratio = (io.input_scale as f64) * (conv.weights_scale as f64);
             let (fmul, tot_sh) = quantize_ratio_f64(fp_ratio, 40)?;
-            let fp_sh = tot_sh.min(25);
-            let int_sh = tot_sh - fp_sh;
-            cmd.dpu().out_cvt_offset_raw(1); // F3 I8->FP16 requires 1 so exact zero converts to 0.0 instead of +Inf/NaN
+            let (fp_sh, int_sh, out_off) = split_i8_fp16_out_cvt(fmul, tot_sh, 15);
+            cmd.dpu().out_cvt_offset_raw(out_off);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
             cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
         } else {
@@ -3186,5 +3209,283 @@ mod tests {
         assert_eq!(fnv1a_words(&w_resize), 0xdd7bb349f16c914d, "Resize RegCmd drift");
         assert_eq!(fnv1a_words(&w_conv_add_lut), 0x7957f940cf4caf8d, "Conv+Add+LUT RegCmd drift");
         assert_eq!(fnv1a_words(&w_fc_rgb), 0xaa48d6362fbd7876, "FC_3X3_RGB RegCmd drift");
+    }
+
+    #[test]
+    fn nbuf_wrb_start_entry_aligns_channel_count_to_16() {
+        use crate::ir::schedule::WrbOutSpec;
+
+        let (addrs, ctx, base_task, i8_io) = emission_fixture();
+        for (oc, expected_aligned_m1) in [(17u32, 31u32), (81u32, 95u32), (16u32, 15u32)] {
+            let mut io = i8_io;
+            io.output_channels = oc;
+            let words = emit_regcmd_f3(
+                &io,
+                &ScheduledOpKind::Conv(ConvDesc {
+                    is_deconv: false,
+                    depthwise: false,
+                    pads: [1, 1, 1, 1],
+                    act: ActKind::None,
+                    weights_width: 3,
+                    weights_height: 3,
+                    stride_y: 1,
+                    stride_x: 1,
+                    weights_scale: 0.02,
+                    bn_offset: 0,
+                    lut_id: None,
+                    ew_add: None,
+                    in_ch_offset: 0,
+                    in_byte_offset: 0,
+                    dynamic_weight: None,
+                    wrb_out: Some(WrbOutSpec {
+                        start_bank: 4,
+                        bank_num: 2,
+                        wt_start_bank: 6,
+                    }),
+                    wrb_in: None,
+                    input_norm: None,
+                }),
+                &base_task,
+                &addrs,
+                &ctx,
+            )
+            .unwrap();
+
+            let val = words
+                .iter()
+                .rev()
+                .find_map(|&w| {
+                    let (t, r, v) = pac::unpack_word(w);
+                    (t == pac::TARGET_NBUF_WRB && r == pac::nbuf_wrb::wrb_start_entry::ADDR)
+                        .then_some(v)
+                })
+                .expect("expected NBUF_WRB WRB_START_ENTRY command");
+            assert_eq!(
+                pac::nbuf_wrb::wrb_start_entry::R::new(val).bits12_0(),
+                expected_aligned_m1,
+                "oc={oc} should encode 16-aligned channel count minus 1"
+            );
+        }
+    }
+
+    #[test]
+    fn split_i8_fp16_out_cvt_prevents_clamping_and_zero_inf() {
+        // Sweep ratios from ultra-tiny (1e-8) to huge (20000.0).
+        let ratios = [
+            2e-8, 1.6e-7, 4e-6, 6.25e-4, 2.5e-3, 0.08, 0.5, 1.0, 16.0, 20000.0,
+        ];
+        for ratio in ratios {
+            let (fmul, tot_sh) = quantize_ratio_f64(ratio, 40).unwrap();
+            let (fp_sh, int_sh, off) = split_i8_fp16_out_cvt(fmul, tot_sh, 15);
+            assert_eq!(fp_sh + int_sh, tot_sh, "shift sum mismatch for ratio={ratio}");
+            assert!(int_sh >= 0 && fp_sh >= 0, "negative shift for ratio={ratio}");
+            if tot_sh <= 28 {
+                assert!(
+                    fp_sh <= 15,
+                    "fp_sh={fp_sh} > 15 would clamp FP16 outputs before 65504 (ratio={ratio})"
+                );
+            }
+            if fp_sh == 0 {
+                assert_eq!(off, 0, "fp_sh=0 should use exact offset=0");
+            } else {
+                assert_eq!(off, 1, "fp_sh>0 requires offset=1 to avoid t==0 -> +Inf");
+                if fmul >= 2 {
+                    assert!(
+                        (fmul >> (int_sh as u32)) >= 2,
+                        "fmul={fmul} >> int_sh={int_sh} < 2 allows acc=-1 to hit t==0 -> +Inf"
+                    );
+                }
+                // Explicitly verify acc in {-2, -1, 0, 1, 2} never produces t == 0.
+                for acc in [-2i64, -1, 0, 1, 2] {
+                    let prod = acc * i64::from(fmul);
+                    // Arithmetic shift right (floor) and truncating shift right must both avoid -1.
+                    let shifted_floor = prod >> (int_sh as u32);
+                    let shifted_trunc = prod / (1i64 << (int_sh as u32));
+                    assert_ne!(
+                        shifted_floor + i64::from(off),
+                        0,
+                        "floor shift hit t==0 for ratio={ratio} acc={acc}"
+                    );
+                    assert_ne!(
+                        shifted_trunc + i64::from(off),
+                        0,
+                        "trunc shift hit t==0 for ratio={ratio} acc={acc}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_i8_to_fp16_conv_out_cvt_does_not_clamp_at_64() {
+        use crate::ir::engine::SurfaceLayout;
+        use crate::ir::graph::DType;
+        let (addrs, mut ctx, mut task, mut io) = emission_fixture();
+        ctx.fp16_io = true;
+        ctx.is_last_op = true;
+        task.pad_top = 0;
+        task.pad_bottom = 0;
+        task.pad_left = 0;
+        task.pad_right = 0;
+        io.input_width = 4;
+        io.input_height = 4;
+        io.input_channels = 32;
+        io.output_width = 4;
+        io.output_height = 4;
+        io.output_channels = 8;
+        io.input_scale = 0.025;
+        io.input_zp = 0;
+        io.output_scale = 3.0;
+        io.output_zp = 0;
+        io.input_dtype = DType::Int8;
+        io.output_dtype = DType::Fp16;
+        io.output_layout = SurfaceLayout::Nc1hwc2 { c2: 8 };
+        task.input_width = 4;
+        task.input_height = 4;
+        task.output_width = 4;
+        task.output_height = 4;
+        let conv = ConvDesc {
+            is_deconv: false,
+            depthwise: false,
+            pads: [0, 0, 0, 0],
+            act: ActKind::None,
+            weights_width: 1,
+            weights_height: 1,
+            stride_y: 1,
+            stride_x: 1,
+            weights_scale: 0.025,
+            bn_offset: 0,
+            lut_id: None,
+            ew_add: None,
+            in_ch_offset: 0,
+            in_byte_offset: 0,
+            dynamic_weight: None,
+            wrb_out: None,
+            wrb_in: None,
+            input_norm: None,
+        };
+        let words = emit_regcmd_f3(&io, &ScheduledOpKind::Conv(conv), &task, &addrs, &ctx).unwrap();
+        let shift_word = words
+            .iter()
+            .copied()
+            .find(|&w| {
+                ((w >> 48) as u32) == pac::TARGET_DPU
+                    && ((w & 0xffff) as u32) == pac::dpu::out_cvt_shift::ADDR
+            })
+            .expect("missing DPU OUT_CVT_SHIFT");
+        let shift_val = ((shift_word >> 16) & 0xffff_ffff) as u32;
+        let int_sh = shift_val & 0xfff;
+        let fp_sh = (shift_val >> 12) & 0xff;
+        assert_eq!(fp_sh, 15, "expected fp_sh=15 (full FP16 range 65536), got {fp_sh}");
+        assert_eq!(int_sh, 10, "expected int_sh=10 for fp_ratio=6.25e-4, got {int_sh}");
+
+        // Also check I8ToFp16 with very small in_scale (tot_sh = 31) caps int_sh at 13.
+        io.input_scale = 1e-5;
+        let i2f_words = emit_regcmd_f3(&io, &ScheduledOpKind::I8ToFp16, &task, &addrs, &ctx).unwrap();
+        let i2f_shift = i2f_words
+            .iter()
+            .copied()
+            .find(|&w| {
+                ((w >> 48) as u32) == pac::TARGET_DPU
+                    && ((w & 0xffff) as u32) == pac::dpu::out_cvt_shift::ADDR
+            })
+            .expect("missing I8ToFp16 OUT_CVT_SHIFT");
+        let i2f_val = ((i2f_shift >> 16) & 0xffff_ffff) as u32;
+        let i2f_int_sh = i2f_val & 0xfff;
+        assert!(
+            i2f_int_sh <= 13,
+            "I8ToFp16 int_sh={i2f_int_sh} > 13 risks acc=-1 -> +Inf"
+        );
+    }
+
+    #[test]
+    fn emit_int8_sub_uses_alu_minus_and_positive_scale() {
+        use crate::ir::engine::{EwOpKind, SurfaceLayout};
+        use crate::ir::graph::DType;
+        let addrs = RegCmdAddrs {
+            input_addr: 0x0010_0000,
+            input_b_addr: 0x0020_0000,
+            output_addr: 0x0030_0000,
+            weight_addr: 0x0040_0000,
+            bias_addr: 0x0050_0000,
+            dcomp: None,
+        };
+        let task = SplitTask {
+            num: 0,
+            input_width: 16,
+            input_height: 16,
+            output_width: 16,
+            output_height: 16,
+            staged_rows: 16,
+            input_offset: 0,
+            output_offset: 0,
+            cbuf_input_row_start: 0,
+            cbuf_reuse_row: 0,
+            input_banks: 4,
+            weights_banks: 4,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+        };
+        let ctx = EmitCtx {
+            luts: &[],
+            fp16_io: false,
+            is_last_op: true,
+            wait: Wait::None,
+        };
+        for (a_scale, b_scale) in [(0.02f32, 0.01f32), (0.01f32, 0.02f32)] {
+            let io = TensorIoMeta {
+                input_index: 0,
+                output_index: 1,
+                input_width: 16,
+                input_height: 16,
+                input_channels: 32,
+                output_width: 16,
+                output_height: 16,
+                output_channels: 32,
+                input_dtype: DType::Int8,
+                output_dtype: DType::Int8,
+                input_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+                output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+                input_signed: true,
+                output_signed: true,
+                input_scale: a_scale,
+                input_zp: 0,
+                output_scale: 0.02,
+                output_zp: 0,
+            };
+            let kind = ScheduledOpKind::Elementwise(EwDesc {
+                op: EwOpKind::Sub,
+                input_b_index: 2,
+                b_scale,
+                b_zp: 0,
+                broadcast: EwBroadcast::PerPixel,
+                a_ch_offset: 0,
+                b_ch_offset: 0,
+                input_b_is_const: false,
+                aliased: false,
+            });
+            let words = emit_regcmd_f3(&io, &kind, &task, &addrs, &ctx).unwrap();
+            let mut saw_ew_cfg = false;
+            let mut saw_ew_scale = false;
+            for &w in &words {
+                let target = (w >> 48) as u16;
+                let reg = (w & 0xffff) as u16;
+                let val = ((w >> 16) & 0xffff_ffff) as u32;
+                if target == 0x1001 && reg == 0x407c {
+                    // EW_CFG: ew_alu_algo is bits [19:16], must be 4 (Minus)
+                    assert_eq!((val >> 16) & 0xf, 4, "INT8 Sub must use EW ALU Minus (4)");
+                    saw_ew_cfg = true;
+                }
+                if target == 0x1001 && reg == 0x4084 {
+                    // EW_CVT_SCALE_VALUE[15:0] must be positive (<= 0x7fff)
+                    let mul = val & 0xffff;
+                    assert!(mul > 0 && mul <= 0x7fff, "INT8 Sub ew_mul={mul:#x} must be positive");
+                    saw_ew_scale = true;
+                }
+            }
+            assert!(saw_ew_cfg && saw_ew_scale);
+        }
     }
 }

@@ -297,4 +297,351 @@ mod tests {
         let out_path = std::env::var("LE_OUT_RKNN").expect("set LE_OUT_RKNN");
         compile_graph_to_rknn(&mut g, &target, Path::new(&out_path), true, false).unwrap();
     }
+
+    #[test]
+    #[ignore]
+    fn emit_fp16_outcvt_silicon_suite() {
+        use crate::ir::graph::{ActKind, GraphOp};
+        let suite_dir = PathBuf::from(
+            std::env::var("FP16_SUITE_DIR").unwrap_or_else(|_| "/tmp/fp16_outcvt_suite".into()),
+        );
+        std::fs::create_dir_all(&suite_dir).unwrap();
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+
+        struct CaseSpec {
+            name: &'static str,
+            ic: usize,
+            oc: usize,
+            h: usize,
+            w: usize,
+            in_scale: f32,
+            in_zp: i32,
+            wt_scale: f32,
+            out_scale: f32,
+            out_zp: i32,
+            act: ActKind,
+            in_q_fn: Box<dyn Fn(usize, usize, usize) -> i8>,
+            wt_q_fn: Box<dyn Fn(usize, usize) -> i8>,
+            bias_i32_fn: Box<dyn Fn(usize) -> i32>,
+        }
+
+        let cases: Vec<CaseSpec> = vec![
+            // 1. Exact zeros: all-zero input (x_q == in_zp)
+            CaseSpec {
+                name: "zero_input_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.05, in_zp: 0, wt_scale: 0.05, out_scale: 0.05, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, _, _| 0),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 7 + ic * 3) % 19) as i8) - 9),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 2. Exact zeros: all-zero input with non-zero in_zp, oc=16
+            CaseSpec {
+                name: "zero_input_c16",
+                ic: 16, oc: 16, h: 4, w: 4,
+                in_scale: 0.02, in_zp: -17, wt_scale: 0.03, out_scale: 0.05, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, _, _| -17),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 5 + ic * 11) % 21) as i8) - 10),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 3. Exact zeros: all-zero weights
+            CaseSpec {
+                name: "zero_weights_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.05, in_zp: 0, wt_scale: 0.05, out_scale: 0.05, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| (((ic * 13 + y * 7 + x * 5) % 80) as i8) - 40),
+                wt_q_fn: Box::new(|_, _| 0),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 4. ReLU-clamped zeros + positive normal values
+            CaseSpec {
+                name: "relu_zeros_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.05, in_zp: 0, wt_scale: 0.05, out_scale: 0.4, out_zp: -128,
+                act: ActKind::Relu,
+                in_q_fn: Box::new(|ic, y, x| if (y + x) % 2 == 0 { 40 } else { -40 + (ic as i8) }),
+                wt_q_fn: Box::new(|oc, ic| if (oc + ic) % 3 == 0 { 30 } else { 20 }),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 5. ReLU-clamped zeros + large positive values (~2000), oc=16
+            CaseSpec {
+                name: "relu_zeros_large_c16",
+                ic: 16, oc: 16, h: 4, w: 4,
+                in_scale: 0.5, in_zp: 0, wt_scale: 0.25, out_scale: 16.0, out_zp: -128,
+                act: ActKind::Relu,
+                in_q_fn: Box::new(|_, y, x| if (y + x) % 2 == 0 { 50 } else { -50 }),
+                wt_q_fn: Box::new(|oc, _| 10 + (oc as i8)),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 6. Exact zero channels mixed with large +/-500 channels (no ReLU)
+            CaseSpec {
+                name: "exact_zero_mixed_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.25, in_zp: 0, wt_scale: 0.25, out_scale: 5.0, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, y, x| if x == 0 { 0 } else if (y + x) % 2 == 0 { 40 } else { -40 }),
+                wt_q_fn: Box::new(|oc, _| if oc % 3 == 0 { 0 } else { 15 }),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 7. Tiny values (~1e-2..8e-2)
+            CaseSpec {
+                name: "tiny_values_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.002, in_zp: 0, wt_scale: 0.002, out_scale: 0.001, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| (((ic * 7 + y * 13 + x * 19) % 100) as i8) - 50),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 11 + ic * 5) % 80) as i8) - 40),
+                bias_i32_fn: Box::new(|oc| (oc as i32 - 3) * 100),
+            },
+            // 8. Very tiny values (~1e-3..5e-3, tot_sh > 25)
+            CaseSpec {
+                name: "very_tiny_values_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.0004, in_zp: 0, wt_scale: 0.0004, out_scale: 0.0001, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| (((ic * 9 + y * 17 + x * 23) % 120) as i8) - 60),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 13 + ic * 7) % 100) as i8) - 50),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 9. Normal values ([-10, 10]), oc=8
+            CaseSpec {
+                name: "normal_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.03, in_zp: -5, wt_scale: 0.02, out_scale: 0.1, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| (((ic * 17 + y * 29 + x * 11) % 120) as i8) - 60),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 23 + ic * 13) % 90) as i8) - 45),
+                bias_i32_fn: Box::new(|oc| (oc as i32 - 4) * 50),
+            },
+            // 10. Normal values ([-10, 10]), oc=16
+            CaseSpec {
+                name: "normal_c16",
+                ic: 16, oc: 16, h: 4, w: 4,
+                in_scale: 0.03, in_zp: 10, wt_scale: 0.02, out_scale: 0.1, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| (((ic * 19 + y * 31 + x * 7) % 120) as i8) - 60),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 17 + ic * 11) % 90) as i8) - 45),
+                bias_i32_fn: Box::new(|oc| (oc as i32 - 8) * 30),
+            },
+            // 11. Normal values ([-10, 10]), oc=24 (> 16)
+            CaseSpec {
+                name: "normal_c24",
+                ic: 16, oc: 24, h: 4, w: 4,
+                in_scale: 0.03, in_zp: 0, wt_scale: 0.02, out_scale: 0.1, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| (((ic * 19 + y * 31 + x * 7) % 120) as i8) - 60),
+                wt_q_fn: Box::new(|oc, ic| (((oc * 17 + ic * 11) % 90) as i8) - 45),
+                bias_i32_fn: Box::new(|oc| (oc as i32 - 12) * 30),
+            },
+            // 12. Large values [35, 120] (Wave 1 Example 2)
+            CaseSpec {
+                name: "large_35_120_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.05, in_zp: 0, wt_scale: 0.05, out_scale: 1.0, out_zp: -128,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, y, x| 35 + ((y * 4 + x) as i8) * 5),
+                wt_q_fn: Box::new(|oc, _| 25 + (oc as i8) * 2),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 13. Large values [634, 5392] (Wave 1 Example 1)
+            CaseSpec {
+                name: "large_634_5392_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.4, in_zp: 0, wt_scale: 0.2, out_scale: 25.0, out_zp: -128,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, y, x| 20 + ((y * 4 + x) as i8) * 6),
+                wt_q_fn: Box::new(|oc, _| 25 + (oc as i8) * 5),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 14. Large negative & positive values [-5000, 5000], oc=16
+            CaseSpec {
+                name: "large_neg_pos_5000_c16",
+                ic: 16, oc: 16, h: 4, w: 4,
+                in_scale: 0.4, in_zp: 0, wt_scale: 0.2, out_scale: 40.0, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, y, x| {
+                    let v = 25 + ((y * 4 + x) as i8) * 5;
+                    if (y + x) % 2 == 0 { v } else { -v }
+                }),
+                wt_q_fn: Box::new(|oc, _| 20 + (oc as i8) * 3),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 15. Large negative & positive values [-5000, 5000], oc=24 (> 16)
+            CaseSpec {
+                name: "large_neg_pos_5000_c24",
+                ic: 16, oc: 24, h: 4, w: 4,
+                in_scale: 0.4, in_zp: 0, wt_scale: 0.2, out_scale: 70.0, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, y, x| {
+                    let v = 25 + ((y * 4 + x) as i8) * 5;
+                    if (y + x) % 2 == 0 { v } else { -v }
+                }),
+                wt_q_fn: Box::new(|oc, _| 20 + ((oc % 16) as i8) * 3),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 16. Small fp_ratio (~6e-4) with large acc -> outputs ~[-300, 300]
+            CaseSpec {
+                name: "large_small_scale_c8",
+                ic: 32, oc: 8, h: 4, w: 4,
+                in_scale: 0.025, in_zp: 0, wt_scale: 0.025, out_scale: 3.0, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|_, y, x| if (y + x) % 2 == 0 { 100 } else { -100 }),
+                wt_q_fn: Box::new(|oc, _| 80 + (oc as i8) * 5),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 17. Edge case: acc in {-1, 0, +1} with small fp_ratio (verifies acc=-1 never cancels offset=1 -> +Inf)
+            CaseSpec {
+                name: "neg1_acc_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.025, in_zp: 0, wt_scale: 0.025, out_scale: 0.01, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| {
+                    if ic == 0 {
+                        match (y * 4 + x) % 3 {
+                            0 => -1,
+                            1 => 0,
+                            _ => 1,
+                        }
+                    } else {
+                        0
+                    }
+                }),
+                wt_q_fn: Box::new(|_, ic| if ic == 0 { 1 } else { 0 }),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+            // 18. Very tiny values (~1e-3) mixed with exact zeros and acc = -1 (tot_sh = 37)
+            CaseSpec {
+                name: "very_tiny_zeros_c8",
+                ic: 16, oc: 8, h: 4, w: 4,
+                in_scale: 0.0004, in_zp: 0, wt_scale: 0.0004, out_scale: 0.0001, out_zp: 0,
+                act: ActKind::None,
+                in_q_fn: Box::new(|ic, y, x| {
+                    if x == 0 {
+                        0
+                    } else if x == 1 {
+                        if ic == 0 { -1 } else { 0 }
+                    } else {
+                        (((ic * 9 + y * 17 + x * 23) % 120) as i8) - 60
+                    }
+                }),
+                wt_q_fn: Box::new(|oc, ic| if ic == 0 { 1 } else { (((oc * 13 + ic * 7) % 100) as i8) - 50 }),
+                bias_i32_fn: Box::new(|_| 0),
+            },
+        ];
+
+        let mut manifest_entries = Vec::new();
+        for c in &cases {
+            let mut g = Graph::default();
+            let q_in = QuantParam::PerTensor { scale: c.in_scale, zp: c.in_zp };
+            let q_wt = QuantParam::PerTensor { scale: c.wt_scale, zp: 0 };
+            let q_out = QuantParam::PerTensor { scale: c.out_scale, zp: c.out_zp };
+
+            let mut wt_bytes = vec![0u8; c.oc * c.ic];
+            for oc in 0..c.oc {
+                for ic in 0..c.ic {
+                    wt_bytes[oc * c.ic + ic] = (c.wt_q_fn)(oc, ic) as u8;
+                }
+            }
+            let mut bias_bytes = Vec::with_capacity(c.oc * 4);
+            let mut biases = Vec::with_capacity(c.oc);
+            for oc in 0..c.oc {
+                let b = (c.bias_i32_fn)(oc);
+                biases.push(b);
+                bias_bytes.extend_from_slice(&b.to_le_bytes());
+            }
+
+            let x = g.add_tensor("x".into(), vec![1, c.ic, c.h, c.w], DType::Int8, q_in, TensorRole::Input, None);
+            let w = g.add_tensor("w".into(), vec![c.oc, c.ic, 1, 1], DType::Int8, q_wt, TensorRole::Constant, Some(wt_bytes.clone()));
+            let b = g.add_tensor("b".into(), vec![c.oc], DType::Int32, QuantParam::PerTensor { scale: c.in_scale * c.wt_scale, zp: 0 }, TensorRole::Constant, Some(bias_bytes));
+            let y = g.add_tensor("y".into(), vec![1, c.oc, c.h, c.w], DType::Int8, q_out, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "conv".into(),
+                GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], dilation: [1, 1], group: 1, act: c.act },
+                vec![x, w, b],
+                vec![y],
+            );
+
+            let rknn_path = suite_dir.join(format!("{}.rknn", c.name));
+            compile_graph_to_rknn(&mut g, &target, &rknn_path, true, false).unwrap();
+
+            // Generate input f32 (exact quantized grid points) and QDQ golden f32
+            let mut in_f32 = vec![0.0f32; c.ic * c.h * c.w];
+            let mut in_q = vec![0i32; c.ic * c.h * c.w];
+            for ic in 0..c.ic {
+                for y_i in 0..c.h {
+                    for x_i in 0..c.w {
+                        let q = (c.in_q_fn)(ic, y_i, x_i) as i32;
+                        let idx = (ic * c.h + y_i) * c.w + x_i;
+                        in_q[idx] = q;
+                        in_f32[idx] = (q - c.in_zp) as f32 * c.in_scale;
+                    }
+                }
+            }
+            let mut out_f32 = vec![0.0f32; c.oc * c.h * c.w];
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut zero_cnt = 0usize;
+            for oc in 0..c.oc {
+                for y_i in 0..c.h {
+                    for x_i in 0..c.w {
+                        let mut acc: i64 = biases[oc] as i64;
+                        for ic in 0..c.ic {
+                            let xq = in_q[(ic * c.h + y_i) * c.w + x_i] - c.in_zp;
+                            let wq = (wt_bytes[oc * c.ic + ic] as i8) as i32;
+                            acc += (xq as i64) * (wq as i64);
+                        }
+                        let mut v = (acc as f64 * c.in_scale as f64 * c.wt_scale as f64) as f32;
+                        if c.act == ActKind::Relu && v < 0.0 {
+                            v = 0.0;
+                        }
+                        if v == 0.0 {
+                            zero_cnt += 1;
+                        }
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                        out_f32[(oc * c.h + y_i) * c.w + x_i] = v;
+                    }
+                }
+            }
+            let fp_ratio = (c.in_scale as f64) * (c.wt_scale as f64);
+            eprintln!(
+                "  {:<26} oc={:>2} fp_ratio={:.6e} range=[{:.4}, {:.4}] zeros={}",
+                c.name, c.oc, fp_ratio, min_v, max_v, zero_cnt
+            );
+
+            let write_f32 = |p: PathBuf, data: &[f32]| {
+                let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(p, bytes).unwrap();
+            };
+            write_f32(suite_dir.join(format!("{}.in.f32", c.name)), &in_f32);
+            write_f32(suite_dir.join(format!("{}.qdq.f32", c.name)), &out_f32);
+            write_f32(suite_dir.join(format!("{}.fp32.f32", c.name)), &out_f32);
+
+            manifest_entries.push(format!(
+                r#"    {{
+      "name": "{}",
+      "category": "fp16_outcvt",
+      "rknn": "{}.rknn",
+      "input": "{}.in.f32",
+      "fp32_golden": "{}.fp32.f32",
+      "qdq_golden": "{}.qdq.f32",
+      "in_shape": [1, {}, {}, {}],
+      "out_shape": [1, {}, {}, {}],
+      "fp16_io": true,
+      "min_cos_qdq": 0.995,
+      "min_cos_fp32": 0.995
+    }}"#,
+                c.name, c.name, c.name, c.name, c.name,
+                c.ic, c.h, c.w, c.oc, c.h, c.w
+            ));
+        }
+
+        let manifest = format!("{{\n  \"cases\": [\n{}\n  ]\n}}\n", manifest_entries.join(",\n"));
+        std::fs::write(suite_dir.join("manifest.json"), manifest).unwrap();
+    }
 }

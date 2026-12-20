@@ -233,13 +233,7 @@ impl ActKind {
                 let a = f32::from_bits(alpha_bits) as f64;
                 if x >= 0.0 { x } else { a * x }
             }
-            ActKind::Exp => {
-                if x >= 0.0 {
-                    1.0
-                } else {
-                    x.exp()
-                }
-            }
+            ActKind::Exp => x.exp().min(ym),
             ActKind::Recip { factor_bits } => {
                 let f = f32::from_bits(factor_bits) as f64;
                 1.0 / (x * f).max(1.0)
@@ -308,7 +302,17 @@ impl ActKind {
                 let a = f32::from_bits(alpha_bits) as f64;
                 Some((8.0, 8.0, 1.0, a))
             }
-            ActKind::Exp => Some((12.0, 1.0, 0.0, 0.0)),
+            ActKind::Exp => {
+                let has_pos = in_range.is_some_and(|r| r.max > 1e-6)
+                    || out_range.is_some_and(|r| r.max > 1.0 + 1e-4);
+                if has_pos {
+                    let xm = in_abs.max(1.0);
+                    let ym = out_abs.max(xm.exp().min(1e4)).max(1.0);
+                    Some((xm, ym, 0.0, 0.0))
+                } else {
+                    Some((12.0, 1.0, 0.0, 0.0))
+                }
+            }
             ActKind::Recip { .. } => Some((in_abs.max(1.0), 1.0, 0.0, 0.0)),
             ActKind::Rsqrt { .. } => Some((in_abs, out_abs, 0.0, 0.0)),
             ActKind::SquareExcess { .. } => Some((in_abs, out_abs, 0.0, 0.0)),
