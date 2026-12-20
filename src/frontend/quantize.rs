@@ -123,6 +123,15 @@ pub fn prepare_static_onnx(model: &mut proto::ModelProto, override_shape: Option
 enum NpyData {
     F32(Vec<f32>),
     U8(Vec<u8>),
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+}
+
+#[derive(Clone, Debug)]
+enum CalInputTensor {
+    F32(Vec<f32>),
+    I64(Vec<i64>),
+    I32(Vec<i32>),
 }
 
 fn load_npy_any(path: &Path) -> Result<(Vec<usize>, NpyData)> {
@@ -144,8 +153,10 @@ fn load_npy_any(path: &Path) -> Result<(Vec<usize>, NpyData)> {
         .context("Invalid UTF-8 in .npy header")?;
     let is_f32 = hdr.contains("<f4") || hdr.contains("=f4");
     let is_u8 = hdr.contains("|u1") || hdr.contains("<u1") || hdr.contains("=u1") || hdr.contains("'u1'");
-    if !is_f32 && !is_u8 {
-        bail!("Calibration .npy must have float32 ('<f4') or uint8 ('|u1') dtype; got header: {hdr}");
+    let is_i64 = hdr.contains("<i8") || hdr.contains("=i8");
+    let is_i32 = hdr.contains("<i4") || hdr.contains("=i4");
+    if !is_f32 && !is_u8 && !is_i64 && !is_i32 {
+        bail!("Calibration .npy must have float32 ('<f4'), uint8 ('|u1'), int64 ('<i8'), or int32 ('<i4') dtype; got header: {hdr}");
     }
     let shape_pos = hdr
         .find("'shape'")
@@ -175,6 +186,32 @@ fn load_npy_any(path: &Path) -> Result<(Vec<usize>, NpyData)> {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         Ok((shape, NpyData::F32(data)))
+    } else if is_i64 {
+        if raw.len() < expected * 8 {
+            bail!(
+                ".npy data truncated: expected {} i64 elements, got {} bytes",
+                expected,
+                raw.len()
+            );
+        }
+        let data: Vec<i64> = raw[..expected * 8]
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect();
+        Ok((shape, NpyData::I64(data)))
+    } else if is_i32 {
+        if raw.len() < expected * 4 {
+            bail!(
+                ".npy data truncated: expected {} i32 elements, got {} bytes",
+                expected,
+                raw.len()
+            );
+        }
+        let data: Vec<i32> = raw[..expected * 4]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok((shape, NpyData::I32(data)))
     } else {
         if raw.len() < expected {
             bail!(
@@ -192,7 +229,7 @@ fn load_npy_f32(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
     let (shape, data) = load_npy_any(path)?;
     match data {
         NpyData::F32(v) => Ok((shape, v)),
-        NpyData::U8(_) => bail!("Expected f32 .npy, got u8"),
+        _ => bail!("Expected f32 .npy"),
     }
 }
 
@@ -345,7 +382,161 @@ fn load_single_cal_file(
             }
             Ok(out)
         }
+        NpyData::I64(_) | NpyData::I32(_) => {
+            bail!("Expected float32 or uint8 calibration .npy for {}, got integer dtype", p.display());
+        }
     }
+}
+
+fn extract_model_input_specs(
+    model_proto: &proto::ModelProto,
+    in_shape: &[usize],
+) -> Vec<(String, Vec<usize>, i32)> {
+    let g = model_proto.graph.as_ref().unwrap();
+    let mut specs = Vec::with_capacity(g.input.len());
+    for (idx, vi) in g.input.iter().enumerate() {
+        let mut elem_type = 1i32;
+        let mut dims = Vec::new();
+        if let Some(ty) = &vi.r#type {
+            if let Some(proto::type_proto::Value::TensorType(tt)) = &ty.value {
+                elem_type = tt.elem_type.unwrap_or(1);
+                if let Some(sh) = &tt.shape {
+                    for d in &sh.dim {
+                        match &d.value {
+                            Some(proto::tensor_shape_proto::dimension::Value::DimValue(v)) if *v > 0 => {
+                                dims.push(*v as usize);
+                            }
+                            _ => dims.push(1),
+                        }
+                    }
+                }
+            }
+        }
+        if idx == 0 {
+            dims = in_shape.to_vec();
+        }
+        specs.push((vi.name().to_string(), dims, elem_type));
+    }
+    specs
+}
+
+fn load_cal_input_for_spec(
+    p: &Path,
+    dims: &[usize],
+    elem_type: i32,
+    input_norm: Option<([f32; 3], [f32; 3])>,
+    rgb2bgr: bool,
+) -> Result<CalInputTensor> {
+    let numel: usize = dims.iter().product::<usize>().max(1);
+    match elem_type {
+        7 => {
+            let (shape, data) = load_npy_any(p)?;
+            let v: Vec<i64> = match data {
+                NpyData::I64(v) => v,
+                NpyData::I32(v) => v.into_iter().map(i64::from).collect(),
+                NpyData::F32(v) => v.into_iter().map(|x| x as i64).collect(),
+                NpyData::U8(v) => v.into_iter().map(i64::from).collect(),
+            };
+            if v.len() != numel {
+                bail!("Calibration .npy {} shape {:?} ({} elems) does not match input shape {:?}", p.display(), shape, v.len(), dims);
+            }
+            Ok(CalInputTensor::I64(v))
+        }
+        6 => {
+            let (shape, data) = load_npy_any(p)?;
+            let v: Vec<i32> = match data {
+                NpyData::I32(v) => v,
+                NpyData::I64(v) => v.into_iter().map(|x| x as i32).collect(),
+                NpyData::F32(v) => v.into_iter().map(|x| x as i32).collect(),
+                NpyData::U8(v) => v.into_iter().map(i32::from).collect(),
+            };
+            if v.len() != numel {
+                bail!("Calibration .npy {} shape {:?} ({} elems) does not match input shape {:?}", p.display(), shape, v.len(), dims);
+            }
+            Ok(CalInputTensor::I32(v))
+        }
+        _ => {
+            let mut loaded = load_single_cal_file(p, dims, input_norm, rgb2bgr)?;
+            if loaded.len() != 1 {
+                bail!("Multi-input calibration line entry {} must hold 1 sample, got {}", p.display(), loaded.len());
+            }
+            Ok(CalInputTensor::F32(loaded.remove(0)))
+        }
+    }
+}
+
+/// Loads single-input or multi-input (space-separated `.txt` list, matching RKNN-Toolkit2
+/// `dataset.txt` convention: `in0.npy in1.npy ...`) calibration samples.
+fn load_multi_input_calibration_samples(
+    cal_path: Option<&Path>,
+    model_proto: &proto::ModelProto,
+    in_shape: &[usize],
+    input_norm: Option<([f32; 3], [f32; 3])>,
+    rgb2bgr: bool,
+) -> Result<Vec<Vec<CalInputTensor>>> {
+    if let Some(p) = cal_path {
+        let is_txt = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("txt"))
+            .unwrap_or(false);
+        if is_txt {
+            let txt = std::fs::read_to_string(p)
+                .with_context(|| format!("Failed to read calibration list {}", p.display()))?;
+            let has_multi = txt.lines().any(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with('#') && t.split_whitespace().count() > 1
+            });
+            if has_multi {
+                let specs = extract_model_input_specs(model_proto, in_shape);
+                let base = p.parent().unwrap_or_else(|| Path::new("."));
+                let mut samples = Vec::new();
+                for line in txt.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                    if tokens.len() > specs.len() {
+                        bail!(
+                            "Calibration list {} has {} inputs on line, but model only has {} inputs",
+                            p.display(),
+                            tokens.len(),
+                            specs.len()
+                        );
+                    }
+                    let mut row = Vec::with_capacity(tokens.len());
+                    for (idx, tok) in tokens.iter().enumerate() {
+                        let entry = Path::new(tok);
+                        let full = if entry.is_absolute() {
+                            entry.to_path_buf()
+                        } else {
+                            base.join(entry)
+                        };
+                        let (_, dims, et) = &specs[idx];
+                        let norm = if idx == 0 { input_norm } else { None };
+                        let bgr = if idx == 0 { rgb2bgr } else { false };
+                        row.push(load_cal_input_for_spec(&full, dims, *et, norm, bgr)?);
+                    }
+                    samples.push(row);
+                }
+                if samples.is_empty() {
+                    bail!("Calibration list {} yielded 0 samples", p.display());
+                }
+                eprintln!(
+                    "[calib] loaded {} multi-input sample(s) from list {}",
+                    samples.len(),
+                    p.display()
+                );
+                return Ok(samples);
+            }
+        }
+    }
+    let single = load_calibration_samples(cal_path, in_shape, input_norm, rgb2bgr)?;
+    Ok(single
+        .into_iter()
+        .map(|s| vec![CalInputTensor::F32(s)])
+        .collect())
 }
 
 fn load_calibration_samples(
@@ -848,7 +1039,7 @@ fn compute_kl_range_with_tails(
 fn calibrate_with_tract(
     model_proto: &proto::ModelProto,
     in_shape: &[usize],
-    samples: &[Vec<f32>],
+    samples: &[Vec<CalInputTensor>],
     method: CalibMethod,
 ) -> Result<CalibResult> {
     let bytes = model_proto.encode_to_vec();
@@ -857,43 +1048,17 @@ fn calibrate_with_tract(
         .context("tract-onnx failed to parse preprocessed ONNX model")?;
 
     let g = model_proto.graph.as_ref().unwrap();
-    let extract_vi_spec = |vi: &proto::ValueInfoProto, fallback_shape: Option<&[usize]>| -> (Vec<usize>, i32) {
-        let mut elem_type = 1i32;
-        let mut dims = Vec::new();
-        if let Some(ty) = &vi.r#type {
-            if let Some(proto::type_proto::Value::TensorType(tt)) = &ty.value {
-                elem_type = tt.elem_type.unwrap_or(1);
-                if let Some(sh) = &tt.shape {
-                    for d in &sh.dim {
-                        match &d.value {
-                            Some(proto::tensor_shape_proto::dimension::Value::DimValue(v)) if *v > 0 => {
-                                dims.push(*v as usize);
-                            }
-                            _ => dims.push(1),
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(fb) = fallback_shape {
-            dims = fb.to_vec();
-        }
-        (dims, elem_type)
-    };
-    let mut input_specs: Vec<(String, Vec<usize>, i32)> = Vec::with_capacity(g.input.len());
-    for (idx, vi) in g.input.iter().enumerate() {
-        let fb = if idx == 0 { Some(in_shape) } else { None };
-        let (dims, et) = extract_vi_spec(vi, fb);
-        let dt = match et {
+    let input_specs = extract_model_input_specs(model_proto, in_shape);
+    for (idx, (name, dims, et)) in input_specs.iter().enumerate() {
+        let dt = match *et {
             7 => i64::datum_type(),
             6 => i32::datum_type(),
             9 => bool::datum_type(),
             _ => f32::datum_type(),
         };
         inf_model
-            .set_input_fact(idx, InferenceFact::dt_shape(dt, &dims))
-            .with_context(|| format!("tract-onnx failed to set input fact {idx} ({})", vi.name()))?;
-        input_specs.push((vi.name().to_string(), dims, et));
+            .set_input_fact(idx, InferenceFact::dt_shape(dt, dims))
+            .with_context(|| format!("tract-onnx failed to set input fact {idx} ({name})"))?;
     }
 
     let mut typed = inf_model
@@ -968,14 +1133,43 @@ fn calibrate_with_tract(
     }
     let mut ln_var_max: HashMap<String, f32> = HashMap::new();
 
-    let build_run_inputs = |sample_idx: usize, sample0: &[f32]| -> Result<TVec<TValue>> {
+    let build_run_inputs = |sample_idx: usize, sample_row: &[CalInputTensor]| -> Result<TVec<TValue>> {
         let mut tvs: TVec<TValue> = tvec!();
         for (idx, (name, dims, et)) in input_specs.iter().enumerate() {
             let numel: usize = dims.iter().product::<usize>().max(1);
-            if idx == 0 && *et == 1 {
-                let t = Tensor::from_shape(dims, sample0)
-                    .context("Failed to build calibration input tensor 0")?;
-                tvs.push(t.into());
+            if let Some(cal_t) = sample_row.get(idx) {
+                let tv: TValue = match (*et, cal_t) {
+                    (7, CalInputTensor::I64(v)) => Tensor::from_shape(dims, v)?.into(),
+                    (7, CalInputTensor::I32(v)) => {
+                        let d: Vec<i64> = v.iter().map(|&x| i64::from(x)).collect();
+                        Tensor::from_shape(dims, &d)?.into()
+                    }
+                    (7, CalInputTensor::F32(v)) => {
+                        let d: Vec<i64> = v.iter().map(|&x| x as i64).collect();
+                        Tensor::from_shape(dims, &d)?.into()
+                    }
+                    (6, CalInputTensor::I32(v)) => Tensor::from_shape(dims, v)?.into(),
+                    (6, CalInputTensor::I64(v)) => {
+                        let d: Vec<i32> = v.iter().map(|&x| x as i32).collect();
+                        Tensor::from_shape(dims, &d)?.into()
+                    }
+                    (6, CalInputTensor::F32(v)) => {
+                        let d: Vec<i32> = v.iter().map(|&x| x as i32).collect();
+                        Tensor::from_shape(dims, &d)?.into()
+                    }
+                    (_, CalInputTensor::F32(v)) => Tensor::from_shape(dims, v)
+                        .with_context(|| format!("Failed to build calibration input tensor {idx} ({name})"))?
+                        .into(),
+                    (_, CalInputTensor::I64(v)) => {
+                        let d: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+                        Tensor::from_shape(dims, &d)?.into()
+                    }
+                    (_, CalInputTensor::I32(v)) => {
+                        let d: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+                        Tensor::from_shape(dims, &d)?.into()
+                    }
+                };
+                tvs.push(tv);
             } else {
                 let mut state: u64 = 0x9e37_79b9_7f4a_7c15u64
                     .wrapping_add((idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
@@ -3715,8 +3909,16 @@ pub fn quantize_float_onnx_with_diag(
     rgb2bgr: bool,
 ) -> Result<(proto::ModelProto, CalibResult)> {
     prepare_static_onnx(&mut model, override_shape)?;
-    let samples = load_calibration_samples(cal_npy, in_shape, input_norm, rgb2bgr)?;
-    let mut calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
+    let cal_samples =
+        load_multi_input_calibration_samples(cal_npy, &model, in_shape, input_norm, rgb2bgr)?;
+    let samples: Vec<Vec<f32>> = cal_samples
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(CalInputTensor::F32(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut calib = calibrate_with_tract(&model, in_shape, &cal_samples, cal_method)?;
     if equalize {
         let (cle_n, sq_n) = crate::frontend::equalize::equalize_float_model(
             &mut model,
@@ -3727,7 +3929,7 @@ pub fn quantize_float_onnx_with_diag(
             eprintln!(
                 "[equalize] applied CLE ({cle_n} updates) + SmoothQuant ({sq_n} sites); re-calibrating..."
             );
-            calib = calibrate_with_tract(&model, in_shape, &samples, cal_method)?;
+            calib = calibrate_with_tract(&model, in_shape, &cal_samples, cal_method)?;
         }
     }
     // Pin IN[0] quantization range to exact full [0..255] normalized range when `--mean`/`--std`
@@ -4344,5 +4546,69 @@ mod tests {
         assert_eq!(qparams["q"].1, 0, "q feeding Mul->MatMul must have symmetric zp=0");
         assert_eq!(qparams["k"].1, 0, "k feeding MatMul must have symmetric zp=0");
         assert!(sym_set.contains("qkv"));
+    }
+
+    #[test]
+    fn multi_input_txt_list_calibration_loads_all_inputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "rknpu2c_multi_cal_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_npy = |path: &Path, descr: &str, shape: &str, payload: &[u8]| {
+            let mut hdr = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
+            while (10 + hdr.len() + 1) % 64 != 0 {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(payload);
+            std::fs::write(path, out).unwrap();
+        };
+
+        let mut f32_bytes = Vec::new();
+        for v in [1.5f32, -2.5, 3.0, 4.0] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut i64_bytes = Vec::new();
+        for v in [7i64, 11] {
+            i64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        write_npy(&dir.join("in0.npy"), "<f4", "(1, 4)", &f32_bytes);
+        write_npy(&dir.join("in1.npy"), "<i8", "(1, 2)", &i64_bytes);
+        std::fs::write(dir.join("cal.txt"), "in0.npy in1.npy\n").unwrap();
+
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("a".into(), &[1, 4], 1));
+        g.input.push(make_value_info("b".into(), &[1, 2], 7));
+        let model = proto::ModelProto {
+            graph: Some(g),
+            ..Default::default()
+        };
+
+        let samples = load_multi_input_calibration_samples(
+            Some(&dir.join("cal.txt")),
+            &model,
+            &[1, 4],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].len(), 2);
+        match &samples[0][0] {
+            CalInputTensor::F32(v) => assert_eq!(v, &[1.5f32, -2.5, 3.0, 4.0]),
+            other => panic!("expected F32 for input 0, got {other:?}"),
+        }
+        match &samples[0][1] {
+            CalInputTensor::I64(v) => assert_eq!(v, &[7i64, 11]),
+            other => panic!("expected I64 for input 1, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
