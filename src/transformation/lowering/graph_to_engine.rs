@@ -7,51 +7,11 @@ use crate::ir::engine::{
 };
 use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
 use crate::target::TargetSpec;
+use crate::transformation::analysis::dpu::{infer_broadcast, paired_read};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 
-/// Factor a flattened 1D spatial length `L` into `(H, W)` with `H * W == L`,
-/// `H <= 8192`, `W <= 8192` (and preferring `W <= 256` for CBUF row-tiling efficiency).
-/// In NC1HWC2, `[1, C, H, W]` and `[1, C, 1, H*W]` have identical memory layout `[C1, H*W, 16]`.
-pub fn factor_spatial_len(l: usize) -> (u32, u32) {
-    if l <= 32 {
-        return (1, l.max(1) as u32);
-    }
-    // RV1126B CNA tiles strictly along H (rows), never along W. Keep W <= 32 so even
-    // wide Transformer MLP layers (IC = 2048..4096) never overflow a single CBUF row!
-    // Examples: 1000 -> 40x25, 400 -> 20x20, 8400 -> 280x30, 4200 -> 140x30, 256 -> 8x32.
-    for w in (1..=32).rev() {
-        if l % w == 0 {
-            let h = l / w;
-            if h <= 4096 {
-                return (h as u32, w as u32);
-            }
-        }
-    }
-    for w in (33..=256).rev() {
-        if l % w == 0 {
-            let h = l / w;
-            if h <= 4096 {
-                return (h as u32, w as u32);
-            }
-        }
-    }
-    // Fallback: balanced divisor with h, w <= 8192.
-    let mut best = (1usize, l);
-    let mut best_max = l;
-    let mut w = 2usize;
-    while w * w <= l {
-        if l % w == 0 {
-            let h = l / w;
-            if h <= 8192 && w <= 8192 && h.max(w) < best_max {
-                best = (h, w);
-                best_max = h.max(w);
-            }
-        }
-        w += 1;
-    }
-    (best.0 as u32, best.1 as u32)
-}
+pub use crate::transformation::analysis::layout::factor_spatial_len;
 
 fn nchw_to_nhwc_u32(shape: &[usize]) -> [u32; 4] {
     match shape.len() {
@@ -63,20 +23,6 @@ fn nchw_to_nhwc_u32(shape: &[usize]) -> [u32; 4] {
         2 => [shape[0] as u32, 1, 1, shape[1] as u32],
         1 => [shape[0] as u32, 1, 1, 1],
         _ => [1, 1, 1, 1],
-    }
-}
-
-fn infer_ew_broadcast(a_dims: [u32; 4], b_dims: [u32; 4], y_dims: [u32; 4]) -> EwBroadcast {
-    let a_sp = a_dims[1] * a_dims[2];
-    let b_sp = b_dims[1] * b_dims[2];
-    if a_sp == b_sp && a_dims[3] >= y_dims[3] && b_dims[3] >= y_dims[3] {
-        EwBroadcast::PerPixel
-    } else if a_dims[3] == b_dims[3] && (a_sp == 1 || b_sp == 1) {
-        EwBroadcast::PerChannel
-    } else if a_sp == b_sp && y_dims[3] > 1 && (a_dims[3] == 1 || b_dims[3] == 1) {
-        EwBroadcast::PerChannelByPixel
-    } else {
-        EwBroadcast::PerPixel
     }
 }
 
@@ -441,18 +387,22 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
-                let bcast = infer_ew_broadcast(
+                let bcast = infer_broadcast(
                     eg.surfaces[a.0].dims_nhwc,
                     eg.surfaces[b.0].dims_nhwc,
                     eg.surfaces[y.0].dims_nhwc,
-                );
+                    [0, 0],
+                ).map_err(|e| anyhow::anyhow!("{}: {e}", n.name))?;
                 let has_const = matches!(eg.surfaces[a.0].domain, MemoryDomain::DdrWeight)
                     || matches!(eg.surfaces[b.0].domain, MemoryDomain::DdrWeight);
 
                 // Fuse single-use Conv(act=None, !deconv, !dw) + residual Add into Conv's DPU EW
                 // stage (scaling input_b via DPU_EW_CVT_SCALE_VALUE 0x4084, BN bypassed).
                 let mut fused = false;
-                if !(fp16_io && is_last) && !has_const && bcast == EwBroadcast::PerPixel {
+                if !(fp16_io && is_last) && !has_const && bcast == EwBroadcast::PerPixel
+                    && paired_read(eg.surface(y).dims_nhwc[3], eg.surface(y).dtype)
+                    && [a, b].iter().all(|&id| eg.surface(id).dims_nhwc == eg.surface(y).dims_nhwc)
+                {
                     for &(cand_tid, cand_sid, other_sid) in
                         &[(n.inputs[0], a, b), (n.inputs[1], b, a)]
                     {
@@ -573,11 +523,12 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
-                let bcast = infer_ew_broadcast(
+                let bcast = infer_broadcast(
                     eg.surfaces[a.0].dims_nhwc,
                     eg.surfaces[b.0].dims_nhwc,
                     eg.surfaces[y.0].dims_nhwc,
-                );
+                    [0, 0],
+                ).map_err(|e| anyhow::anyhow!("{}: {e}", n.name))?;
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,
@@ -628,11 +579,12 @@ pub fn lower_graph_to_engine(
                     ch_slice_alias.insert(y, (a, *a_ch_offset, y_dims));
                     continue;
                 }
-                let bcast = infer_ew_broadcast(
+                let bcast = infer_broadcast(
                     a_dims,
                     eg.surfaces[b.0].dims_nhwc,
                     y_dims,
-                );
+                    [*a_ch_offset, *b_ch_offset],
+                ).map_err(|e| anyhow::anyhow!("{}: {e}", n.name))?;
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,
@@ -679,10 +631,19 @@ pub fn lower_graph_to_engine(
                 let ins: Vec<SurfaceId> = n.inputs.iter().map(|i| tid_to_sid[i]).collect();
                 let y = tid_to_sid[&n.outputs[0]];
                 let eid = EngineNodeId(eg.nodes.len());
-                let dpu_op = if *axis == 2 {
+                // Reshape elimination can leave a pre-fold axis on a flattened
+                // view. Only contiguous runs can be copied by SpatialConcat.
+                let dims = |sid| eg.surface(sid).dims_nhwc;
+                let pixels = |sid| u64::from(dims(sid)[1]) * u64::from(dims(sid)[2]);
+                let dpu_op = if *axis != 1 && ins.iter().all(|&s| dims(s)[3] == dims(y)[3])
+                    && ins.iter().map(|&s| pixels(s)).sum::<u64>() == pixels(y)
+                    && (*axis == 2 || graph.tensor(n.outputs[0]).shape.len() == 3 || dims(y)[1] == 1)
+                {
                     DpuOp::SpatialConcat
-                } else {
+                } else if *axis == 1 && ins.iter().all(|&s| pixels(s) == pixels(y)) {
                     DpuOp::Concat
+                } else {
+                    bail!("{}: no contiguous DPU concat view for axis {axis}", n.name);
                 };
                 eg.nodes.push(EngineNode {
                     id: eid,
@@ -776,11 +737,12 @@ pub fn lower_graph_to_engine(
                 let a = tid_to_sid[&n.inputs[0]];
                 let b = tid_to_sid[&n.inputs[1]];
                 let y = tid_to_sid[&n.outputs[0]];
-                let bcast = infer_ew_broadcast(
+                let bcast = infer_broadcast(
                     eg.surfaces[a.0].dims_nhwc,
                     eg.surfaces[b.0].dims_nhwc,
                     eg.surfaces[y.0].dims_nhwc,
-                );
+                    [0, 0],
+                ).map_err(|e| anyhow::anyhow!("{}: {e}", n.name))?;
                 let eid = EngineNodeId(eg.nodes.len());
                 eg.nodes.push(EngineNode {
                     id: eid,

@@ -10,6 +10,7 @@ use crate::ir::graph::QuantParam;
 use crate::ir::schedule::{
     tensor_scale_zp, ConvDesc, ScheduledOpKind, ScheduledProgram, TensorIoMeta,
 };
+use crate::transformation::analysis::cna::{is_tight_rgb_conv, is_fp16_single_channel_stem};
 use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::{Context, Result};
@@ -101,13 +102,11 @@ impl SchedulePass for PackCoefsPass {
                         }
                         let zero_biases = vec![0i32; oc];
                         let coef_p = ConvCoefParams {
-                            in_w: op.io.input_width as usize,
-                            in_h: op.io.input_height as usize,
+                            tight_rgb: is_tight_rgb_conv(&op.io, conv),
                             in_ch: op.io.input_channels as usize,
                             out_ch: oc,
                             kh: 1,
                             kw: 1,
-                            stride_x: 1,
                             depthwise: false,
                             fp16_io: false,
                             in_scale: op.io.input_scale,
@@ -252,17 +251,13 @@ impl SchedulePass for PackCoefsPass {
                         prog.eng.surfaces[op.io.input_index].dims_nhwc[3] as usize
                     };
                     let coef_p = ConvCoefParams {
-                        in_w: op.io.input_width as usize,
-                        in_h: op.io.input_height as usize,
+                        tight_rgb: is_tight_rgb_conv(&op.io, conv),
                         in_ch: orig_in_ch,
                         out_ch: op.io.output_channels as usize,
                         kh: conv.weights_height as usize,
                         kw: conv.weights_width as usize,
-                        stride_x: conv.stride_x as usize,
                         depthwise: conv.depthwise,
-                        fp16_io: !conv.is_deconv
-                            && op.io.input_dtype == crate::ir::graph::DType::Fp16
-                            && op.io.output_dtype == crate::ir::graph::DType::Fp16,
+                        fp16_io: is_fp16_single_channel_stem(&op.io, conv),
                         in_scale: op.io.input_scale,
                         in_zp: op.io.input_zp,
                         in_signed: op.io.input_signed,

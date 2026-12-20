@@ -29,13 +29,11 @@ pub fn scale_table_bytes(output_channels: usize) -> usize {
 }
 
 pub struct ConvCoefParams<'a> {
-    pub in_w: usize,
-    pub in_h: usize,
+    pub tight_rgb: bool,
     pub in_ch: usize,
     pub out_ch: usize,
     pub kh: usize,
     pub kw: usize,
-    pub stride_x: usize,
     pub depthwise: bool,
     pub fp16_io: bool,
     pub in_scale: f32,
@@ -160,11 +158,8 @@ pub fn pack_weights_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     }
 
     // 3. First-conv 3-channel tight RGB (4x4 stride-4 or 3x3 stride-2 stem)
-    let is_fc_4x4_check = p.in_ch == 3 && p.kw == 4 && p.kh == 4 && p.stride_x == 4 && p.in_w % 16 == 0 && p.in_h % 4 == 0;
-    let is_fc_3x3_check = p.in_ch == 3 && p.kw == 3 && p.kh == 3 && p.stride_x == 2 && p.in_w % 16 == 0 && p.in_h % 2 == 0;
-    let is_firstconv = is_fc_4x4_check || is_fc_3x3_check;
-    if is_firstconv {
-        let is_fc_4x4 = is_fc_4x4_check;
+    if p.tight_rgb {
+        let is_fc_4x4 = p.kw == 4;
         // RV1126B 3-channel 3x3 stride-2 first-conv pads OC to a multiple of 32 (e.g. 24 -> 32).
         let oc_n = if is_fc_4x4 {
             align_up(p.out_ch, 2)

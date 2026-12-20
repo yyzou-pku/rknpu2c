@@ -11,13 +11,18 @@ pub mod transformation;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use crate::backend::emit::emit_rknn_v1004;
 use crate::ir::graph::Graph;
 use crate::ir::schedule::ScheduledProgram;
 use crate::transformation::passes::arena_layout::ArenaLayoutPass;
 use crate::transformation::passes::buffer_alloc::BufferAliasPass;
 use crate::transformation::passes::canonicalize::{
     register_canonicalize_passes, register_post_fusion_passes,
+};
+use crate::transformation::passes::cna_views::ResolveCnaViewsPass;
+use crate::transformation::passes::verify::{
+    VerifyArenaPass, VerifyCommandBindingsPass,
+    VerifyCommandLayoutPass, VerifyEnginePass, VerifyGraphInputsPass,
+    VerifyLowerableGraphPass, VerifyTasksPass, VerifyWeightsPass,
 };
 use crate::transformation::passes::fusion::ActivationFusionPass;
 use crate::transformation::passes::layout::LayoutPropagationPass;
@@ -29,7 +34,9 @@ use crate::transformation::passes::nd_to_4d::NdTo4dPass;
 use crate::transformation::passes::pack_coefs::PackCoefsPass;
 use crate::transformation::passes::task_split::TaskSplitPass;
 use crate::transformation::passes::weight_compress::WeightCompressPass;
-use crate::transformation::passes::{EnginePassManager, GraphPassManager, SchedulePassManager};
+use crate::transformation::passes::{
+    CommandPassManager, EnginePassManager, GraphPassManager, SchedulePassManager,
+};
 use crate::target::TargetSpec;
 
 /// Options controlling the 3-tier compilation pipeline (`Graph IR` -> `Engine IR` -> `Schedule IR` -> RKNN).
@@ -91,6 +98,7 @@ pub fn compile_graph(
 ) -> Result<()> {
     // Level 1: Graph IR passes
     let mut gpm = GraphPassManager::new();
+    gpm.add(VerifyGraphInputsPass);
     gpm.add(NdTo4dPass);
     register_canonicalize_passes(&mut gpm);
     gpm.add(ActivationFusionPass);
@@ -103,35 +111,47 @@ pub fn compile_graph(
             opts.fp16_io,
         ));
     }
+    gpm.add(VerifyLowerableGraphPass);
     gpm.run(graph, target, opts.dump_ir)?;
 
     // Level 2: Engine IR passes
     let mut eng = lower_graph_to_engine(graph, target, opts.fp16_io)?;
     let mut epm = EnginePassManager::new();
+    epm.add(VerifyEnginePass);
     epm.add(LayoutPropagationPass { fp16_io: opts.fp16_io });
+    epm.add(VerifyEnginePass);
     epm.add(LutCanonicalizePass);
+    epm.add(VerifyEnginePass);
     epm.run(&mut eng, target, opts.dump_ir)?;
 
     // Level 3: Schedule IR passes
     let mut sched = ScheduledProgram::from_engine(&eng, graph)?;
     let mut spm = SchedulePassManager::new();
+    spm.add(ResolveCnaViewsPass);
     spm.add(PackCoefsPass { fp16_io: opts.fp16_io });
+    spm.add(VerifyWeightsPass);
     spm.add(BufferAliasPass { fp16_io: opts.fp16_io });
     spm.add(TaskSplitPass);
+    spm.add(VerifyTasksPass);
     spm.add(NbufWrbPass);
+    spm.add(VerifyTasksPass);
     if opts.compress_weight {
         spm.add(WeightCompressPass);
+        spm.add(VerifyWeightsPass);
     }
     spm.add(ArenaLayoutPass { fp16_io: opts.fp16_io });
+    spm.add(VerifyCommandLayoutPass);
+    spm.add(VerifyArenaPass);
     spm.run(&mut sched, target, opts.dump_ir)?;
 
     if let Some(path) = opts.perfetto.as_deref() {
         backend::profile::write_perfetto(&sched, target, out_rknn, path)?;
     }
 
-    // Pure Backend Emit
-    emit_rknn_v1004(
+    let encoded = encode_and_check(&sched, target, opts.fp16_io, opts.dump_ir)?;
+    backend::emit::serialize_rknn(
         &sched,
+        &encoded,
         target,
         out_rknn,
         opts.fp16_io,
@@ -139,6 +159,34 @@ pub fn compile_graph(
         opts.profile_meta_out.as_deref(),
     )?;
     Ok(())
+}
+
+fn encode_and_check(
+    prog: &ScheduledProgram<'_>,
+    target: &TargetSpec,
+    fp16_io: bool,
+    dump_ir: bool,
+) -> Result<backend::emit::EncodedCommands> {
+    let encoded = backend::emit::encode_commands(prog, target, fp16_io)?;
+    let mut passes = CommandPassManager::default();
+    passes.add(VerifyCommandBindingsPass);
+    passes.run(prog, &encoded, dump_ir)?;
+    Ok(encoded)
+}
+
+/// Encode and export an already scheduled program.
+pub fn emit_rknn_v1004(
+    prog: &ScheduledProgram<'_>,
+    target: &TargetSpec,
+    out_rknn: &Path,
+    fp16_io: bool,
+    emit_profile_meta: bool,
+    profile_meta_out: Option<&Path>,
+) -> Result<()> {
+    let encoded = encode_and_check(prog, target, fp16_io, false)?;
+    backend::emit::serialize_rknn(
+        prog, &encoded, target, out_rknn, fp16_io, emit_profile_meta, profile_meta_out,
+    )
 }
 
 #[cfg(test)]

@@ -3,55 +3,51 @@
 
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
 use crate::backend::compress::DcompMeta;
-use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
+use crate::backend::task_split::SplitTask;
 use crate::ir::engine::{EwBroadcast, LutSpec};
 use crate::ir::graph::ActKind;
 use crate::ir::schedule::{
-    is_fc_3x3_rgb, is_fc_4x4_rgb, AtomTransposeDesc, ConcatDesc, ConvDesc, EwDesc, PoolDesc,
+    AtomTransposeDesc, ConcatDesc, ConvDesc, EwDesc, PoolDesc,
     ScheduledOpKind, SpatialConcatDesc, SpatialSliceDesc, TensorIoMeta,
 };
 
+use crate::transformation::analysis::cbuf::{cna_entries_per_slice, FEATURE_ATOMIC_SIZE};
+use crate::transformation::analysis::cna::{is_fc_3x3_rgb, is_fc_4x4_rgb, is_fp16_single_channel_stem};
 use rknpu_pac::f3::{self as pac, RegCmdBuf};
-
-#[inline]
-pub(crate) fn cna_entries_per_slice(in_w: u32, in_c: u32) -> u32 {
-    const ATOMICS_PER_UNIT: u32 = 4;
-    let total = in_c.div_ceil(FEATURE_ATOMIC_SIZE);
-    let last = total % ATOMICS_PER_UNIT;
-    (total / ATOMICS_PER_UNIT) * in_w
-        + if last == 3 { in_w } else { (last * in_w).div_ceil(ATOMICS_PER_UNIT) }
-}
-
 
 /// Quantize a positive f32 scale into `(cvt_scale, shift)` such that
 /// `scale ≈ cvt_scale / 2^(shift - 1)` with `cvt_scale ∈ [16384, 32767]` and `shift >= 1`.
 #[inline]
-fn quantize_conv_scale(conv_scale: f32) -> (u32, u32) {
+fn quantize_conv_scale(conv_scale: f32) -> anyhow::Result<(u32, u32)> {
+    anyhow::ensure!(conv_scale.is_normal() && conv_scale > 0.0, "invalid CNA scale {conv_scale}");
     let scale_bits = conv_scale.to_bits();
     let exp = (scale_bits >> 23) & 0xff;
-    let mut shift = (127i32 + 31 - 32 - (exp as i32) + 16).max(1) as u32;
+    let mut shift = 142 - exp as i32;
     // Explicitly restore the IEEE-754 implicit leading 1 at bit 14 (0x4000) before rounding,
     // avoiding a 2x error when exp is even and mantissa top-14 bits carry out of 0x3fff.
     let mut cvt_scale = (((scale_bits >> 9) & 0x3fff) | 0x4000) + ((scale_bits >> 8) & 1);
     if cvt_scale > 0x7fff {
         cvt_scale = 1 << 14;
-        shift = shift.saturating_sub(1).max(1);
+        shift -= 1;
     }
-    (cvt_scale, shift)
+    anyhow::ensure!(shift >= 1, "CNA scale {conv_scale} needs invalid shift {shift}");
+    Ok((cvt_scale, shift as u32))
 }
 
 /// Quantize a positive f64 ratio into `(mul, shift)` with `mul ∈ [0, 32767]` and `shift ∈ [0, max_shift]`.
 #[inline]
-fn quantize_ratio_f64(ratio: f64, max_shift: i32) -> (u32, i32) {
+fn quantize_ratio_f64(ratio: f64, max_shift: i32) -> anyhow::Result<(u32, i32)> {
     let mut sh: i32 = 0;
     while sh < max_shift && ratio * ((1u64 << sh) as f64) < 16384.0 {
         sh += 1;
     }
-    while sh > 0 && ratio * ((1u64 << sh) as f64) >= 32768.0 {
+    while sh > 0 && (ratio * ((1u64 << sh) as f64)).round() >= 32768.0 {
         sh -= 1;
     }
-    let mul = ((ratio * ((1u64 << sh) as f64)).round() as u32).min(0x7fff);
-    (mul, sh)
+    let mul = (ratio * ((1u64 << sh) as f64)).round();
+    anyhow::ensure!(ratio >= 0.0 && (0.0..=32767.0).contains(&mul),
+        "DPU multiplier {mul} for ratio {ratio} exceeds unsigned 15-bit range");
+    Ok((mul as u32, sh))
 }
 
 #[derive(Clone, Copy)]
@@ -100,8 +96,8 @@ fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
     cmd.dpu().lut_uflow_shift_raw(0);
 
     // Pack analytical overflow/underflow slope, shift, and boundary values from LutSpec.
-    let of_sc = (spec.oflow_scale as u32) & 0xffff;
-    let of_sh = (spec.oflow_shift as u32) & 0x1f;
+    let of_sc = u32::from(spec.oflow_scale);
+    let of_sh = u32::from(spec.oflow_shift);
     let uf_v = (spec.uflow_val as u16) as u32;
     let of_v = (spec.oflow_val as u16) as u32;
 
@@ -120,7 +116,7 @@ fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
         .lut_oflow_y1_23(|w| w.bits31_16(of_v).bits15_0(of_v));
 }
 
-fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let scratch_addr = addrs.output_addr;
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -130,10 +126,10 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(scratch_addr);
     cmd.dpu().dst_surf_stride_raw(1);
-    cmd.dpu().data_cube_width_raw(0);
-    cmd.dpu().data_cube_height_f3_raw(0);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(0));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(0));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(0x0000_000f);
+    cmd.dpu().data_cube_channel(|w| w.channel(0x0000_000f));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(0x000f).wdma_burst_len(15));
     cmd.dpu().wdma_size_1_f3_raw(0);
     cmd.dpu().bs_cfg(|w| w.bs_mul_bypass(true).bs_alu_src(true).bs_alu_bypass(true).bs_bypass(true));
@@ -200,9 +196,9 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
         .lut_uflow_y0_23_raw(0)
         .lut_oflow_y1_01_raw(0)
         .lut_oflow_y1_23_raw(0);
-    cmd.dpu_rdma().data_cube_width_raw(0);
-    cmd.dpu_rdma().data_cube_height_raw(0);
-    cmd.dpu_rdma().data_cube_channel_raw(0x0000_000f);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(0));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(0));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(0x0000_000f));
     cmd.dpu_rdma().src_base_addr_raw(scratch_addr);
     cmd.dpu_rdma()
         .brdma_cfg_raw(0)
@@ -232,6 +228,8 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
         cmd.dpu().lut_access_data_raw((v as u16) as u32);
     }
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 fn emit_fp16_to_i8(
@@ -240,7 +238,7 @@ fn emit_fp16_to_i8(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh) = (io.output_width, io.output_height);
     let oc = if task.staged_rows > 0 {
@@ -270,12 +268,12 @@ fn emit_fp16_to_i8(
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(out_addr);
     cmd.dpu().dst_surf_stride_raw(surf);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(oh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(eff_oc - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(eff_oc - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(eff_oc - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(oh - 1).bits12_0(ow - 1));
     // When quantize=true: BS multiplies FP16 by f16(1/out_scale), BN adds f32(out_zp).
     cmd.dpu().bs_cfg(|w| {
         w.bs_mul_bypass(true)
@@ -311,9 +309,9 @@ fn emit_fp16_to_i8(
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-    cmd.dpu_rdma().data_cube_height_raw(oh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(eff_oc - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(eff_oc - 1));
     cmd.dpu_rdma().src_base_addr_raw(in_addr);
     if quantize {
         cmd.dpu_rdma().brdma_cfg_raw(0x0000_0008);
@@ -362,9 +360,11 @@ fn emit_fp16_to_i8(
     cmd.dpu_rdma().f3_rdma_ext2_raw(0);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf = ow * oh;
@@ -373,7 +373,7 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     } else {
         1.0
     };
-    let (fmul, tot_sh) = quantize_ratio_f64(in_scale, 40);
+    let (fmul, tot_sh) = quantize_ratio_f64(in_scale, 40)?;
     let fp_sh = tot_sh.min(14);
     let int_sh = tot_sh - fp_sh;
 
@@ -384,12 +384,12 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr);
     cmd.dpu().dst_surf_stride_raw(surf);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(oh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(oc - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(7));
-    cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(oh - 1).bits12_0(ow - 1));
     cmd.dpu().bs_cfg(|w| w.bs_mul_bypass(true).bs_alu_src(true).bs_alu_bypass(true).bs_bypass(true));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
@@ -412,16 +412,16 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_cvt_offset_raw(1); // F3 I8->FP16 requires 1 so exact zero (x == zp) converts to 0.0 instead of +Inf/NaN
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
-    cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+    cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
     cmd.dpu().ew_op_value_0_raw(surf);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0(|w| w);
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-    cmd.dpu_rdma().data_cube_height_raw(oh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr);
     cmd.dpu_rdma().brdma_cfg_raw(0);
     cmd.dpu_rdma().bs_base_addr_raw(0);
@@ -440,9 +440,11 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     cmd.dpu_rdma().f3_rdma_ext2_raw(0);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf_stride = oh * ow;
@@ -470,12 +472,12 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(surf_stride);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(oh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(oc - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(oh - 1).bits12_0(ow - 1));
     cmd.dpu().bs_cfg(|w| w.bs_mul_bypass(true).bs_alu_src(true).bs_alu_bypass(true).bs_bypass(true));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
@@ -505,9 +507,9 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-    cmd.dpu_rdma().data_cube_height_raw(oh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu_rdma().src_base_addr_raw(a_addr);
     cmd.dpu_rdma()
         .brdma_cfg_raw(0)
@@ -532,33 +534,35 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
     cmd.dpu_rdma().f3_rdma_ext2_raw(0);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf_stride = oh * ow;
     let is_sub = ew.op == crate::ir::engine::EwOpKind::Sub;
 
-    let (ew_scale_reg, common_scale) = if io.input_scale > ew.b_scale {
+    let (ew_mul, ew_shift, common_scale) = if io.input_scale > ew.b_scale {
         let ratio_b = 16384.0 * ((ew.b_scale as f64) / (io.input_scale as f64));
-        let (mul_b, sh_b) = quantize_ratio_f64(ratio_b, 31);
+        let (mul_b, sh_b) = quantize_ratio_f64(ratio_b, 31)?;
         let mul_bits = if is_sub {
             ((-(mul_b as i32)) as i16 as u16) as u32
         } else {
             mul_b
         };
-        ((((sh_b as u32) & 0x3f) << 16) | mul_bits, io.input_scale as f64)
+        (mul_bits, sh_b as u32, io.input_scale as f64)
     } else {
         let base_mul = if is_sub {
             ((-16384i16) as u16) as u32
         } else {
             0x0000_4000u32
         };
-        (base_mul, ew.b_scale as f64)
+        (base_mul, 0, ew.b_scale as f64)
     };
     let out_ratio = common_scale / ((io.output_scale as f64) * 16384.0);
-    let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31);
+    let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31)?;
     let (erdma_mode, erdma_stride) = match ew.broadcast {
         EwBroadcast::PerPixel => (1u32, surf_stride),
         EwBroadcast::PerChannel => (0u32, 1),
@@ -577,12 +581,12 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(surf_stride);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(oh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(oc - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(oh - 1).bits12_0(ow - 1));
     cmd.dpu().bs_cfg(|w| w.bs_bypass(false).bs_mul_bypass(false).bs_mul_algo(2));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg_raw(0);
@@ -606,24 +610,24 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
             .ew_cvt_type(true)
     });
     // F3 0x4080[15:0] is a 16-bit signed offset; [31:16] is a separate hardware field.
-    cmd.dpu().ew_cvt_offset_value_raw(((-ew.b_zp) as u32) & 0xffff);
-    cmd.dpu().ew_cvt_scale_value_raw(ew_scale_reg);
+    cmd.dpu().ew_cvt_offset_value_raw(u32::from(i16::try_from(-i64::from(ew.b_zp))? as u16));
+    cmd.dpu().ew_cvt_scale_value(|w| w.bits21_16(ew_shift).bits15_0(ew_mul));
     cmd.dpu().ew_clip_min_raw(i32::MIN as u32);
     cmd.dpu().ew_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_clip_min_raw(i32::MIN as u32);
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_cvt_offset_raw(io.output_zp as u32);
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(out_mul));
-    cmd.dpu().out_cvt_shift_raw(out_shift as u32);
+    cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(out_shift as u32));
     cmd.dpu().ew_op_value_0_raw(0);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0(|w| w);
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-    cmd.dpu_rdma().data_cube_height_raw(oh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu_rdma().src_base_addr_raw(a_addr);
     cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(0b1101));
     cmd.dpu_rdma().bs_base_addr_raw(0);
@@ -647,15 +651,17 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu_rdma().f3_rdma_ext2_raw(0);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     // Channel-wise broadcast Mul: A[1, C, H, W] * B[1, C, 1, 1] -> Y[1, C, H, W]
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf_stride = oh * ow;
     let out_ratio = ((io.input_scale as f64) * (ew.b_scale as f64)) / (io.output_scale as f64);
-    let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31);
+    let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31)?;
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -664,12 +670,12 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(surf_stride);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(oh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(oc - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(oh - 1).bits12_0(ow - 1));
     cmd.dpu().bs_cfg(|w| w.bs_bypass(false).bs_mul_bypass(false).bs_mul_algo(2));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg_raw(0);
@@ -685,7 +691,7 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu().ew_alu_clip_max_raw(i32::MAX as u32);
     cmd.dpu().ew_cfg(|w| w.ew_bypass(false).ew_op_type(1).ew_data_mode(true).ew_mul_bypass(false).ew_op_cvt_bypass(false).ew_alu_algo(0xf).ew_cvt_type(true));
     // F3 0x4080[15:0] is a 16-bit signed offset; [31:16] is a separate hardware field.
-    cmd.dpu().ew_cvt_offset_value_raw(((-ew.b_zp) as u32) & 0xffff);
+    cmd.dpu().ew_cvt_offset_value_raw(u32::from(i16::try_from(-i64::from(ew.b_zp))? as u16));
     cmd.dpu().ew_cvt_scale_value_raw(1);
     cmd.dpu().ew_clip_min_raw(i32::MIN as u32);
     cmd.dpu().ew_clip_max_raw(i32::MAX as u32);
@@ -696,16 +702,16 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_cvt_offset_raw(io.output_zp as u32);
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(out_mul));
-    cmd.dpu().out_cvt_shift_raw(out_shift as u32);
+    cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(out_shift as u32));
     cmd.dpu().ew_op_value_0_raw(0);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0(|w| w);
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-    cmd.dpu_rdma().data_cube_height_raw(oh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
     let b_addr = match ew.broadcast {
         EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset,
@@ -739,28 +745,36 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu_rdma().f3_rdma_ext2_raw(0);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn ppu_plane_bytes(h: u32, w: u32) -> anyhow::Result<u32> {
+    h.checked_mul(w).and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| anyhow::anyhow!("PPU plane {w}x{h} exceeds 32-bit stride"))
+}
+
+fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let iw = if task.input_banks > 0 { task.input_banks } else { io.input_width };
     let ow = if task.weights_banks > 0 { task.weights_banks } else { io.output_width };
     let ih = if task.input_height > 0 { task.input_height } else { io.input_height };
     let oh = if task.output_height > 0 { task.output_height } else { io.output_height };
     let (ic, oc) = (io.input_channels, io.output_channels);
-    let kw = if pool.kw > 0 { pool.kw } else { 5 };
-    let kh = if pool.kh > 0 { pool.kh } else { 5 };
-    let sy = if pool.stride_y > 0 { pool.stride_y } else { 1 };
-    let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
+    let (kw, kh, sx, sy) = (pool.kw, pool.kh, pool.stride_x, pool.stride_y);
+    anyhow::ensure!(![kw, kh, sx, sy].contains(&0), "zero PPU kernel or stride");
     let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
     let pv = if is_fp16 {
         // IEEE-754 FP16 -65504.0 (0xfbff) so padded border elements never beat negative activations.
         0xfbffu32
     } else {
-        (pool.pad_val as u32) & 0x7ffff
+        // Negative values use signed 19-bit encoding. Positive inputs may
+        // already be a hardware bit pattern (e.g. 0x7ff80 for -128).
+        anyhow::ensure!(pool.pad_val >= -(1 << 18), "PPU padding {} below signed 19-bit minimum", pool.pad_val);
+        if pool.pad_val < 0 { (pool.pad_val + (1 << 19)) as u32 } else { pool.pad_val as u32 }
     };
-    let out_plane = io.output_height * io.output_width * 16;
-    let in_line = io.input_width * 16;
-    let in_plane = io.input_height * io.input_width * 16;
+    let out_plane = ppu_plane_bytes(io.output_height, io.output_width)?;
+    let in_line = ppu_plane_bytes(1, io.input_width)?;
+    let in_plane = ppu_plane_bytes(io.input_height, io.input_width)?;
     let mut cmd = RegCmdBuf::new(regs);
     cmd.ppu().s_pointer(|w| {
         w.pointer_pp_en(true)
@@ -808,7 +822,7 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
         .padding_value_7(|w| w.bits18_0(pv))
         .dst_base_addr_raw(addrs.output_addr + task.output_offset)
         .dst_surf_stride_raw(out_plane)
-        .data_format_raw(out_plane | if is_fp16 { 2 } else { 0 })
+        .data_format(|w| w.bits31_4(out_plane / 16).proc_precision(if is_fp16 { 2 } else { 0 }))
         .misc_ctrl_raw(0);
     cmd.ppu_rdma()
         .cube_in_width(|w| w.bits12_0(iw - 1))
@@ -819,6 +833,8 @@ fn emit_maxpool(io: &TensorIoMeta, pool: &PoolDesc, task: &SplitTask, addrs: &Re
         .src_surf_stride_raw(in_plane)
         .rdma_cfg(|w| w.bits6_4(4).in_precision(if is_fp16 { 2 } else { 0 }));
     cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 fn emit_spatial_crop_2d(
@@ -827,15 +843,15 @@ fn emit_spatial_crop_2d(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let (full_iw, full_ih, c) = (io.input_width, io.input_height, io.input_channels);
     let (cw, ch) = (crop.w, crop.h);
     let sw = if task.input_banks > 0 { task.input_banks } else { cw };
     let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
     let in_off = (crop.y0 * full_iw + crop.x0) * 16 + task.input_offset;
-    let in_line = full_iw * 16;
-    let in_plane = full_ih * full_iw * 16;
-    let out_plane = ch * cw * 16;
+    let in_line = ppu_plane_bytes(1, full_iw)?;
+    let in_plane = ppu_plane_bytes(full_ih, full_iw)?;
+    let out_plane = ppu_plane_bytes(ch, cw)?;
     let mut cmd = RegCmdBuf::new(regs);
     cmd.ppu().s_pointer(|w| {
         w.pointer_pp_en(true)
@@ -873,7 +889,7 @@ fn emit_spatial_crop_2d(
         .padding_value_7_raw(0)
         .dst_base_addr_raw(addrs.output_addr + task.output_offset)
         .dst_surf_stride_raw(out_plane)
-        .data_format_raw(out_plane | if is_fp16 { 2 } else { 0 })
+        .data_format(|w| w.bits31_4(out_plane / 16).proc_precision(if is_fp16 { 2 } else { 0 }))
         .misc_ctrl_raw(0);
     cmd.ppu_rdma()
         .cube_in_width(|w| w.bits12_0(sw - 1))
@@ -884,6 +900,8 @@ fn emit_spatial_crop_2d(
         .src_surf_stride_raw(in_plane)
         .rdma_cfg(|w| w.bits6_4(4).in_precision(if is_fp16 { 2 } else { 0 }));
     cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 fn emit_spatial_scatter_2d(
@@ -892,7 +910,7 @@ fn emit_spatial_scatter_2d(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let k = task.num;
     let wy = k / sc.grid_w;
     let wx = k % sc.grid_w;
@@ -901,9 +919,9 @@ fn emit_spatial_scatter_2d(
     let (full_ow, full_oh) = (io.output_width, io.output_height);
     let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
     let out_off = (wy * th * full_ow + wx * tw) * 16 + task.output_offset;
-    let in_line = tw * 16;
-    let in_plane = th * tw * 16;
-    let out_plane = full_oh * full_ow * 16;
+    let in_line = ppu_plane_bytes(1, tw)?;
+    let in_plane = ppu_plane_bytes(th, tw)?;
+    let out_plane = ppu_plane_bytes(full_oh, full_ow)?;
     let mut cmd = RegCmdBuf::new(regs);
     cmd.ppu().s_pointer(|w| {
         w.pointer_pp_en(true)
@@ -941,7 +959,7 @@ fn emit_spatial_scatter_2d(
         .padding_value_7_raw(0)
         .dst_base_addr_raw(addrs.output_addr + out_off)
         .dst_surf_stride_raw(out_plane)
-        .data_format_raw(out_plane | if is_fp16 { 2 } else { 0 })
+        .data_format(|w| w.bits31_4(out_plane / 16).proc_precision(if is_fp16 { 2 } else { 0 }))
         .misc_ctrl_raw(0);
     cmd.ppu_rdma()
         .cube_in_width(|w| w.bits12_0(sw - 1))
@@ -952,9 +970,11 @@ fn emit_spatial_scatter_2d(
         .src_surf_stride_raw(in_plane)
         .rdma_cfg(|w| w.bits6_4(4).in_precision(if is_fp16 { 2 } else { 0 }));
     cmd.global().operation_enable(|w| w.ppu_en(true).ppu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh) = (io.output_width, io.output_height);
     let k = task.num as usize;
@@ -967,7 +987,7 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     let surf = oh * ow;
 
     // Note: DPU_BS_CFG_SCALAR_BRDMA uses scalar-broadcast BRDMA (one 64B slot per concat branch).
-    let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31));
+    let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31)).transpose()?;
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -983,12 +1003,12 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(surf);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(oh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(c - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(c - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((oh - 1) << 16) | (ow - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(oh - 1).bits12_0(ow - 1));
     if need_requant {
         cmd.dpu().bs_cfg(|w| w.bs_bypass(false).bs_mul_bypass(false).bs_mul_algo(2));
     } else {
@@ -1015,16 +1035,16 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_cvt_offset_raw(if need_requant { io.output_zp as u32 } else { 0 });
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(requant.map_or(1, |(m, _)| m)));
-    cmd.dpu().out_cvt_shift_raw(requant.map_or(0, |(_, s)| s as u32));
+    cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(requant.map_or(0, |(_, s)| s as u32)));
     cmd.dpu().ew_op_value_0_raw(0);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0(|w| w);
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-    cmd.dpu_rdma().data_cube_height_raw(oh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(c - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(c - 1));
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
     cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(if need_requant { 0b1101 } else { 0 }));
     cmd.dpu_rdma().bs_base_addr_raw(0);
@@ -1051,6 +1071,8 @@ fn emit_concat(io: &TensorIoMeta, concat: &ConcatDesc, task: &SplitTask, addrs: 
         .f3_rdma_ext2_raw(0)
         .f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 fn emit_spatial_concat(
@@ -1059,7 +1081,7 @@ fn emit_spatial_concat(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let k = task.num as usize;
     let bw = sc.in_widths[k];
@@ -1076,7 +1098,7 @@ fn emit_spatial_concat(
     let in_zp = *sc.zps.get(k).unwrap_or(&io.output_zp);
     let need_requant = !is_fp16 && ((in_sc - io.output_scale).abs() > 1e-6 || in_zp != io.output_zp);
 
-    let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31));
+    let requant = need_requant.then(|| quantize_ratio_f64((in_sc as f64) / (io.output_scale as f64), 31)).transpose()?;
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -1092,12 +1114,12 @@ fn emit_spatial_concat(
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(dst_surf);
-    cmd.dpu().data_cube_width_raw(bw - 1);
-    cmd.dpu().data_cube_height_f3_raw(bh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(bw - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(bh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(c - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(c - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((bh - 1) << 16) | (bw - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(bh - 1).bits12_0(bw - 1));
     if need_requant {
         cmd.dpu().bs_cfg(|w| w.bs_bypass(false).bs_mul_bypass(false).bs_mul_algo(2));
     } else {
@@ -1124,16 +1146,16 @@ fn emit_spatial_concat(
     cmd.dpu().out_clip_max_raw(i32::MAX as u32);
     cmd.dpu().out_cvt_offset_raw(if need_requant { io.output_zp as u32 } else { 0 });
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(requant.map_or(1, |(m, _)| m)));
-    cmd.dpu().out_cvt_shift_raw(requant.map_or(0, |(_, s)| s as u32));
+    cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(requant.map_or(0, |(_, s)| s as u32)));
     cmd.dpu().ew_op_value_0_raw(dst_surf - bw * bh);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0(|w| w);
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(bw - 1);
-    cmd.dpu_rdma().data_cube_height_raw(bh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(c - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(bw - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(bh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(c - 1));
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
     cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(if need_requant { 0b1101 } else { 0 }));
     cmd.dpu_rdma().bs_base_addr_raw(0);
@@ -1160,6 +1182,8 @@ fn emit_spatial_concat(
         .f3_rdma_ext2_raw(0)
         .f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 fn emit_spatial_slice(
@@ -1168,7 +1192,7 @@ fn emit_spatial_slice(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let bw = ss.len;
     let bh = 1u32;
@@ -1180,7 +1204,8 @@ fn emit_spatial_slice(
     let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16
         && io.output_dtype == crate::ir::graph::DType::Fp16;
     let dst_surf = bw * bh;
-    let surf_notch = ss.src_surf.saturating_sub(bw * bh);
+    let surf_notch = ss.src_surf.checked_sub(dst_surf)
+        .ok_or_else(|| anyhow::anyhow!("slice width {dst_surf} exceeds source surface {}", ss.src_surf))?;
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -1196,12 +1221,12 @@ fn emit_spatial_slice(
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(dst_surf);
-    cmd.dpu().data_cube_width_raw(bw - 1);
-    cmd.dpu().data_cube_height_f3_raw(bh - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(bw - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(bh - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(c - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(c - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw(((bh - 1) << 16) | (bw - 1));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(bh - 1).bits12_0(bw - 1));
     cmd.dpu().bs_cfg(|w| w.bs_mul_bypass(true).bs_alu_src(true).bs_alu_bypass(true).bs_bypass(true));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
@@ -1231,9 +1256,9 @@ fn emit_spatial_slice(
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(bw - 1);
-    cmd.dpu_rdma().data_cube_height_raw(bh - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(c - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(bw - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(bh - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(c - 1));
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
     cmd.dpu_rdma()
         .brdma_cfg_raw(0)
@@ -1259,6 +1284,8 @@ fn emit_spatial_slice(
     cmd.dpu_rdma().f3_rdma_ext2_raw(0);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 fn emit_atom_transpose(
@@ -1266,18 +1293,23 @@ fn emit_atom_transpose(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let k = task.num as usize;
     let s_in = at.s_in[k];
     let p_total = at.src_surf_atoms.get(k).copied().unwrap_or(at.p_in);
-    let p_chunk = task.input_banks.max(1);
-    let c_out = p_chunk * FEATURE_ATOMIC_SIZE;
+    let p_chunk = task.input_banks;
+    anyhow::ensure!(p_chunk > 0, "empty transpose chunk");
+    let c_out = p_chunk.checked_mul(FEATURE_ATOMIC_SIZE)
+        .ok_or_else(|| anyhow::anyhow!("transpose chunk {p_chunk} exceeds channel range"))?;
     let dst_surf = at.dst_surf_atoms;
     let dst_addr = addrs.output_addr + task.output_offset + at.dst_pix_offs[k] * FEATURE_ATOMIC_SIZE;
     let src_addr = addrs.input_addr + task.input_offset;
-    let line_notch = p_total.saturating_sub(1);
-    let surf_notch = (-(((s_in.saturating_sub(1)) * p_total) as i32)) as u32;
+    anyhow::ensure!(p_total > 0 && s_in > 0 && dst_surf >= s_in, "invalid transpose surface geometry");
+    let line_notch = p_total - 1;
+    let rewind = u64::from(s_in - 1) * u64::from(p_total);
+    anyhow::ensure!(rewind <= 1 << 31, "transpose rewind {rewind} exceeds signed 32-bit range");
+    let surf_notch = (-(rewind as i64)) as u32;
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -1286,12 +1318,12 @@ fn emit_atom_transpose(
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(dst_addr);
     cmd.dpu().dst_surf_stride_raw(dst_surf);
-    cmd.dpu().data_cube_width_raw(0);
-    cmd.dpu().data_cube_height_f3_raw(s_in - 1);
+    cmd.dpu().data_cube_width(|w| w.bits12_0(0));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(s_in - 1));
     cmd.dpu().data_cube_notch_addr_raw(0);
-    cmd.dpu().data_cube_channel_raw(c_out - 1);
+    cmd.dpu().data_cube_channel(|w| w.channel(c_out - 1));
     cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c_out - 1).wdma_burst_len(15));
-    cmd.dpu().wdma_size_1_f3_raw((s_in - 1) << 16);
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(s_in - 1));
     cmd.dpu().bs_cfg(|w| w.bs_mul_bypass(true).bs_alu_src(true).bs_alu_bypass(true).bs_bypass(true));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
@@ -1315,15 +1347,15 @@ fn emit_atom_transpose(
     cmd.dpu().out_cvt_offset_raw(0);
     cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(1));
     cmd.dpu().out_cvt_shift_raw(0);
-    cmd.dpu().ew_op_value_0_raw(dst_surf.saturating_sub(s_in));
+    cmd.dpu().ew_op_value_0_raw(dst_surf - s_in);
     cmd.dpu().ew_op_value_1_raw(0);
     cmd.dpu().f3_ext_cfg0(|w| w);
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(0);
-    cmd.dpu_rdma().data_cube_height_raw(s_in - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(c_out - 1);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(0));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(s_in - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(c_out - 1));
     cmd.dpu_rdma().src_base_addr_raw(src_addr);
     cmd.dpu_rdma()
         .brdma_cfg_raw(0)
@@ -1343,16 +1375,21 @@ fn emit_atom_transpose(
     cmd.dpu_rdma().f3_rdma_ext2_raw(line_notch);
     cmd.dpu_rdma().f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
-fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) {
+fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (iw, ih, ow) = (io.input_width, io.input_height, io.output_width);
-    let scale = (ow / iw.max(1)).max(2);
-    debug_assert!(matches!(scale, 2 | 4 | 8), "unsupported native Resize scale {scale}");
+    anyhow::ensure!(iw != 0 && ow % iw == 0, "non-integral Resize width {iw} -> {ow}");
+    let scale = ow / iw;
+    anyhow::ensure!(matches!(scale, 2 | 4 | 8), "unsupported native Resize scale {scale}");
     let rep = scale - 1;
-    let wdma_burst = ((16 / scale) - 1) << 8;
-    let bs_ow_cfg = 0x0002_0000 | (rep * 0x111);
+    let wdma_burst = 16 / scale - 1;
+    let notch = u64::from(rep) * u64::from(ow);
+    anyhow::ensure!(notch <= u64::from(u16::MAX), "DPU notch {notch} exceeds 16 bits");
+    let notch = notch as u32;
     let dup_map_hi = if scale == 8 { 0x2u32 } else { 0x0u32 };
     if task.num == 0 {
         // Sync previous DPU task before programming Resize unpooling registers
@@ -1366,18 +1403,18 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     cmd.dpu().offset_pend_raw(0);
     cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(ow);
-    cmd.dpu().data_cube_width_raw(ow - 1);
-    cmd.dpu().data_cube_height_f3_raw(ih - 1);
-    cmd.dpu().data_cube_notch_addr_raw(((rep * ow) << 16) | (rep * ow));
-    cmd.dpu().data_cube_channel_raw(0x0000_000f);
-    cmd.dpu().wdma_size_0_raw((0x000f << 16) | wdma_burst);
-    cmd.dpu().wdma_size_1_f3_raw(((ih - 1) << 16) | (ow - 1));
+    cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+    cmd.dpu().data_cube_height_f3(|w| w.bits12_0(ih - 1));
+    cmd.dpu().data_cube_notch_addr_raw((notch << 16) | notch);
+    cmd.dpu().data_cube_channel(|w| w.channel(0x0000_000f));
+    cmd.dpu().wdma_size_0(|w| w.size_c_wdma(15).wdma_burst_len(wdma_burst));
+    cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(ih - 1).bits12_0(ow - 1));
     cmd.dpu().bs_cfg(|w| w.bs_mul_bypass(true).bs_alu_src(true).bs_alu_bypass(true).bs_bypass(true));
     cmd.dpu().bs_alu_cfg_raw(0);
     cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
     cmd.dpu().bs_clip_min_raw(i32::MIN as u32);
     cmd.dpu().bs_clip_max_raw(i32::MAX as u32);
-    cmd.dpu().bs_ow_cfg_raw(bs_ow_cfg);
+    cmd.dpu().bs_ow_cfg(|w| w.bs_ow_bypass(true).size_e_2(rep).size_e_1(rep).size_e_0(rep));
     cmd.dpu().bn_clip_min_raw(i32::MIN as u32);
     cmd.dpu().bn_clip_max_raw(i32::MAX as u32);
     cmd.dpu().bn_cfg(|w| w);
@@ -1401,9 +1438,9 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     cmd.dpu().f3_ext_cfg1_raw(0);
     cmd.dpu().f3_ext_cfg2_raw(0);
     cmd.dpu().f3_ext_cfg3(|w| w);
-    cmd.dpu_rdma().data_cube_width_raw(iw - 1);
-    cmd.dpu_rdma().data_cube_height_raw(ih - 1);
-    cmd.dpu_rdma().data_cube_channel_raw(0x0000_0003);
+    cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(iw - 1));
+    cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(ih - 1));
+    cmd.dpu_rdma().data_cube_channel(|w| w.channel(0x0000_0003));
     cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
     cmd.dpu_rdma()
         .brdma_cfg_raw(0)
@@ -1430,6 +1467,8 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
         .f3_rdma_ext2_raw(0)
         .f3_rdma_ext3_raw(0);
     cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+    cmd.finish()?;
+    Ok(())
 }
 
 /// Encode RV1126B hardware `CNA_CVT` registers (`0x1048..0x105c`) for 3-channel `uint8`
@@ -1440,20 +1479,23 @@ pub(crate) fn encode_cna_cvt(
     std: [f32; 3],
     input_scale: f32,
     input_zp: i32,
-) -> (u32, u32, u32, [i32; 3], u32) {
+) -> anyhow::Result<(u32, u32, u32, [i32; 3], u32)> {
     let mut trunc = [0u32; 3];
     let mut sc = [0u16; 3];
     let mut off = [0i32; 3];
-    let in_sc = (input_scale as f64).max(1e-12);
+    let in_sc = f64::from(input_scale);
+    anyhow::ensure!(in_sc.is_finite() && in_sc > 0.0, "invalid CNA input scale {in_sc}");
     for c in 0..3 {
-        let s = (std[c] as f64).max(1e-12);
+        anyhow::ensure!((0.0..=255.0).contains(&mean[c]), "CNA mean[{c}] = {} outside 0..=255", mean[c]);
+        let s = f64::from(std[c]);
+        anyhow::ensure!(s.is_finite() && s > 0.0, "invalid CNA std[{c}] = {s}");
         let gain = 1.0 / (s * in_sc);
         if (gain - 1.0).abs() < 1e-4 {
             trunc[c] = 14;
             sc[c] = 0x4000;
         } else {
             let mut chosen_t = 0u32;
-            let mut chosen_s = 1u16;
+            let mut chosen_s = 0u16;
             for t in (0..=15u32).rev() {
                 let v = (gain * ((1u64 << t) as f64)).round();
                 if v >= 1.0 && v <= 32767.0 {
@@ -1462,22 +1504,31 @@ pub(crate) fn encode_cna_cvt(
                     break;
                 }
             }
+            anyhow::ensure!(chosen_s != 0, "CNA gain[{c}] = {gain} has no representable scale");
             trunc[c] = chosen_t;
             sc[c] = chosen_s;
         }
         let eff_gain = (sc[c] as f64) / ((1u64 << trunc[c]) as f64);
-        off[c] = ((input_zp as f64) - (mean[c] as f64) * eff_gain).round() as i32;
+        let offset = (f64::from(input_zp) - f64::from(mean[c]) * eff_gain).round();
+        anyhow::ensure!((f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&offset), "CNA offset[{c}] = {offset} outside i32");
+        off[c] = offset as i32;
     }
     // 0x1048: [0]=cvt_bypass(0), [1]=cvt_type(0: mul-then-add), [2]=round(0), [3]=data_sign(0: u8)
-    let r1048 = ((trunc[2] & 0x3f) << 16) | ((trunc[1] & 0x3f) << 10) | ((trunc[0] & 0x3f) << 4);
+    let r1048 = pac::cna::cvt_con0::W::from_raw(0)
+        .cvt_truncate_0(trunc[0]).cvt_truncate_1(trunc[1]).cvt_truncate_2(trunc[2]).raw()?;
     let r104c = ((sc[1] as u32) << 16) | (sc[0] as u32);
     let r1050 = (1u32 << 16) | (sc[2] as u32);
     // 0x1070: packed per-channel uint8 mean padding value `[0, mean[2], mean[1], mean[0]]`
-    let m0 = (mean[0].round().clamp(0.0, 255.0) as u32) & 0xff;
-    let m1 = (mean[1].round().clamp(0.0, 255.0) as u32) & 0xff;
-    let m2 = (mean[2].round().clamp(0.0, 255.0) as u32) & 0xff;
+    let m0 = mean[0].round() as u32;
+    let m1 = mean[1].round() as u32;
+    let m2 = mean[2].round() as u32;
     let r1070 = (m2 << 16) | (m1 << 8) | m0;
-    (r1048, r104c, r1050, off, r1070)
+    Ok((r1048, r104c, r1050, off, r1070))
+}
+
+fn data_bank_count(banks: u32) -> anyhow::Result<u32> {
+    anyhow::ensure!((4..=6).contains(&banks), "CNA data banks {banks} outside 4..=6");
+    Ok(banks)
 }
 
 fn emit_conv_normal(
@@ -1487,7 +1538,7 @@ fn emit_conv_normal(
     addrs: &RegCmdAddrs,
     ctx: &EmitCtx<'_>,
     regs: &mut Vec<u64>,
-) {
+) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let inw = task.input_width;
     let ow = task.output_width;
@@ -1495,8 +1546,10 @@ fn emit_conv_normal(
     let kh = conv.weights_height;
     let sx = conv.stride_x;
     let sy = conv.stride_y;
+    anyhow::ensure!(![kw, kh, sx, sy].contains(&0), "zero CNA kernel or stride");
     let is_deconv = conv.is_deconv;
-    let ic = align_up(io.input_channels as usize, FEATURE_ATOMIC_SIZE as usize) as u32;
+    let ic = io.input_channels.checked_next_multiple_of(FEATURE_ATOMIC_SIZE)
+        .ok_or_else(|| anyhow::anyhow!("CNA input channel alignment overflow"))?;
     let oc = io.output_channels;
     let dw = conv.depthwise;
     let full_inh = io.input_height;
@@ -1504,11 +1557,18 @@ fn emit_conv_normal(
     let win_orows = task.output_height;
     let win_irows = task.input_height;
     let stg_irows = if task.staged_rows > 0 { task.staged_rows } else { win_irows };
+    anyhow::ensure!(![inw, ow, win_orows, win_irows, oc, ic].contains(&0), "empty CNA tile");
+    let staged_atoms = inw.checked_mul(stg_irows).and_then(|n| n.checked_next_multiple_of(4))
+        .ok_or_else(|| anyhow::anyhow!("CNA staged surface {inw}x{stg_irows} overflows u32"))?;
     let capped = win_orows < full_oh;
     let wnum = task.num;
     let surf = cna_entries_per_slice(inw, ic);
-    let wbpk = if dw { kh * kw * ic / 8 } else { ic * kh * kw * 2 };
-    let k_word = ((kw - 1) << 8) | (kh - 1);
+    let kernel_elements = kh.checked_mul(kw).and_then(|n| n.checked_mul(ic))
+        .ok_or_else(|| anyhow::anyhow!("CNA kernel {kw}x{kh}x{ic} overflows u32"))?;
+    let wbpk = if dw { kernel_elements / 8 } else {
+        kernel_elements.checked_mul(2).ok_or_else(|| anyhow::anyhow!("CNA kernel size overflow"))?
+    };
+
     let reuse = if wnum > 0 { task.cbuf_reuse_row * surf } else { 0 };
     let dpu_lines = win_orows - 1;
     let in_elem_bytes = if io.input_dtype == crate::ir::graph::DType::Fp16 {
@@ -1534,7 +1594,7 @@ fn emit_conv_normal(
     };
 
     let conv_scale = (io.input_scale * conv.weights_scale) / io.output_scale;
-    let (cvt_scale, shift) = quantize_conv_scale(conv_scale);
+    let (cvt_scale, shift) = quantize_conv_scale(conv_scale)?;
     let out_offset = if io.output_signed { io.output_zp } else { io.output_zp - 0x80 };
 
     cmd.cna().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -1546,15 +1606,7 @@ fn emit_conv_normal(
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
 
-    let fc_fp16_1ch = io.input_dtype == crate::ir::graph::DType::Fp16
-        && io.output_dtype == crate::ir::graph::DType::Fp16
-        && !is_deconv
-        && !dw
-        && io.input_channels == 1
-        && kw == 3
-        && kh == 3
-        && sx == 2
-        && sy == 2;
+    let fc_fp16_1ch = is_fp16_single_channel_stem(io, conv);
     if fc_fp16_1ch {
         let oc_pad = align_up(oc as usize, 16) as u32;
         let wt_bytes = 9 * oc_pad * 8;
@@ -1562,10 +1614,6 @@ fn emit_conv_normal(
         let in_units = inw / 8;
         let surf_atoms = in_units * win_irows;
         let do_relu = conv.act == ActKind::Relu;
-        let pad_reg = ((task.pad_right & 0x3f) << 24)
-            | ((task.pad_bottom & 0x3f) << 16)
-            | ((task.pad_left & 0x3f) << 8)
-            | (task.pad_top & 0x3f);
 
         cmd.cna().conv_con1(|w| w.conv_mode(pac::cna::conv_con1::ConvMode::FirstConvF3).in_precision(pac::cna::conv_con1::Precision::Fp16).proc_precision(pac::cna::conv_con1::Precision::Fp16).conv_en(true).weight_precision(pac::cna::conv_con1::Precision::Fp16).cbuf_enh_en(true));
         cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));
@@ -1578,16 +1626,16 @@ fn emit_conv_normal(
         });
         cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(4).bits7_0(4));
         cmd.cna().weight_size0_raw(wt_bytes);
-        cmd.cna().weight_size1_raw(wt_entries);
-        cmd.cna().weight_size2_raw((k_word << 16) | (oc_pad - 1));
-        cmd.cna().data_size1_raw(surf_atoms << 16);
-        cmd.cna().data_size0_raw(((inw - 1) << 16) | (win_irows - 1));
-        cmd.cna().data_size2_raw((wt_entries << 16) | (ow - 1));
-        cmd.cna().data_size3_raw(ow * win_orows - 1);
+        cmd.cna().weight_size1(|w| w.weight_bytes_per_kernel(wt_entries));
+        cmd.cna().weight_size2(|w| w.weight_width(kw - 1).weight_height(kh - 1).weight_kernels(oc_pad - 1));
+        cmd.cna().data_size1(|w| w.bits29_16(surf_atoms));
+        cmd.cna().data_size0(|w| w.datain_width(inw - 1).datain_height(win_irows - 1));
+        cmd.cna().data_size2(|w| w.bits31_16(wt_entries).dataout_width(ow - 1));
+        cmd.cna().data_size3(|w| w.dataout_atomics(ow * win_orows - 1));
         cmd.cna().cbuf_con0(|w| w.data_bank(7));
-        cmd.cna().cbuf_con1_raw(in_units << 16);
+        cmd.cna().cbuf_con1(|w| w.data_entries(in_units));
         cmd.cna().cbuf_wt_addr(|w| w.wt_start_bank(4));
-        cmd.cna().cbuf_con_ext_raw((inw << 16) | inw);
+        cmd.cna().cbuf_con_ext(|w| w.bits29_16(inw).bits13_0(inw));
         cmd.cna().cvt_con0_raw(0x0000_0169);
         cmd.cna().cvt_scale_01_raw(0x0001_4040);
         cmd.cna().cvt_scale_23_raw(0x0001_0001);
@@ -1601,23 +1649,24 @@ fn emit_conv_normal(
             .fc_con0_raw(0)
             .fc_con1_raw(0)
             .fc_con2_raw(0);
-        cmd.cna().fc_data_size0_raw(((in_units - 1) << 16) | (win_irows - 1));
-        cmd.cna().fc_data_size1_raw(0);
-        cmd.cna().pad_con0_raw(pad_reg);
+        cmd.cna().fc_data_size0(|w| w.dma_width(in_units - 1).dma_height(win_irows - 1));
+        cmd.cna().fc_data_size1(|w| w.dma_channel(0));
+        cmd.cna().pad_con0(|w| w.pad_top(task.pad_top).pad_left(task.pad_left)
+                .pad_bottom(task.pad_bottom).pad_right(task.pad_right));
         cmd.cna().pad_con1_raw(0);
         cmd.cna().feature_data_addr_raw(feature_addr);
         cmd.cna().dma_con0(|w| w.weight_burst_len(15).data_burst_len(15));
-        cmd.cna().dma_con1_raw(in_units);
-        cmd.cna().dma_con2_raw(surf_atoms);
-        cmd.cna().dma_surf_stride_ext_raw(surf_atoms);
-        cmd.cna().dma_con_ext_raw(0);
+        cmd.cna().dma_con1(|w| w.line_stride(in_units));
+        cmd.cna().dma_con2(|w| w.surf_stride(surf_atoms));
+        cmd.cna().dma_surf_stride_ext(|w| w.surf_atoms(surf_atoms));
+        cmd.cna().dma_con_ext(|w| w.bits29_0(0));
         let (dc, dr, da0, da1) = dcomp_for(false);
-        cmd.cna().dcomp_ctrl_raw(dc);
-        cmd.cna().dcomp_regnum_raw(dr);
+        cmd.cna().dcomp_ctrl(|w| w.decomp_control(dc));
+        cmd.cna().dcomp_regnum(|w| w.dcomp_regnum(dr));
         cmd.cna().dcomp_addr_raw(weight_addr);
         cmd.cna().dcomp_amount0_raw(da0);
         cmd.cna().dcomp_amount1_raw(da1);
-        cmd.cna().feat_size_ext_raw(((in_units - 1) << 16) | (in_units - 1));
+        cmd.cna().feat_size_ext(|w| w.in_width_m1(in_units - 1).in_height_m1(in_units - 1));
 
         cmd
             .core()
@@ -1631,12 +1680,12 @@ fn emit_conv_normal(
         cmd.dpu().offset_pend_raw(0);
         cmd.dpu().dst_base_addr_raw(output_addr);
         cmd.dpu().dst_surf_stride_raw(ow * full_oh);
-        cmd.dpu().data_cube_width_raw(ow - 1);
-        cmd.dpu().data_cube_height_f3_raw(win_orows - 1);
+        cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+        cmd.dpu().data_cube_height_f3(|w| w.bits12_0(win_orows - 1));
         cmd.dpu().data_cube_notch_addr_raw(0);
-        cmd.dpu().data_cube_channel_raw(oc - 1);
+        cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
         cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(7).bit4(true));
-        cmd.dpu().wdma_size_1_f3_raw(((win_orows - 1) << 16) | (ow - 1));
+        cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(win_orows - 1).bits12_0(ow - 1));
         cmd.dpu().bs_cfg(|w| w.bs_bypass(false).bs_mul_bypass(false).bs_mul_src(true).bs_mul_algo(2));
         cmd.dpu().bs_alu_cfg_raw(0);
         cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
@@ -1671,9 +1720,9 @@ fn emit_conv_normal(
         cmd.dpu().f3_ext_cfg2_raw(0);
         cmd.dpu().f3_ext_cfg3(|w| w);
 
-        cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-        cmd.dpu_rdma().data_cube_height_raw(win_orows - 1);
-        cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+        cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+        cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(win_orows - 1));
+        cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
         cmd.dpu_rdma().src_base_addr_raw(0);
         cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use_ext(1));
         cmd.dpu_rdma().bs_base_addr_raw(bias_addr);
@@ -1713,15 +1762,10 @@ fn emit_conv_normal(
         } else {
             ic_wt_fp16 * kh * kw * 2
         };
-        let data_banks = task.input_banks.clamp(4, 6);
-        let wt_banks = 8u32.saturating_sub(data_banks).max(1);
-        let can_reuse_wt = wnum > 0 && wt_bytes <= wt_banks.saturating_sub(1) * 64 * 1024;
-        let cbuf_addr_base = data_banks << 26;
+        let data_banks = data_bank_count(task.input_banks)?;
+        let wt_banks = 8 - data_banks;
+        let can_reuse_wt = wnum > 0 && wt_bytes <= (wt_banks - 1) * 64 * 1024;
         let do_relu = conv.act == ActKind::Relu;
-        let pad_reg = ((task.pad_right & 0x3f) << 24)
-            | ((task.pad_bottom & 0x3f) << 16)
-            | ((task.pad_left & 0x3f) << 8)
-            | (task.pad_top & 0x3f);
 
         cmd.cna().conv_con1_raw(if dw { 0x0020_0121 } else { 0x0020_0120 });
         cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));
@@ -1734,21 +1778,20 @@ fn emit_conv_normal(
         });
         cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(data_banks).bits7_0(data_banks).reuse_flag(task.cbuf_input_row_start > 0));
         cmd.cna().weight_size0_raw(wt_bytes);
-        cmd.cna().weight_size1_raw(wt_atoms);
-        cmd.cna().weight_size2_raw((k_word << 16) | if dw { 0 } else { oc_pad - 1 });
-        cmd.cna().data_size1_raw(((surf_fp16 * stg_irows) << 16) | (ic_feat_fp16 - 1));
-        cmd.cna().data_size0_raw(((inw - 1) << 16) | (win_irows - 1));
-        cmd.cna().data_size2_raw((wbpk_fp16 << 16) | (ow - 1));
-        cmd.cna().data_size3_raw(ow * win_orows - 1);
+        cmd.cna().weight_size1(|w| w.weight_bytes_per_kernel(wt_atoms));
+        cmd.cna().weight_size2(|w| w.weight_width(kw - 1).weight_height(kh - 1).weight_kernels(if dw { 0 } else { oc_pad - 1 }));
+        cmd.cna().data_size1(|w| w.bits29_16(surf_fp16 * stg_irows).datain_channel(ic_feat_fp16 - 1));
+        cmd.cna().data_size0(|w| w.datain_width(inw - 1).datain_height(win_irows - 1));
+        cmd.cna().data_size2(|w| w.bits31_16(wbpk_fp16).dataout_width(ow - 1));
+        cmd.cna().data_size3(|w| w.dataout_atomics(ow * win_orows - 1));
         cmd.cna().cbuf_con0(|w| w.data_bank(7).weight_reuse(can_reuse_wt));
-        cmd.cna().cbuf_con1_raw((surf_fp16 << 16) | reuse_fp16);
-        cmd.cna().cbuf_wt_addr_raw(cbuf_addr_base
-                | if wnum > 0 {
+        cmd.cna().cbuf_con1(|w| w.data_entries(surf_fp16).cbuf_data_entries_rem(reuse_fp16));
+        cmd.cna().cbuf_wt_addr(|w| w.wt_start_bank(data_banks).bits13_0(if wnum > 0 {
                     task.cbuf_input_row_start * surf_fp16
                 } else {
                     0
-                });
-        cmd.cna().cbuf_con_ext_raw((inw << 16) | surf_fp16);
+                }));
+        cmd.cna().cbuf_con_ext(|w| w.bits29_16(inw).bits13_0(surf_fp16));
         cmd.cna().cvt_con0_raw(0x0000_000b);
         cmd.cna().cvt_scale_01_raw(0x0001_0001);
         cmd.cna().cvt_scale_23_raw(0x0001_0001);
@@ -1762,23 +1805,24 @@ fn emit_conv_normal(
             .fc_con0_raw(0)
             .fc_con1_raw(0)
             .fc_con2_raw(0);
-        cmd.cna().fc_data_size0_raw(((inw - 1) << 16) | (stg_irows - 1));
-        cmd.cna().fc_data_size1_raw(ic_feat_fp16 - 1);
-        cmd.cna().pad_con0_raw(pad_reg);
+        cmd.cna().fc_data_size0(|w| w.dma_width(inw - 1).dma_height(stg_irows - 1));
+        cmd.cna().fc_data_size1(|w| w.dma_channel(ic_feat_fp16 - 1));
+        cmd.cna().pad_con0(|w| w.pad_top(task.pad_top).pad_left(task.pad_left)
+                .pad_bottom(task.pad_bottom).pad_right(task.pad_right));
         cmd.cna().pad_con1_raw(0);
         cmd.cna().feature_data_addr_raw(feature_addr);
         cmd.cna().dma_con0(|w| w.weight_burst_len(15).data_burst_len(15));
-        cmd.cna().dma_con1_raw(inw * 4);
-        cmd.cna().dma_con2_raw(inw * full_inh);
-        cmd.cna().dma_surf_stride_ext_raw((inw * stg_irows + 3) & !3);
-        cmd.cna().dma_con_ext_raw(0);
+        cmd.cna().dma_con1(|w| w.line_stride(inw * 4));
+        cmd.cna().dma_con2(|w| w.surf_stride(inw * full_inh));
+        cmd.cna().dma_surf_stride_ext(|w| w.surf_atoms(staged_atoms));
+        cmd.cna().dma_con_ext(|w| w.bits29_0(0));
         let (dc, dr, da0, da1) = dcomp_for(can_reuse_wt);
-        cmd.cna().dcomp_ctrl_raw(dc);
-        cmd.cna().dcomp_regnum_raw(dr);
+        cmd.cna().dcomp_ctrl(|w| w.decomp_control(dc));
+        cmd.cna().dcomp_regnum(|w| w.dcomp_regnum(dr));
         cmd.cna().dcomp_addr_raw(weight_addr);
         cmd.cna().dcomp_amount0_raw(da0);
         cmd.cna().dcomp_amount1_raw(da1);
-        cmd.cna().feat_size_ext_raw(((inw - 1) << 16) | (full_inh - 1));
+        cmd.cna().feat_size_ext(|w| w.in_width_m1(inw - 1).in_height_m1(full_inh - 1));
 
         cmd
             .core()
@@ -1797,12 +1841,12 @@ fn emit_conv_normal(
         cmd.dpu().offset_pend_raw(0);
         cmd.dpu().dst_base_addr_raw(output_addr);
         cmd.dpu().dst_surf_stride_raw(ow * full_oh);
-        cmd.dpu().data_cube_width_raw(ow - 1);
-        cmd.dpu().data_cube_height_f3_raw(dpu_lines);
+        cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+        cmd.dpu().data_cube_height_f3(|w| w.bits12_0(dpu_lines));
         cmd.dpu().data_cube_notch_addr_raw(0);
-        cmd.dpu().data_cube_channel_raw(oc - 1);
+        cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
         cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(if dw { 3 } else { 7 }).bit4(true));
-        cmd.dpu().wdma_size_1_f3_raw((dpu_lines << 16) | (ow - 1));
+        cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(dpu_lines).bits12_0(ow - 1));
         cmd.dpu().bs_cfg(|w| w.bs_bypass(false).bs_mul_bypass(false).bs_mul_src(true).bs_mul_algo(2));
         cmd.dpu().bs_alu_cfg_raw(0);
         cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(!dw));
@@ -1811,7 +1855,7 @@ fn emit_conv_normal(
         let fp16_c1 = oc.div_ceil(8);
         cmd.dpu().bs_ow_cfg(|w| {
             if dw {
-                w.size_e_3(3).size_e_2((fp16_c1.saturating_sub(1)) % 4).size_e_1(3).size_e_0(3)
+                w.size_e_3(3).size_e_2((fp16_c1 - 1) % 4).size_e_1(3).size_e_0(3)
             } else {
                 w.size_e_3(1).size_e_2(if fp16_c1 % 2 == 1 { 0 } else { 1 }).size_e_1(1).size_e_0(1)
             }
@@ -1848,22 +1892,22 @@ fn emit_conv_normal(
         cmd.dpu().out_clip_max_raw(i32::MAX as u32);
         if let Some(spec) = lut_spec {
             let y_max = spec.y_max();
-            let (fmul, tot_sh) = quantize_ratio_f64(y_max / 32767.0, 40);
+            let (fmul, tot_sh) = quantize_ratio_f64(y_max / 32767.0, 40)?;
             let fp_sh = tot_sh.min(25);
             let int_sh = tot_sh - fp_sh;
             cmd.dpu().out_cvt_offset_raw(1);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
-            cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+            cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
         } else if conv.dynamic_weight.is_some()
             && (conv.weights_scale - 1.0).abs() > 1e-5
             && conv.weights_scale > 0.0
         {
-            let (fmul, tot_sh) = quantize_ratio_f64(conv.weights_scale as f64, 40);
+            let (fmul, tot_sh) = quantize_ratio_f64(conv.weights_scale as f64, 40)?;
             let fp_sh = tot_sh.min(14);
             let int_sh = tot_sh - fp_sh;
             cmd.dpu().out_cvt_offset_raw(0);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
-            cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+            cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
         } else {
             cmd.dpu().out_cvt_offset_raw(0);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(1));
@@ -1880,9 +1924,9 @@ fn emit_conv_normal(
         }
 
         let dw_bs_off = align_up(align_up(oc as usize, 32) * 4, 64) as u32;
-        cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-        cmd.dpu_rdma().data_cube_height_raw(dpu_lines);
-        cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+        cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+        cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(dpu_lines));
+        cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
         cmd.dpu_rdma().src_base_addr_raw(0);
         cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use_ext(1).brdma_data_use(if dw { 8 } else { 0 }));
         cmd.dpu_rdma().bs_base_addr_raw(bias_addr);
@@ -1962,19 +2006,19 @@ fn emit_conv_normal(
             cmd.cna().conv_con3(|w| w.bits5_3(4).bits2_0(4));
             cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(5).bits7_0(5));
             cmd.cna().weight_size0_raw(fc_wt_bytes);
-            cmd.cna().weight_size1_raw(fc_wt_entries);
-            cmd.cna().weight_size2_raw((0x0303 << 16) | (oc_pad - 1));
-            cmd.cna().data_size1_raw((fc_entries << 16) | 2);
-            cmd.cna().data_size0_raw(((inw - 1) << 16) | (win_irows - 1));
-            cmd.cna().data_size2_raw((fc_wt_entries << 16) | (ow - 1));
-            cmd.cna().data_size3_raw(fc_entries - 1);
+            cmd.cna().weight_size1(|w| w.weight_bytes_per_kernel(fc_wt_entries));
+            cmd.cna().weight_size2(|w| w.weight_width(3).weight_height(3).weight_kernels(oc_pad - 1));
+            cmd.cna().data_size1(|w| w.bits29_16(fc_entries).datain_channel(2));
+            cmd.cna().data_size0(|w| w.datain_width(inw - 1).datain_height(win_irows - 1));
+            cmd.cna().data_size2(|w| w.bits31_16(fc_wt_entries).dataout_width(ow - 1));
+            cmd.cna().data_size3(|w| w.dataout_atomics(fc_entries - 1));
             cmd.cna().cbuf_con0(|w| w.data_bank(7).weight_reuse(can_reuse_wt));
-            cmd.cna().cbuf_con1_raw((inw / 16) << 16);
+            cmd.cna().cbuf_con1(|w| w.data_entries(inw / 16));
             cmd.cna().cbuf_wt_addr(|w| w.wt_start_bank(5));
-            cmd.cna().cbuf_con_ext_raw((inw << 16) | inw);
+            cmd.cna().cbuf_con_ext(|w| w.bits29_16(inw).bits13_0(inw));
             if let Some((mean, std)) = conv.input_norm {
                 let (r1048, r104c, r1050, off, r1070) =
-                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp);
+                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp)?;
                 cmd.cna().cvt_con0_raw(r1048);
                 cmd.cna().cvt_scale_01_raw(r104c);
                 cmd.cna().cvt_scale_23_raw(r1050);
@@ -2002,23 +2046,23 @@ fn emit_conv_normal(
                     .fc_con1_raw(0)
                     .fc_con2_raw(0);
             }
-            cmd.cna().fc_data_size0_raw(((fc_units - 1) << 16) | (win_irows - 1));
-            cmd.cna().fc_data_size1_raw(2);
+            cmd.cna().fc_data_size0(|w| w.dma_width(fc_units - 1).dma_height(win_irows - 1));
+            cmd.cna().fc_data_size1(|w| w.dma_channel(2));
             cmd.cna().pad_con0_raw(0);
             cmd.cna().pad_con1_raw((if io.input_signed { io.input_zp } else { io.input_zp - 0x80 }) as u32);
             cmd.cna().feature_data_addr_raw(feature_addr);
             cmd.cna().dma_con0(|w| w.weight_burst_len(15).data_burst_len(15));
-            cmd.cna().dma_con1_raw(fc_units);
-            cmd.cna().dma_con2_raw(fc_surf_atoms);
-            cmd.cna().dma_surf_stride_ext_raw(fc_surf_atoms);
-            cmd.cna().dma_con_ext_raw(0);
+            cmd.cna().dma_con1(|w| w.line_stride(fc_units));
+            cmd.cna().dma_con2(|w| w.surf_stride(fc_surf_atoms));
+            cmd.cna().dma_surf_stride_ext(|w| w.surf_atoms(fc_surf_atoms));
+            cmd.cna().dma_con_ext(|w| w.bits29_0(0));
             let (dc, dr, da0, da1) = dcomp_for(can_reuse_wt);
-            cmd.cna().dcomp_ctrl_raw(dc);
-            cmd.cna().dcomp_regnum_raw(dr);
+            cmd.cna().dcomp_ctrl(|w| w.decomp_control(dc));
+            cmd.cna().dcomp_regnum(|w| w.dcomp_regnum(dr));
             cmd.cna().dcomp_addr_raw(weight_addr);
             cmd.cna().dcomp_amount0_raw(da0);
             cmd.cna().dcomp_amount1_raw(da1);
-            cmd.cna().feat_size_ext_raw((((inw / 16) - 1) << 16) | ((inw / 16) - 1));
+            cmd.cna().feat_size_ext(|w| w.in_width_m1((inw / 16) - 1).in_height_m1((inw / 16) - 1));
         } else if fc_3x3 {
             // Tight 3-channel RGB 3x3 stride-2 first-conv hardware mode on RV1126B F3.
             let oc_pad = align_up(oc as usize, 32) as u32;
@@ -2030,31 +2074,34 @@ fn emit_conv_normal(
             let fc_wbpk = 3 * 32; // 96 words per 32-ch OC kernel group
             let fc_wt_banks = if capped { 3u32 } else { 4u32 };
             let can_reuse_wt = wnum > 0 && fc_wt_bytes <= (fc_wt_banks - 1) * 64 * 1024;
-            let pv = (if io.input_signed { io.input_zp } else { io.input_zp - 0x80 } as u32) & 0xff;
+            // The quantized zero point belongs to the tensor dtype. RGB transport
+            // can flip the sign bit independently when normalization is enabled.
+            let zp = if io.input_dtype == crate::ir::graph::DType::UInt8 {
+                u8::try_from(io.input_zp).map_err(|_| anyhow::anyhow!("CNA RGB zero point {} outside u8", io.input_zp))?
+            } else {
+                i8::try_from(io.input_zp).map_err(|_| anyhow::anyhow!("CNA RGB zero point {} outside i8", io.input_zp))? as u8
+            };
+            let pv = u32::from(if io.input_signed { zp } else { zp ^ 0x80 });
             let pad_val_rgb = (pv << 16) | (pv << 8) | pv;
-            let pad_reg = ((task.pad_right & 0x3f) << 24)
-                | ((task.pad_bottom & 0x3f) << 16)
-                | ((task.pad_left & 0x3f) << 8)
-                | (task.pad_top & 0x3f);
 
             cmd.cna().conv_con1(|w| w.conv_mode(pac::cna::conv_con1::ConvMode::FirstConvRgbF3).argb_in(2).conv_en(true).cbuf_enh_en(true));
             cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));     // 0x0000_3fff
             cmd.cna().conv_con3(|w| w.bits5_3(2).bits2_0(2));
             cmd.cna().cbuf_bank_cfg(|w| { let b = if capped { 5 } else { 4 }; w.bits30_28(4).bits15_8(b).bits7_0(b) });
             cmd.cna().weight_size0_raw(fc_wt_bytes);
-            cmd.cna().weight_size1_raw(fc_wt_entries);
-            cmd.cna().weight_size2_raw((k_word << 16) | (oc_pad - 1));
-            cmd.cna().data_size1_raw(((fc_blocks * win_irows) << 16) | 0x0b);
-            cmd.cna().data_size0_raw(((inw - 1) << 16) | (win_irows - 1));
-            cmd.cna().data_size2_raw((fc_wbpk << 16) | (ow - 1));
-            cmd.cna().data_size3_raw(ow * win_orows - 1);
+            cmd.cna().weight_size1(|w| w.weight_bytes_per_kernel(fc_wt_entries));
+            cmd.cna().weight_size2(|w| w.weight_width(kw - 1).weight_height(kh - 1).weight_kernels(oc_pad - 1));
+            cmd.cna().data_size1(|w| w.bits29_16(fc_blocks * win_irows).datain_channel(0x0b));
+            cmd.cna().data_size0(|w| w.datain_width(inw - 1).datain_height(win_irows - 1));
+            cmd.cna().data_size2(|w| w.bits31_16(fc_wbpk).dataout_width(ow - 1));
+            cmd.cna().data_size3(|w| w.dataout_atomics(ow * win_orows - 1));
             cmd.cna().cbuf_con0(|w| w.data_bank(7).weight_reuse(can_reuse_wt));
-            cmd.cna().cbuf_con1_raw(fc_blocks << 16);
+            cmd.cna().cbuf_con1(|w| w.data_entries(fc_blocks));
             cmd.cna().cbuf_wt_addr(|w| w.wt_start_bank(if capped { 5 } else { 4 }));
-            cmd.cna().cbuf_con_ext_raw((inw << 16) | fc_blocks);
+            cmd.cna().cbuf_con_ext(|w| w.bits29_16(inw).bits13_0(fc_blocks));
             if let Some((mean, std)) = conv.input_norm {
                 let (r1048, r104c, r1050, off, r1070) =
-                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp);
+                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp)?;
                 cmd.cna().cvt_con0_raw(r1048);
                 cmd.cna().cvt_scale_01_raw(r104c);
                 cmd.cna().cvt_scale_23_raw(r1050);
@@ -2082,23 +2129,24 @@ fn emit_conv_normal(
                     .fc_con1_raw(0)
                     .fc_con2_raw(0);
             }
-            cmd.cna().fc_data_size0_raw(((fc_units - 1) << 16) | (win_irows - 1));
-            cmd.cna().fc_data_size1_raw(2);
-            cmd.cna().pad_con0_raw(pad_reg);
+            cmd.cna().fc_data_size0(|w| w.dma_width(fc_units - 1).dma_height(win_irows - 1));
+            cmd.cna().fc_data_size1(|w| w.dma_channel(2));
+            cmd.cna().pad_con0(|w| w.pad_top(task.pad_top).pad_left(task.pad_left)
+                .pad_bottom(task.pad_bottom).pad_right(task.pad_right));
             cmd.cna().pad_con1_raw(pad_val_rgb);
             cmd.cna().feature_data_addr_raw(feature_addr);
             cmd.cna().dma_con0(|w| w.weight_burst_len(15).data_burst_len(15));
-            cmd.cna().dma_con1_raw(fc_units);
-            cmd.cna().dma_con2_raw(fc_surf_atoms);
-            cmd.cna().dma_surf_stride_ext_raw(fc_surf_atoms);
-            cmd.cna().dma_con_ext_raw(0);
+            cmd.cna().dma_con1(|w| w.line_stride(fc_units));
+            cmd.cna().dma_con2(|w| w.surf_stride(fc_surf_atoms));
+            cmd.cna().dma_surf_stride_ext(|w| w.surf_atoms(fc_surf_atoms));
+            cmd.cna().dma_con_ext(|w| w.bits29_0(0));
             let (dc, dr, da0, da1) = dcomp_for(can_reuse_wt);
-            cmd.cna().dcomp_ctrl_raw(dc);
-            cmd.cna().dcomp_regnum_raw(dr);
+            cmd.cna().dcomp_ctrl(|w| w.decomp_control(dc));
+            cmd.cna().dcomp_regnum(|w| w.dcomp_regnum(dr));
             cmd.cna().dcomp_addr_raw(weight_addr);
             cmd.cna().dcomp_amount0_raw(da0);
             cmd.cna().dcomp_amount1_raw(da1);
-            cmd.cna().feat_size_ext_raw(((inw / 16) << 16) | ((inw / 16) - 1));
+            cmd.cna().feat_size_ext(|w| w.in_width_m1(inw / 16).in_height_m1((inw / 16) - 1));
         } else {
             let oc_pad = align_up(oc as usize, 2) as u32;
             let wt_bytes = if dw { ic * kh * kw * 2 } else { ic * oc_pad * kh * kw };
@@ -2106,17 +2154,22 @@ fn emit_conv_normal(
                 if let Some(wi) = conv.wrb_in {
                     (wi.bank_num, wi.wt_start_bank, wi.start_bank * 1024, true)
                 } else if let Some(wo) = conv.wrb_out {
-                    (task.input_banks.clamp(4, 6), wo.wt_start_bank, 0, false)
+                    // A WRB producer reserves output banks separately. Its
+                    // input strip can occupy fewer than four banks.
+                    anyhow::ensure!((1..=6).contains(&task.input_banks),
+                        "invalid WRB input bank count {}", task.input_banks);
+                    (task.input_banks, wo.wt_start_bank, 0, false)
                 } else {
-                    let db = task.input_banks.clamp(4, 6);
+                    let db = data_bank_count(task.input_banks)?;
                     (db, db, 0, false)
                 };
-            let wt_banks = 8u32.saturating_sub(wt_start_bank).max(1);
+            anyhow::ensure!(wt_start_bank <= 6, "CNA weight start bank {wt_start_bank} leaves fewer than two banks");
+            let wt_banks = 8 - wt_start_bank;
             // Weight reuse across tiled tasks (0x1038[31]) is only safe when the full weight
             // tensor fits inside (wt_banks - 1) CBUF weight banks without ring-buffer wrap-around
             // (silicon verified: wt_bytes == 4*64KB with wt_banks=4 overwrites the first 64KB).
             let can_reuse_wt =
-                wnum > 0 && wt_bytes <= wt_banks.saturating_sub(1) * 64 * 1024;
+                wnum > 0 && wt_bytes <= (wt_banks - 1) * 64 * 1024;
             let wt_addr_entry = if use_data_reuse {
                 in_start_entry
             } else if wnum > 0 {
@@ -2149,12 +2202,12 @@ fn emit_conv_normal(
                         .reuse_flag(task.cbuf_input_row_start > 0)
                 })
                 .weight_size0_raw(wt_bytes)
-                .weight_size1_raw(ic * kh * kw)
-                .weight_size2_raw((k_word << 16) | if dw { 1 } else { oc_pad - 1 })
+                .weight_size1(|w| w.weight_bytes_per_kernel(ic * kh * kw))
+                .weight_size2(|w| w.weight_width(kw - 1).weight_height(kh - 1).weight_kernels(if dw { 1 } else { oc_pad - 1 }))
                 .data_size1(|w| w.bits29_16(surf * stg_irows).datain_channel(ic - 1))
                 .data_size0(|w| w.datain_width(inw - 1).datain_height(win_irows - 1))
                 .data_size2(|w| w.bits31_16(wbpk).dataout_width(ow - 1))
-                .data_size3_raw(ow * win_orows - 1)
+                .data_size3(|w| w.dataout_atomics(ow * win_orows - 1))
                 .cbuf_con0(|w| {
                     w.data_bank(7)
                         .data_reuse(use_data_reuse)
@@ -2168,7 +2221,7 @@ fn emit_conv_normal(
                 .cbuf_con_ext(|w| w.bits29_16(inw).bits13_0(surf));
             if let Some((mean, std)) = conv.input_norm {
                 let (r1048, r104c, r1050, off, r1070) =
-                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp);
+                    encode_cna_cvt(mean, std, io.input_scale, io.input_zp)?;
                 cmd.cna().cvt_con0_raw(r1048);
                 cmd.cna().cvt_scale_01_raw(r104c);
                 cmd.cna().cvt_scale_23_raw(r1050);
@@ -2208,12 +2261,12 @@ fn emit_conv_normal(
                 .pad_con1_raw((if io.input_signed { io.input_zp } else { io.input_zp - 0x80 }) as u32)
                 .feature_data_addr_raw(feature_addr)
                 .dma_con0(|w| w.weight_burst_len(15).data_burst_len(15))
-                .dma_con1_raw(inw * 4)
-                .dma_con2_raw(inw * full_inh)
-                .dma_surf_stride_ext_raw((inw * stg_irows + 3) & !3)
-                .dma_con_ext_raw(0)
-                .dcomp_ctrl_raw(dcomp_for(can_reuse_wt).0)
-                .dcomp_regnum_raw(dcomp_for(can_reuse_wt).1)
+                .dma_con1(|w| w.line_stride(inw * 4))
+                .dma_con2(|w| w.surf_stride(inw * full_inh))
+                .dma_surf_stride_ext(|w| w.surf_atoms(staged_atoms))
+                .dma_con_ext(|w| w.bits29_0(0))
+                .dcomp_ctrl(|w| w.decomp_control(dcomp_for(can_reuse_wt).0))
+                .dcomp_regnum(|w| w.dcomp_regnum(dcomp_for(can_reuse_wt).1))
                 .dcomp_addr_raw(weight_addr)
                 .dcomp_amount0_raw(dcomp_for(can_reuse_wt).2)
                 .dcomp_amount1_raw(dcomp_for(can_reuse_wt).3)
@@ -2260,12 +2313,12 @@ fn emit_conv_normal(
         cmd.dpu().offset_pend_raw(0);
         cmd.dpu().dst_base_addr_raw(output_addr);
         cmd.dpu().dst_surf_stride_raw(ow * full_oh);
-        cmd.dpu().data_cube_width_raw(ow - 1);
-        cmd.dpu().data_cube_height_f3_raw(dpu_lines);
+        cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
+        cmd.dpu().data_cube_height_f3(|w| w.bits12_0(dpu_lines));
         cmd.dpu().data_cube_notch_addr_raw(0);
-        cmd.dpu().data_cube_channel_raw(oc - 1);
+        cmd.dpu().data_cube_channel(|w| w.channel(oc - 1));
         cmd.dpu().wdma_size_0(|w| w.size_c_wdma(oc - 1).wdma_burst_len(if dw { 3 } else { 7 }).bit4(true));
-        cmd.dpu().wdma_size_1_f3_raw((dpu_lines << 16) | (ow - 1));
+        cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(dpu_lines).bits12_0(ow - 1));
         cmd.dpu().bs_cfg(|w| { w.bs_bypass(false).bs_mul_bypass(false).bs_mul_src(true).bs_mul_algo(2); if !dw { w.bs_alu_bypass(false).bs_alu_src(false).bs_alu_algo(2); } w });
         cmd.dpu().bs_alu_cfg_raw(0);
         cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(false).bs_mul_prelu(!dw));
@@ -2305,10 +2358,10 @@ fn emit_conv_normal(
         if let Some((_, b_scale, b_zp)) = ew_add {
             let ew_ratio =
                 (b_scale as f64) / ((io.input_scale as f64) * (conv.weights_scale as f64));
-            let (ew_mul, ew_sh) = quantize_ratio_f64(ew_ratio, 31);
+            let (ew_mul, ew_sh) = quantize_ratio_f64(ew_ratio, 31)?;
             cmd.dpu().ew_cfg(|w| w.ew_bypass(false).ew_op_cvt_bypass(false).ew_alu_cvt_bypass(true).ew_alu_algo(2).ew_relu_bypass(false).ew_cvt_type(true));
-            cmd.dpu().ew_cvt_offset_value_raw(((-b_zp) as u32) & 0xffff);
-            cmd.dpu().ew_cvt_scale_value_raw(((ew_sh as u32) << 16) | (ew_mul & 0xffff));
+            cmd.dpu().ew_cvt_offset_value_raw(u32::from(i16::try_from(-i64::from(b_zp))? as u16));
+            cmd.dpu().ew_cvt_scale_value(|w| w.bits21_16(ew_sh as u32).bits15_0(ew_mul));
         } else {
             cmd.dpu().ew_cfg(|w| w.ew_bypass(!do_silu).ew_lut_bypass(!do_silu));
             cmd.dpu().ew_cvt_offset_value_raw(0);
@@ -2325,20 +2378,20 @@ fn emit_conv_normal(
         if do_silu && out_fp16 {
             let y_max = lut_spec.unwrap().y_max();
             let s_out = 32767.0f64 / y_max;
-            let (fmul, tot_sh) = quantize_ratio_f64(1.0 / s_out, 40);
+            let (fmul, tot_sh) = quantize_ratio_f64(1.0 / s_out, 40)?;
             let fp_sh = tot_sh.min(14);
             let int_sh = tot_sh - fp_sh;
             cmd.dpu().out_cvt_offset_raw(0);
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
-            cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+            cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
         } else if do_silu {
             let y_max = lut_spec.unwrap().y_max();
             let s_out = 32767.0f64 / y_max;
             let out_ratio = 1.0 / (s_out * (io.output_scale as f64));
-            let (omul, osh) = quantize_ratio_f64(out_ratio, 31);
+            let (omul, osh) = quantize_ratio_f64(out_ratio, 31)?;
             cmd.dpu().out_cvt_offset_raw(out_offset as u32);
-            cmd.dpu().out_cvt_scale_raw(omul);
-            cmd.dpu().out_cvt_shift_raw(osh as u32);
+            cmd.dpu().out_cvt_scale(|w| w.bits15_0(omul));
+            cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(osh as u32));
         } else if out_fp16 {
             let fp_ratio = if io.output_dtype == crate::ir::graph::DType::Fp16 {
                 (io.input_scale as f64) * (conv.weights_scale as f64)
@@ -2350,16 +2403,16 @@ fn emit_conv_normal(
                     (io.input_scale as f64) * (conv.weights_scale as f64)
                 }
             };
-            let (fmul, tot_sh) = quantize_ratio_f64(fp_ratio, 40);
+            let (fmul, tot_sh) = quantize_ratio_f64(fp_ratio, 40)?;
             let fp_sh = tot_sh.min(25);
             let int_sh = tot_sh - fp_sh;
             cmd.dpu().out_cvt_offset_raw(1); // F3 I8->FP16 requires 1 so exact zero converts to 0.0 instead of +Inf/NaN
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
-            cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
+            cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
         } else {
             cmd.dpu().out_cvt_offset_raw(out_offset as u32);
             cmd.dpu().out_cvt_scale(|w| w.bit16(ew_add.is_some()).bits15_0(cvt_scale));
-            cmd.dpu().out_cvt_shift_raw(shift - 1);
+            cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(shift - 1));
         }
 
         cmd.dpu().ew_op_value_0_raw(ow * ((if dw { 4 } else { 2 }) * full_oh - win_orows));
@@ -2372,9 +2425,9 @@ fn emit_conv_normal(
             emit_dpu_lut_f2(spec, &mut cmd);
         }
 
-        cmd.dpu_rdma().data_cube_width_raw(ow - 1);
-        cmd.dpu_rdma().data_cube_height_raw(dpu_lines);
-        cmd.dpu_rdma().data_cube_channel_raw(oc - 1);
+        cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
+        cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(dpu_lines));
+        cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
         cmd.dpu_rdma().src_base_addr_raw(0);
         cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(8).brdma_data_use_ext(if dw { 5 } else { 7 }));
         cmd.dpu_rdma().bs_base_addr_raw(bias_addr);
@@ -2431,6 +2484,8 @@ fn emit_conv_normal(
             .dpu_en(true)
             .dpu_rdma_en(true)
     });
+    cmd.finish()?;
+    Ok(())
 }
 
 pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyhow::Result<()> {
@@ -2514,7 +2569,9 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
         | ScheduledOpKind::SpatialCrop2D(_)
         | ScheduledOpKind::SpatialScatter2D(_)
         | ScheduledOpKind::Resize => {
-            if (is_8bit(in_dt) && is_8bit(out_dt)) || (in_dt == DType::Fp16 && out_dt == DType::Fp16) {
+            if (is_8bit(in_dt) && is_8bit(out_dt))
+                || (in_dt == DType::Fp16 && out_dt == DType::Fp16)
+            {
                 Ok(())
             } else {
                 anyhow::bail!(
@@ -2534,13 +2591,13 @@ pub fn emit_regcmd_f3(
     task: &SplitTask,
     addrs: &RegCmdAddrs,
     ctx: &EmitCtx<'_>,
-) -> Vec<u64> {
-    if let Err(e) = validate_op_dtypes_f3(io, kind) {
-        unimplemented!("{e}");
-    }
+) -> anyhow::Result<Vec<u64>> {
+    validate_op_dtypes_f3(io, kind)?;
     let mut regs = Vec::with_capacity(140);
     if ctx.sync_before {
-        RegCmdBuf::new(&mut regs).pc_sync();
+        let mut cmd = RegCmdBuf::new(&mut regs);
+        cmd.pc_sync();
+        cmd.finish()?;
     }
     match kind {
         ScheduledOpKind::LutInit { lut_id, sync_prev } => {
@@ -2569,8 +2626,8 @@ pub fn emit_regcmd_f3(
         ScheduledOpKind::SpatialScatter2D(sc) => emit_spatial_scatter_2d(io, sc, task, addrs, &mut regs),
         ScheduledOpKind::Resize => emit_resize(io, task, addrs, &mut regs),
         ScheduledOpKind::Conv(conv) => emit_conv_normal(io, conv, task, addrs, ctx, &mut regs),
-    }
-    regs
+    }?;
+    Ok(regs)
 }
 
 #[cfg(test)]
@@ -2583,7 +2640,7 @@ mod tests {
         // and rounding bit (bit 8) = 1 -> value is ~1.0 - 2^-15, which rounds up to 1.0.
         let bits: u32 = (126u32 << 23) | (0x3fff << 9) | (1 << 8);
         let scale = f32::from_bits(bits);
-        let (cvt_scale, shift) = quantize_conv_scale(scale);
+        let (cvt_scale, shift) = quantize_conv_scale(scale).unwrap();
         let approx = (cvt_scale as f64) / ((1u64 << (shift - 1)) as f64);
         assert!(
             (approx - (scale as f64)).abs() / (scale as f64) < 1e-3,
@@ -2682,6 +2739,17 @@ mod tests {
     }
 
     #[test]
+    fn reject_values_before_narrowing() {
+        for mean in [-0.1, 255.1, f32::NAN] {
+            assert!(encode_cna_cvt([mean; 3], [1.0; 3], 1.0, 0).is_err());
+        }
+        assert!(quantize_ratio_f64(32768.0, 31).is_err());
+        assert!(quantize_ratio_f64(f64::NAN, 31).is_err());
+        assert!(data_bank_count(7).is_err());
+        assert!(ppu_plane_bytes(65536, 65536).is_err());
+    }
+
+    #[test]
     fn encode_cna_cvt_hardware_encoding() {
         // PP-OCRv6 det: ImageNet BGR mean/std
         let (r1048, r104c, r1050, off, r1070) = encode_cna_cvt(
@@ -2689,7 +2757,7 @@ mod tests {
             [58.395, 57.12, 57.375],
             0.018658448,
             -14,
-        );
+        ).unwrap();
         assert_eq!(r1048, 0x000f_3cf0);
         assert_eq!(r104c, 0x781a_757b);
         assert_eq!(r1050, 0x0001_7791);
@@ -2702,7 +2770,7 @@ mod tests {
             [127.5, 127.5, 127.5],
             2.0 / 255.0,
             0,
-        );
+        ).unwrap();
         assert_eq!(r1048, 0x000e_38e0);
         assert_eq!(r104c, 0x4000_4000);
         assert_eq!(r1050, 0x0001_4000);
@@ -2721,14 +2789,8 @@ mod tests {
         h
     }
 
-    #[test]
-    fn regcmd_pac_coverage_and_bit_exact_golden() {
-        use crate::ir::engine::SurfaceLayout;
-        use crate::ir::graph::{ActKind, DType};
-        use crate::ir::schedule::{
-            ConvDesc, PoolDesc, SpatialCrop2DDesc, SpatialScatter2DDesc, WrbInSpec, WrbOutSpec,
-        };
-
+    fn emission_fixture() -> (RegCmdAddrs, EmitCtx<'static>, SplitTask, TensorIoMeta) {
+        use crate::ir::{engine::SurfaceLayout, graph::DType};
         let addrs = RegCmdAddrs {
             input_addr: 0x0010_0000,
             input_b_addr: 0x0020_0000,
@@ -2777,6 +2839,43 @@ mod tests {
             output_zp: -5,
         };
 
+        (addrs, ctx, base_task, i8_io)
+    }
+
+    #[test]
+    fn original_operands_reach_the_register_writer() {
+        let (addrs, ctx, mut task, io) = emission_fixture();
+        let pool = ScheduledOpKind::MaxPool(PoolDesc {
+            kw: 9, kh: 1, stride_y: 1, stride_x: 1, pad_top: 0, pad_bottom: 0,
+            pad_left: 0, pad_right: 0, pad_val: -128,
+        });
+        let err = emit_regcmd_f3(&io, &pool, &task, &addrs, &ctx).unwrap_err();
+        let field = err.downcast_ref::<rknpu_pac::FieldError>().unwrap();
+        assert_eq!((field.field, field.value), ("PPU.POOLING_KERNEL_CFG.kw_m1", 8));
+
+        task.pad_right = 64;
+        let conv = ScheduledOpKind::Conv(ConvDesc {
+            is_deconv: false, depthwise: false, pads: [0; 4], act: ActKind::None,
+            weights_width: 3, weights_height: 3, stride_y: 1, stride_x: 1,
+            weights_scale: 0.02, bn_offset: 0, lut_id: None, ew_add: None,
+            in_ch_offset: 0, in_byte_offset: 0, dynamic_weight: None,
+            wrb_out: None, wrb_in: None, input_norm: None,
+        });
+        let err = emit_regcmd_f3(&io, &conv, &task, &addrs, &ctx).unwrap_err();
+        let field = err.downcast_ref::<rknpu_pac::FieldError>().unwrap();
+        assert_eq!((field.field, field.value), ("CNA.PAD_CON0.pad_right", 64));
+    }
+
+    #[test]
+    fn regcmd_pac_coverage_and_bit_exact_golden() {
+        use crate::ir::engine::SurfaceLayout;
+        use crate::ir::graph::{ActKind, DType};
+        use crate::ir::schedule::{
+            ConvDesc, PoolDesc, SpatialCrop2DDesc, SpatialScatter2DDesc, WrbInSpec, WrbOutSpec,
+        };
+
+        let (addrs, ctx, base_task, i8_io) = emission_fixture();
+
         // 1. MaxPool 3x3 s2 pad=1
         let mut pool_io = i8_io;
         pool_io.output_width = 16;
@@ -2794,7 +2893,7 @@ mod tests {
             &pool_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
 
         // 2. SpatialCrop2D & SpatialScatter2D
         let crop_task = SplitTask { input_banks: 0, ..base_task.clone() };
@@ -2804,7 +2903,7 @@ mod tests {
             &crop_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
         let w_scatter = emit_regcmd_f3(
             &i8_io,
             &ScheduledOpKind::SpatialScatter2D(SpatialScatter2DDesc {
@@ -2813,7 +2912,7 @@ mod tests {
             &crop_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
 
         // 3. INT8 Conv with NBUF_WRB output
         let w_conv_wrb = emit_regcmd_f3(
@@ -2829,7 +2928,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
 
         // 4. INT8 DWConv with NBUF_WRB input
         let w_dw_wrb = emit_regcmd_f3(
@@ -2846,7 +2945,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
 
         // 5. FP16 Conv
         let mut fp16_io = i8_io;
@@ -2866,7 +2965,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
 
         // Verify 100% SVD disassembler coverage (zero UNKNOWN words!)
         for (name, words) in [
@@ -2921,7 +3020,7 @@ mod tests {
             &base_task,
             &addrs,
             &lut_ctx,
-        );
+        ).unwrap();
         let mut f2i_io = i8_io;
         f2i_io.input_dtype = DType::Fp16;
         f2i_io.input_layout = SurfaceLayout::Nc1hwc2 { c2: 8 };
@@ -2931,20 +3030,20 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
         let mut i2f_io = i8_io;
         i2f_io.output_dtype = DType::Fp16;
         i2f_io.output_layout = SurfaceLayout::Nc1hwc2 { c2: 8 };
-        let w_i2f = emit_regcmd_f3(&i2f_io, &ScheduledOpKind::I8ToFp16, &base_task, &addrs, &ctx);
+        let w_i2f = emit_regcmd_f3(&i2f_io, &ScheduledOpKind::I8ToFp16, &base_task, &addrs, &ctx).unwrap();
 
         let make_ew = |op| EwDesc {
             op, input_b_index: 2, b_scale: 0.03, b_zp: -4,
             broadcast: EwBroadcast::PerPixel, a_ch_offset: 0, b_ch_offset: 0,
             input_b_is_const: false, aliased: false,
         };
-        let w_ew_fp16 = emit_regcmd_f3(&fp16_io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add)), &base_task, &addrs, &ctx);
-        let w_add = emit_regcmd_f3(&i8_io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add)), &base_task, &addrs, &ctx);
-        let w_mul = emit_regcmd_f3(&i8_io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Mul)), &base_task, &addrs, &ctx);
+        let w_ew_fp16 = emit_regcmd_f3(&fp16_io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add)), &base_task, &addrs, &ctx).unwrap();
+        let w_add = emit_regcmd_f3(&i8_io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Add)), &base_task, &addrs, &ctx).unwrap();
+        let w_mul = emit_regcmd_f3(&i8_io, &ScheduledOpKind::Elementwise(make_ew(EwOpKind::Mul)), &base_task, &addrs, &ctx).unwrap();
 
         let w_concat = emit_regcmd_f3(
             &i8_io,
@@ -2959,7 +3058,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
         let w_sconcat = emit_regcmd_f3(
             &i8_io,
             &ScheduledOpKind::SpatialConcat(SpatialConcatDesc {
@@ -2972,7 +3071,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
         let w_sslice = emit_regcmd_f3(
             &i8_io,
             &ScheduledOpKind::SpatialSlice(SpatialSliceDesc {
@@ -2981,7 +3080,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
         let w_atrans = emit_regcmd_f3(
             &i8_io,
             &ScheduledOpKind::AtomTranspose(AtomTransposeDesc {
@@ -2996,11 +3095,11 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
         let mut rsz_io = i8_io;
         rsz_io.output_width = 64;
         rsz_io.output_height = 32;
-        let w_resize = emit_regcmd_f3(&rsz_io, &ScheduledOpKind::Resize, &base_task, &addrs, &ctx);
+        let w_resize = emit_regcmd_f3(&rsz_io, &ScheduledOpKind::Resize, &base_task, &addrs, &ctx).unwrap();
 
         // Conv+Add+LUT (INT8)
         let w_conv_add_lut = emit_regcmd_f3(
@@ -3016,7 +3115,7 @@ mod tests {
             &base_task,
             &addrs,
             &lut_ctx,
-        );
+        ).unwrap();
 
         // FC_3X3_RGB with input_norm
         let mut rgb_io = i8_io;
@@ -3040,7 +3139,7 @@ mod tests {
             &base_task,
             &addrs,
             &ctx,
-        );
+        ).unwrap();
 
         for (name, words) in [
             ("lut_init", &w_lut_init),

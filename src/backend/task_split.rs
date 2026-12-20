@@ -2,13 +2,14 @@
 //! RV1126B (RKNPU F3) CBUF banking and row-window task splitter.
 
 use crate::backend::coefs::align_up;
+use crate::transformation::analysis::cbuf::{cna_entries_per_slice, ring_fits};
+use crate::transformation::analysis::cna::{is_fc_3x3_rgb, is_fc_4x4_rgb};
 use crate::ir::schedule::{
-    is_fc_3x3_rgb, is_fc_4x4_rgb, ConvDesc, ScheduledOpKind, TensorIoMeta,
+    ConvDesc, ScheduledOpKind, TensorIoMeta,
 };
 use crate::target::{SocKind, TargetSpec};
 
-pub const FEATURE_ATOMIC_SIZE: u32 = 16;
-pub const CBUF_ENTRY_SIZE: u32 = 128;
+pub use crate::transformation::analysis::cbuf::{entries_per_slice, CBUF_ENTRY_SIZE, FEATURE_ATOMIC_SIZE};
 
 #[derive(Debug, Clone, Default)]
 pub struct SplitTask {
@@ -28,19 +29,6 @@ pub struct SplitTask {
     pub pad_bottom: u32,
     pub pad_left: u32,
     pub pad_right: u32,
-}
-
-pub fn entries_per_slice(in_w: u32, in_c: u32) -> u32 {
-    let atomics_per_entry = CBUF_ENTRY_SIZE / FEATURE_ATOMIC_SIZE;
-    let total_c_atomics = in_c.div_ceil(FEATURE_ATOMIC_SIZE);
-    let last_c_atomics = total_c_atomics % atomics_per_entry;
-    let int_c_entries = (total_c_atomics / atomics_per_entry) * in_w;
-    let frac_c_entries = if last_c_atomics == 3 {
-        in_w
-    } else {
-        (last_c_atomics * in_w).div_ceil(atomics_per_entry)
-    };
-    int_c_entries + frac_c_entries
 }
 
 fn calc_explicit_padding(conv: &ConvDesc) -> (u32, u32, u32, u32) {
@@ -65,6 +53,13 @@ pub(crate) fn split_with_data_banks(
     target: &TargetSpec,
     requested: Option<u32>,
 ) -> Vec<SplitTask> {
+    if let ScheduledOpKind::Conv(c) = kind {
+        if [io.input_width, io.input_height, io.input_channels, io.output_width, io.output_height,
+            io.output_channels, c.stride_x, c.stride_y, c.weights_width, c.weights_height].contains(&0)
+            || io.output_channels > 8192 {
+            return Vec::new();
+        }
+    }
     let conv = match kind {
         ScheduledOpKind::Concat(c) => {
             let is_fp16 = io.output_dtype == crate::ir::graph::DType::Fp16;
@@ -241,9 +236,10 @@ pub(crate) fn split_with_data_banks(
         ScheduledOpKind::MaxPool(pool) => {
             let full_iw = io.input_width;
             let full_ow = io.output_width;
-            let kw = if pool.kw > 0 { pool.kw } else { 5 };
-            let kh = if pool.kh > 0 { pool.kh } else { 5 };
-            let sx = if pool.stride_x > 0 { pool.stride_x } else { 1 };
+            let (kw, kh, sx) = (pool.kw, pool.kh, pool.stride_x);
+            if [full_iw, kh, kw, pool.stride_y, sx].contains(&0) {
+                return Vec::new();
+            }
             // RV1126B (F3) PPU performs horizontal pooling first and buffers (kh - 1) rows of
             // horizontally-reduced output atoms in a 64-entry on-chip line buffer:
             //   ow * (kh - 1) <= 64  =>  kh=2: max_ow=64, kh=3: max_ow=32, kh=5: max_ow=16.
@@ -255,10 +251,12 @@ pub(crate) fn split_with_data_banks(
                 let ow = max_ow.min(full_ow - x0);
                 let pad_l = if x0 == 0 { pool.pad_left } else { 0 };
                 let pad_r = if x0 + ow >= full_ow { pool.pad_right } else { 0 };
-                let raw_x0 = (x0 * sx) as i32 - pool.pad_left as i32;
-                let in_x0 = raw_x0.max(0) as u32;
-                let raw_x1 = ((x0 + ow - 1) * sx + kw) as i32 - pool.pad_left as i32;
-                let in_x1 = full_iw.min(raw_x1.max(1) as u32);
+                let raw_x0 = (u64::from(x0) * u64::from(sx)).saturating_sub(u64::from(pool.pad_left));
+                let in_x0 = raw_x0.min(u64::from(full_iw)) as u32;
+                let raw_x1 = (u64::from(x0 + ow - 1) * u64::from(sx) + u64::from(kw))
+                    .saturating_sub(u64::from(pool.pad_left));
+                let in_x1 = raw_x1.clamp(1, u64::from(full_iw)) as u32;
+                if in_x1 <= in_x0 { return Vec::new(); }
                 let iw = in_x1 - in_x0;
                 tasks.push(SplitTask {
                     num: tasks.len() as u32,
@@ -342,7 +340,7 @@ pub(crate) fn split_with_data_banks(
         io.input_channels
     };
     let eps = if is_f3 {
-        crate::backend::regcmd::cna_entries_per_slice(io.input_width, eff_ic)
+        cna_entries_per_slice(io.input_width, eff_ic)
     } else {
         entries_per_slice(io.input_width, eff_ic)
     };
@@ -350,20 +348,14 @@ pub(crate) fn split_with_data_banks(
     let oc_pad = align_up(io.output_channels as usize, if is_fp16_conv { 16 } else { 32 }) as u32;
     let kh = conv.weights_height;
     let kw = conv.weights_width;
-    let wt_bytes = if conv.depthwise {
-        kw * kh * (align_up(io.input_channels as usize, 16) as u32) * 2
-    } else if is_fp16_conv {
-        kw * kh * ic_pad * oc_pad * 2
-    } else {
-        kw * kh * ic_pad * oc_pad
+    let Some(kernel_bytes) = kw.checked_mul(kh).and_then(|v| v.checked_mul(ic_pad)) else {
+        return Vec::new();
     };
-    let grp_bytes = if conv.depthwise {
-        wt_bytes
-    } else if is_fp16_conv {
-        kw * kh * ic_pad * 16 * 2
-    } else {
-        kw * kh * ic_pad * 32
+    let Some(wt_bytes) = kernel_bytes.checked_mul(if conv.depthwise { 2 }
+        else if is_fp16_conv { oc_pad * 2 } else { oc_pad }) else {
+        return Vec::new();
     };
+    let grp_bytes = if conv.depthwise { u64::from(wt_bytes) } else { u64::from(kernel_bytes) * 32 };
     let wt_entries = wt_bytes.div_ceil(CBUF_ENTRY_SIZE);
     let (avail_in_banks, avail_wt_banks) = if target.soc == SocKind::Rv1126b {
         // Choose data_banks in 4..=6 (wt_banks = 8 - data_banks >= 2; RV1126B F3 CNA weight
@@ -382,27 +374,22 @@ pub(crate) fn split_with_data_banks(
             //   yolo_world and 40 KB in MobileSAM hang with raw_status=0x20000000 when wb=2).
             // - With `wb >= 3`, `grp_bytes <= (wb - 1) * 64 KB` (max 192 KB at wb=4).
             let usable_wb_bytes = wb.saturating_sub(1) * 64 * 1024;
-            let req_wb_bytes = if !conv.depthwise && wb == 2 {
-                grp_bytes * 2
-            } else {
-                grp_bytes
-            };
             // Only restrict `d > 4` to full-weight-fit layers when `d = 4` can actually hold a
             // single input row (`eps <= 4 * cbuf_entries_per_bank`); otherwise (e.g. FP16 `fc2`
             // with `ic=3072, W=50, eps=4800`), we MUST expand `data_banks` to 5 or 6 so CNA does
             // not overflow into weight banks and silently corrupt the output.
-            if req_wb_bytes > usable_wb_bytes
+            if !ring_fits(grp_bytes, conv.depthwise, wb)
                 || (d > 4 && eps <= 4 * cbuf_entries_per_bank && wt_bytes > usable_wb_bytes)
             {
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;
-            if eps > total_e {
+            if u64::from(eps) * u64::from(kh.min(io.input_height)) > u64::from(total_e) {
                 continue;
             }
             let usable_e = total_e;
             let rows_per_tile = (usable_e / eps.max(1)).max(1);
-            let n_tiles = if eps * io.input_height <= total_e {
+            let n_tiles = if u64::from(eps) * u64::from(io.input_height) <= u64::from(total_e) {
                 1u64
             } else {
                 io.input_height.div_ceil(rows_per_tile) as u64
@@ -421,7 +408,7 @@ pub(crate) fn split_with_data_banks(
                 best_d = d;
             }
         }
-        if requested.is_some() && best_cost == u64::MAX {
+        if best_cost == u64::MAX {
             return Vec::new();
         }
         (best_d, cbuf_banks - best_d)
@@ -485,6 +472,7 @@ pub(crate) fn split_with_data_banks(
             let win_orows = out_end - out_start;
             let hi = (out_end - 1) * 2 + 2;
             let in_hi = (in_h - 1).min(hi.saturating_sub(pad_top));
+            if in_hi < in_lo { return Vec::new(); }
             let win_irows = in_hi - in_lo + 1;
             let last = out_end >= full_oh;
 
@@ -517,23 +505,13 @@ pub(crate) fn split_with_data_banks(
         10
     };
     let usable_entries = if target.soc == SocKind::Rv1126b {
-        // When tiling on RV1126B F3, reserve 1 data bank for CBUF ring-buffer wrap-around
-        // headroom; if the whole tensor fits in total_data_banks, run as a single task.
+        // Weight-ring headroom has already been accounted for during selection.
         total_data_banks * cbuf_entries_per_bank
     } else {
         5 * cbuf_entries_per_bank
     };
-    let over_budget = eps * io.input_height > usable_entries;
-    let is_mbnet_fc = io.input_channels <= 4
-        && !conv.depthwise
-        && conv.weights_width == 3
-        && conv.weights_height == 3
-        && conv.stride_x == 2
-        && conv.stride_y == 2
-        && io.input_width == 224
-        && io.input_height == 224;
-
-    if !is_mbnet_fc && (io.input_width >= 112 || over_budget) {
+    let over_budget = u64::from(eps) * u64::from(io.input_height) > u64::from(usable_entries);
+    if over_budget {
         let full_oh = io.output_height;
         let in_h = io.input_height;
         let max_iwin = (usable_entries / eps).max(1);
@@ -562,6 +540,7 @@ pub(crate) fn split_with_data_banks(
             let win_orows = out_end - out_start;
             let hi = (out_end - 1) * stride + kh - 1;
             let in_hi = (in_h - 1).min(hi.saturating_sub(pad_top));
+            if in_hi < in_lo { return Vec::new(); }
             let win_irows = in_hi - in_lo + 1;
             let last = out_end >= full_oh;
 

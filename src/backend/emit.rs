@@ -4,26 +4,34 @@
 
 use crate::backend::coefs::align_up;
 use crate::backend::profile::write_schedule_profile_json_for_target;
-use crate::backend::regcmd::{emit_regcmd_f3, validate_op_dtypes_f3, EmitCtx, RegCmdAddrs};
+use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
 use rknpu_pac::f3 as pac;
 use crate::backend::rknn_export::{write_rknn_v1004, RknnIoFfi, RknnOpMeta};
 use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
 use crate::ir::graph::{ActKind, GraphOp, TensorRole};
+use crate::transformation::analysis::cna::is_tight_rgb_conv;
 use crate::ir::schedule::{
-    is_tight_rgb_conv, tensor_scale_zp, ScheduledOpKind, ScheduledProgram, ALIGN_ARENA,
+    tensor_scale_zp, ScheduledOpKind, ScheduledProgram, ALIGN_ARENA,
 };
 use crate::target::{SocKind, TargetSpec};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::Path;
 
-pub fn emit_rknn_v1004(
+// Keep the existing public entry point. Pass orchestration lives in the pipeline.
+pub use crate::emit_rknn_v1004;
+
+#[derive(Default)]
+pub(crate) struct EncodedCommands {
+    pub tasks: Vec<u8>,
+    pub registers: Vec<u8>,
+    op_metas: Vec<RknnOpMeta>,
+}
+
+pub(crate) fn encode_commands(
     prog: &ScheduledProgram<'_>,
     target: &TargetSpec,
-    out_rknn: &Path,
     fp16_io: bool,
-    emit_profile_meta: bool,
-    profile_meta_out: Option<&Path>,
-) -> Result<()> {
+) -> Result<EncodedCommands> {
     if !matches!(target.soc, SocKind::Rv1126b) {
         bail!(
             "Backend currently targets RV1126B (RKNPU F3); got {}",
@@ -32,18 +40,6 @@ pub fn emit_rknn_v1004(
     }
 
     let total_tasks = prog.task_packed.len();
-    for (op_i, op) in prog.ops.iter().enumerate() {
-        validate_op_dtypes_f3(&op.io, &op.kind).map_err(|e| {
-            let out_name = prog
-                .graph
-                .tensors
-                .get(op.io.output_index)
-                .map(|t| t.name.as_str())
-                .unwrap_or("<unknown>");
-            anyhow::anyhow!("Op #{op_i} (out='{out_name}'): {e}")
-        })?;
-    }
-
     let num_ops = prog.ops.len();
     let mut regcmd_buf = vec![0u8; prog.regcmd_size as usize];
     let task_size = align_up(total_tasks * 40, ALIGN_ARENA);
@@ -216,6 +212,7 @@ pub fn emit_rknn_v1004(
                 is_last_op: cur_op_i + 1 == num_ops,
                 sync_before: prev_was_resize && !is_resize,
             };
+
             prev_was_resize = is_resize;
             let input_b_addr = match &cur_op.kind {
                 ScheduledOpKind::Elementwise(ew) => {
@@ -271,7 +268,8 @@ pub fn emit_rknn_v1004(
             } else {
                 addrs
             };
-            let mut regs = emit_regcmd_f3(&cur_op.io, &cur_op.kind, task, &task_addrs, &ctx);
+            let mut regs = emit_regcmd_f3(&cur_op.io, &cur_op.kind, task, &task_addrs, &ctx)
+                .with_context(|| format!("RegCmd op {cur_op_i}, tile {task_k}"))?;
             let read_open_mask = |v: &[u64]| -> u32 {
                 v.last()
                     .map(|&w| {
@@ -303,7 +301,8 @@ pub fn emit_rknn_v1004(
                     sync_before: false,
                 };
                 let mut mp_regs =
-                    emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &mp_addrs, &mp_ctx);
+                    emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &mp_addrs, &mp_ctx)
+                        .with_context(|| format!("RegCmd op {mp_i}, tile {mp_k}"))?;
                 // Strip primary trailing GLOBAL_OP_EN, append PPU regs (keeping its trailing
                 // GLOBAL_OP_EN placeholder which the loop below rewrites with combined en_mask).
                 if read_open_mask(&regs) != 0 {
@@ -317,6 +316,7 @@ pub fn emit_rknn_v1004(
                 (if en_r.dpu_en() { 0x0300 } else { 0 }) | (if en_r.ppu_en() { 0x0C00 } else { 0 });
             let raw_u64 = regs.len();
             let packed = prog.task_packed[g] as usize;
+            anyhow::ensure!(packed == (raw_u64 + 3).next_multiple_of(2), "task {g}: command length mismatch");
             regs.resize(packed, 0);
 
             let next_addr: u32 = if g + 1 < total_tasks {
@@ -325,7 +325,10 @@ pub fn emit_rknn_v1004(
                 0
             };
             let next_amt: u32 = if g + 1 < total_tasks {
-                prog.task_packed[g + 1] / 2 - 1
+                let count = prog.task_packed[g + 1];
+                anyhow::ensure!(count >= 4 && count % 2 == 0, "invalid PC command length {count}");
+                pac::pc::register_amounts::W::reset().bits15_0(count / 2 - 1).raw()
+                    .with_context(|| format!("task {g}: next PC command length"))?
             } else {
                 0
             };
@@ -337,7 +340,7 @@ pub fn emit_rknn_v1004(
                 if !is_open {
                     continue;
                 }
-                assert!(
+                anyhow::ensure!(
                     e + 3 < packed,
                     "task {g} regcmd buffer too small for PC chaining (e={e}, packed={packed})"
                 );
@@ -380,6 +383,19 @@ pub fn emit_rknn_v1004(
             op_i + 1
         };
     }
+
+    Ok(EncodedCommands { tasks: tasks_buf, registers: regcmd_buf, op_metas })
+}
+
+pub(crate) fn serialize_rknn(
+    prog: &ScheduledProgram<'_>,
+    encoded: &EncodedCommands,
+    target: &TargetSpec,
+    out_rknn: &Path,
+    fp16_io: bool,
+    emit_profile_meta: bool,
+    profile_meta_out: Option<&Path>,
+) -> Result<()> {
 
     // Assemble contiguous Misc and Weights buffers
     let mut misc_buf = vec![0u8; (prog.misc_size as usize).max(64)];
@@ -500,20 +516,18 @@ pub fn emit_rknn_v1004(
         let meta_path = profile_meta_out.unwrap_or(&default_meta_path);
         write_schedule_profile_json_for_target(prog, out_rknn, meta_path, fp16_io, target)?;
     }
-    let final_tasks_buf = tasks_buf;
-    let final_task_count = total_tasks as u32;
 
     write_rknn_v1004(
         out_rknn,
-        &final_tasks_buf,
-        final_task_count,
-        &regcmd_buf,
+        &encoded.tasks,
+        prog.task_packed.len() as u32,
+        &encoded.registers,
         misc_slice,
         wt_slice,
         prog.internal_size,
         &io_list,
         &io_names,
-        &op_metas,
+        &encoded.op_metas,
         fp16_io,
     )?;
     Ok(())

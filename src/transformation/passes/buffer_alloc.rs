@@ -2,27 +2,16 @@
 //! Mid-end pass: scratch buffer sizing and zero-copy Concat buffer aliasing.
 
 use crate::backend::coefs::align_up;
-use crate::backend::task_split::FEATURE_ATOMIC_SIZE;
+use crate::transformation::analysis::cbuf::FEATURE_ATOMIC_SIZE;
 use crate::ir::graph::DType;
+use crate::transformation::analysis::cna::is_tight_rgb_conv;
 use crate::ir::schedule::{
-    calc_raw_output_size, is_tight_rgb_conv, ScheduledOpKind, ScheduledProgram, ScratchBuf,
+    calc_raw_output_size, ScheduledOpKind, ScheduledProgram, ScratchBuf,
 };
+use crate::transformation::analysis::layout::nc1hwc2_bytes;
 use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
 use anyhow::Result;
-
-#[inline]
-fn nc1hwc2_bytes(h: u32, w: u32, c: u32, dtype: DType) -> usize {
-    // RV1126B FP16 I8->FP16 / 2-surface FP16 WDMA writes in pairs of 8-ch surfaces
-    // (16 channels = 2 FP16 surfaces per INT8 surface), so pad odd FP16 c1 to even
-    // to prevent 1-surface scratch buffer overflows into adjacent live tensors.
-    let c1 = if dtype == DType::Fp16 {
-        align_up((c as usize).div_ceil(8), 2)
-    } else {
-        (c as usize).div_ceil(FEATURE_ATOMIC_SIZE as usize)
-    };
-    (w as usize) * (h as usize) * c1 * (FEATURE_ATOMIC_SIZE as usize)
-}
 
 pub struct BufferAliasPass {
     pub fp16_io: bool,

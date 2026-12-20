@@ -157,7 +157,7 @@ impl MixedPrecisionPass {
                     .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
                     .unwrap_or(false);
                 let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
-                let eps_fp16 = crate::backend::task_split::entries_per_slice(in_w, (in_c as u32) * 2);
+                let eps_fp16 = crate::transformation::analysis::cbuf::entries_per_slice(in_w, (in_c as u32) * 2);
                 let fits_cbuf = eps_fp16 <= 6 * 512;
                 ok_grp && in_c > 8 && static_wt && inputs.len() >= 3 && fits_cbuf
             }
@@ -173,7 +173,7 @@ impl MixedPrecisionPass {
                     && *pads == [0, 0, 0, 0]
                     && w_shape.is_some_and(|s| s.len() == 4 && s[2] == 2 && s[3] == 2);
                 let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
-                let eps_fp16 = crate::backend::task_split::entries_per_slice(in_w, (in_c as u32) * 2);
+                let eps_fp16 = crate::transformation::analysis::cbuf::entries_per_slice(in_w, (in_c as u32) * 2);
                 let fits_cbuf = eps_fp16 <= 6 * 512;
                 is_2x2_s2 && in_c > 8 && static_wt && inputs.len() >= 3 && fits_cbuf
             }

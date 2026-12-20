@@ -141,7 +141,8 @@ fn generate_arch_module(dev: &Device, arch: &ArchTargetRule) -> String {
         r#"/// Pack a 64-bit RKNPU RegCmd word: `(target << 48) | (val << 16) | reg_addr`.
 #[inline]
 pub const fn pack_word(target: u32, reg_addr: u32, val: u32) -> u64 {{
-    ((target as u64) << 48) | ((val as u64) << 16) | ((reg_addr as u64) & 0xffff)
+    assert!(target <= 0xffff && reg_addr <= 0xffff, "RegCmd header exceeds 16 bits");
+    ((target as u64) << 48) | ((val as u64) << 16) | (reg_addr as u64)
 }}
 
 /// Unpack a 64-bit RKNPU RegCmd word into `(target, reg_addr, val)`.
@@ -153,20 +154,54 @@ pub const fn unpack_word(word: u64) -> (u32, u32, u32) {{
     (target, reg_addr, val)
 }}
 
-/// Zero-overhead Safe Rust builder over a `Vec<u64>` RegCmd stream.
+/// Call finish to commit a complete command stream.
+#[must_use = "finish the RegCmd stream to check encoding errors"]
 pub struct RegCmdBuf<'a> {{
     words: &'a mut Vec<u64>,
+    start: usize,
+    error: Option<crate::FieldError>,
 }}
 
 impl<'a> RegCmdBuf<'a> {{
     #[inline]
     pub fn new(words: &'a mut Vec<u64>) -> Self {{
-        Self {{ words }}
+        Self {{ start: words.len(), words, error: None }}
+    }}
+
+    pub fn finish(self) -> Result<(), crate::FieldError> {{
+        self.error.map_or(Ok(()), Err)
+    }}
+
+    fn write(&mut self, target: u32, addr: u32, val: Result<u32, crate::FieldError>) {{
+        match val {{
+            Ok(bits) => {{ if self.error.is_none() {{ self.words.push(pack_word(target, addr, bits)); }} }}
+            Err(e) => {{
+                self.error.get_or_insert(e);
+                self.words.truncate(self.start);
+            }}
+        }}
     }}
 
     #[inline]
     pub fn push_raw(&mut self, target: u32, reg_addr: u32, val: u32) -> &mut Self {{
-        self.words.push(pack_word(target, reg_addr, val));
+        let result = match (target, reg_addr) {{
+            (0x10000.., _) => Err(crate::FieldError {{ field: "RegCmd.target", value: target, expected: "16-bit ID" }}),
+            (_, 0x10000..) => Err(crate::FieldError {{ field: "RegCmd.address", value: reg_addr, expected: "16-bit address" }}),
+"#
+    ).unwrap();
+    // Generic raw writes must obey the same encoded value domains.
+    for p in &dev.peripherals {
+        for reg in p.registers() {
+            if reg.fields().any(has_domain) {
+                let module = format!("{}::{}", to_snake(&p.name), to_snake(&reg.name));
+                let target = p.name.to_ascii_uppercase();
+                writeln!(s, "            (TARGET_{target}, {module}::ADDR) => {module}::W::from_raw(val).raw(),").unwrap();
+            }
+        }
+    }
+    writeln!(s, r#"            _ => Ok(val),
+        }};
+        self.write(target, reg_addr, result);
         self
     }}
 
@@ -245,7 +280,7 @@ fn emit_peripheral(s: &mut String, p: &Peripheral, arch: &ArchTargetRule) {
         .unwrap();
         writeln!(s, "        let mut w = {p_snake}::{r_snake}::W::reset();").unwrap();
         writeln!(s, "        f(&mut w);").unwrap();
-        writeln!(s, "        self.buf.push_raw(Self::TARGET_ID, {reg_addr:#06x}, w.raw());").unwrap();
+        writeln!(s, "        self.buf.write(Self::TARGET_ID, {reg_addr:#06x}, w.raw());").unwrap();
         writeln!(s, "        self").unwrap();
         writeln!(s, "    }}").unwrap();
 
@@ -257,7 +292,7 @@ fn emit_peripheral(s: &mut String, p: &Peripheral, arch: &ArchTargetRule) {
         .unwrap();
         writeln!(s, "    #[inline]").unwrap();
         writeln!(s, "    pub fn {r_snake}_raw(&mut self, val: u32) -> &mut Self {{").unwrap();
-        writeln!(s, "        self.buf.push_raw(Self::TARGET_ID, {reg_addr:#06x}, val);").unwrap();
+        writeln!(s, "        self.buf.write(Self::TARGET_ID, {reg_addr:#06x}, {p_snake}::{r_snake}::W::from_raw(val).raw());").unwrap();
         writeln!(s, "        self").unwrap();
         writeln!(s, "    }}").unwrap();
     }
@@ -272,6 +307,10 @@ fn emit_peripheral(s: &mut String, p: &Peripheral, arch: &ArchTargetRule) {
         emit_register_mod(s, p, reg, base, offset_only);
     }
     writeln!(s, "}}\n").unwrap();
+}
+
+fn has_domain(field: &Field) -> bool {
+    !field.enumerated_values.is_empty() || field.write_constraint.is_some()
 }
 
 fn emit_register_mod(
@@ -319,65 +358,66 @@ fn emit_register_mod(
 
     // Writer struct W
     writeln!(s, "        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]").unwrap();
-    writeln!(s, "        pub struct W {{ bits: u32 }}").unwrap();
+    writeln!(s, "        pub struct W {{ bits: u32, error: Option<crate::FieldError> }}").unwrap();
     writeln!(s, "        impl W {{").unwrap();
-    writeln!(s, "            #[inline] pub const fn reset() -> Self {{ Self {{ bits: RESET }} }}").unwrap();
-    writeln!(s, "            #[inline] pub const fn from_raw(bits: u32) -> Self {{ Self {{ bits }} }}").unwrap();
-    writeln!(s, "            #[inline] pub const fn raw(&self) -> u32 {{ self.bits }}").unwrap();
-    writeln!(s, "            #[inline] pub fn bits(&mut self, bits: u32) -> &mut Self {{ self.bits = bits; self }}").unwrap();
+    writeln!(s, "            #[inline] pub const fn reset() -> Self {{ Self {{ bits: RESET, error: None }} }}").unwrap();
+    writeln!(s, "            #[inline] pub fn from_raw(bits: u32) -> Self {{ let mut w = Self::reset(); w.bits(bits); w }}").unwrap();
+    // Check omitted fields too. Reset encodings need not be legal for a launch.
+    if reg.fields().any(has_domain) {
+        writeln!(s, "            #[inline] pub fn raw(&self) -> Result<u32, crate::FieldError> {{ let mut w = *self; w.bits(self.bits); w.error.map_or(Ok(w.bits), Err) }}").unwrap();
+    } else {
+        writeln!(s, "            #[inline] pub fn raw(&self) -> Result<u32, crate::FieldError> {{ self.error.map_or(Ok(self.bits), Err) }}").unwrap();
+    }
+    writeln!(s, "            #[inline] pub fn bits(&mut self, bits: u32) -> &mut Self {{ self.bits = bits;").unwrap();
+    // A literal register image can still contain reserved enum codes.
+    for field in reg.fields() {
+        if has_domain(field) {
+            let name = to_snake(&field.name);
+            let off = field.bit_range.offset;
+            let mask = mask_for_width(field.bit_range.width);
+            let suffix = if field.enumerated_values.is_empty() { "" } else { "_bits" };
+            let cast = if field.bit_range.width == 1 && suffix.is_empty() { " != 0" } else { "" };
+            writeln!(s, "                self.{name}{suffix}((bits >> {off}) & {mask:#x}{cast});").unwrap();
+        }
+    }
+    writeln!(s, "                self }}").unwrap();
 
     for field in reg.fields() {
-        let f_snake = to_snake(&field.name);
+        let name = to_snake(&field.name);
+        let path = format!("{}.{}.{}", p.name, reg.name, field.name);
         let off = field.bit_range.offset;
         let width = field.bit_range.width;
         let mask = mask_for_width(width);
         let clear_mask = !(mask << off);
-
         if let Some(desc) = &field.description {
             writeln!(s, "            /// [{}:{}] {}", off + width - 1, off, desc.replace('\n', " ")).unwrap();
         }
+        let mut setter = name.clone();
+        let mut ty = "u32";
         if let Some(ev) = field.enumerated_values.first() {
             let ename = enum_type_name(field, ev);
-            writeln!(s, "            #[inline]").unwrap();
-            writeln!(s, "            pub fn {f_snake}(&mut self, val: {ename}) -> &mut Self {{").unwrap();
-            writeln!(s, "                let v = val as u32;").unwrap();
-            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((v & {mask:#x}) << {off});").unwrap();
-            writeln!(s, "                self").unwrap();
-            writeln!(s, "            }}").unwrap();
-            writeln!(s, "            #[inline]").unwrap();
-            writeln!(s, "            pub fn {f_snake}_bits(&mut self, val: u32) -> &mut Self {{").unwrap();
-            if width < 32 {
-                writeln!(
-                    s,
-                    "                debug_assert!(val <= {mask:#x}, \"{}.{}.{}: value {{val:#x}} exceeds {width}-bit max {mask:#x}\");",
-                    p.name, reg.name, field.name
-                )
-                .unwrap();
-            }
-            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val & {mask:#x}) << {off});").unwrap();
-            writeln!(s, "                self").unwrap();
-            writeln!(s, "            }}").unwrap();
+            setter.push_str("_bits");
+            writeln!(s, "            #[inline] pub fn {name}(&mut self, val: {ename}) -> &mut Self {{ self.{setter}(val as u32) }}").unwrap();
         } else if width == 1 {
-            writeln!(s, "            #[inline]").unwrap();
-            writeln!(s, "            pub fn {f_snake}(&mut self, val: bool) -> &mut Self {{").unwrap();
-            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val as u32) << {off});").unwrap();
-            writeln!(s, "                self").unwrap();
-            writeln!(s, "            }}").unwrap();
-        } else {
-            writeln!(s, "            #[inline]").unwrap();
-            writeln!(s, "            pub fn {f_snake}(&mut self, val: u32) -> &mut Self {{").unwrap();
-            if width < 32 {
-                writeln!(
-                    s,
-                    "                debug_assert!(val <= {mask:#x}, \"{}.{}.{}: value {{val:#x}} exceeds {width}-bit max {mask:#x}\");",
-                    p.name, reg.name, field.name
-                )
-                .unwrap();
-            }
-            writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | ((val & {mask:#x}) << {off});").unwrap();
-            writeln!(s, "                self").unwrap();
-            writeln!(s, "            }}").unwrap();
+            ty = "bool";
         }
+        writeln!(s, "            #[inline] pub fn {setter}(&mut self, val: {ty}) -> &mut Self {{").unwrap();
+        if ty == "bool" {
+            writeln!(s, "                let val = u32::from(val);").unwrap();
+        } else if width < 32 {
+            writeln!(s, r#"                check_field!(self, "{path}", val, val <= {mask:#x}, "{width}-bit unsigned (0..={mask})");"#).unwrap();
+        }
+        if let Some(ev) = field.enumerated_values.first() {
+            let codes = ev.values.iter().filter_map(|v| v.value).collect::<Vec<_>>();
+            assert!(!codes.is_empty() && codes.iter().all(|&v| v <= u64::from(mask)), "{path}");
+            writeln!(s, r#"                check_field!(self, "{path}", val, {codes:?}.contains(&val), "one of {codes:?}");"#).unwrap();
+        }
+        if let Some(svd_parser::svd::WriteConstraint::Range(range)) = &field.write_constraint {
+            let (lo, hi) = (range.min, range.max);
+            writeln!(s, r#"                check_field!(self, "{path}", val, ({lo}..={hi}).contains(&val), "range {lo}..={hi}");"#).unwrap();
+        }
+        writeln!(s, "                self.bits = (self.bits & {clear_mask:#010x}) | (val << {off});").unwrap();
+        writeln!(s, "                self }}").unwrap();
     }
     writeln!(s, "        }}").unwrap();
 

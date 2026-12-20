@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Modular MLIR-style multi-level pass managers:
-//! - Level 1 (`GraphPass` / `GraphPassManager`): logical Graph IR rewrites
-//! - Level 2 (`EnginePass` / `EnginePassManager`): hardware Engine IR rewrites
-//! - Level 3 (`SchedulePass` / `SchedulePassManager`): packing, buffer aliasing, tiling, arena layout
+//! Pass interfaces and managers for Graph, Engine, Schedule and linked commands.
 
 pub mod arena_layout;
 pub mod buffer_alloc;
 pub mod canonicalize;
+pub mod cna_views;
 pub mod fusion;
 pub mod layout;
 pub mod lut_canonicalize;
@@ -16,11 +14,14 @@ pub mod nd_to_4d;
 pub mod pack_coefs;
 pub mod pattern;
 pub mod task_split;
+pub mod verify;
 pub mod weight_compress;
 
+use crate::backend::emit::EncodedCommands;
+use crate::backend::task_split::SplitTask;
 use crate::ir::engine::EngineGraph;
 use crate::ir::graph::Graph;
-use crate::ir::schedule::ScheduledProgram;
+use crate::ir::schedule::{ScheduledOp, ScheduledProgram};
 use crate::target::TargetSpec;
 use anyhow::{Context, Result};
 
@@ -39,6 +40,18 @@ pub trait SchedulePass {
     fn run(&self, prog: &mut ScheduledProgram<'_>, target: &TargetSpec) -> Result<()>;
 }
 
+/// A single linked launch shared by the read-only command passes.
+pub(crate) struct Command<'a> {
+    pub op: &'a ScheduledOp,
+    pub tile: &'a SplitTask,
+    pub words: &'a [u64],
+}
+
+pub(crate) trait CommandPass {
+    fn name(&self) -> &'static str;
+    fn run(&self, command: &Command<'_>) -> Result<()>;
+}
+
 pub struct GraphPassManager {
     passes: Vec<Box<dyn GraphPass>>,
 }
@@ -55,7 +68,9 @@ impl GraphPassManager {
     pub fn run(&self, graph: &mut Graph, target: &TargetSpec, dump_ir: bool) -> Result<()> {
         graph.verify()?;
         for p in &self.passes {
-            let changed = p.run(graph, target)?;
+            let changed = p
+                .run(graph, target)
+                .with_context(|| format!("GraphPass::{} failed", p.name()))?;
             if changed {
                 graph.rebuild_use_def();
                 graph.verify()?;
@@ -87,12 +102,10 @@ impl EnginePassManager {
     }
 
     pub fn run(&self, eng: &mut EngineGraph, target: &TargetSpec, dump_ir: bool) -> Result<()> {
-        eng.verify(target)?;
         for p in &self.passes {
-            let changed = p.run(eng, target)?;
-            if changed {
-                eng.verify(target)?;
-            }
+            let changed = p
+                .run(eng, target)
+                .with_context(|| format!("EnginePass::{} failed", p.name()))?;
             if dump_ir {
                 eprintln!(
                     "--- After EnginePass::{} (changed={}) ---\n{}",
@@ -130,6 +143,67 @@ impl SchedulePassManager {
                 .with_context(|| format!("SchedulePass::{} failed", p.name()))?;
             if dump_ir {
                 eprintln!("--- After SchedulePass::{} ---\n{}", p.name(), prog.dump());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CommandPassManager {
+    passes: Vec<Box<dyn CommandPass>>,
+}
+
+impl CommandPassManager {
+    pub fn add(&mut self, pass: impl CommandPass + 'static) {
+        self.passes.push(Box::new(pass));
+    }
+
+    // Decode each launch once. The schedule supplies the expected boundaries
+    // independently of the encoded descriptor and PC links.
+    pub fn run(
+        &self,
+        prog: &ScheduledProgram<'_>,
+        encoded: &EncodedCommands,
+        dump_ir: bool,
+    ) -> Result<()> {
+        let mut words = Vec::new();
+        for (i, ((op_id, k), _)) in prog.emit_task_schedule().into_iter().enumerate() {
+            let op = &prog.ops[op_id];
+            let offset = prog.task_offs[i];
+            let start = offset as usize;
+            let end = start + prog.task_packed[i] as usize * 8;
+            let bytes = encoded
+                .registers
+                .get(start..end)
+                .context("command outside RegCmd arena")?;
+            words.clear();
+            words.extend(
+                bytes
+                    .chunks_exact(8)
+                    .map(|w| u64::from_le_bytes(w.try_into().unwrap())),
+            );
+            let command = Command {
+                op,
+                tile: &op.tasks[k],
+                words: &words,
+            };
+            for pass in &self.passes {
+                pass.run(&command).with_context(|| {
+                    format!(
+                        "CommandPass::{} failed at task {i}, op {op_id}, tile {k}",
+                        pass.name()
+                    )
+                })?;
+            }
+        }
+        if dump_ir {
+            for pass in &self.passes {
+                eprintln!(
+                    "--- After CommandPass::{} ({} tasks) ---",
+                    pass.name(),
+                    prog.task_packed.len()
+                );
             }
         }
         Ok(())

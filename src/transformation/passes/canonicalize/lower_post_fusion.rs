@@ -144,7 +144,7 @@ impl RewritePattern for SplitOversizedConvOcPattern {
                 && oc % 16 == 0
                 && xt_shape.len() == 4
                 && {
-                    let eps = crate::backend::regcmd::cna_entries_per_slice(
+                    let eps = crate::transformation::analysis::cbuf::cna_entries_per_slice(
                         xt_shape[3] as u32,
                         oc as u32,
                     );

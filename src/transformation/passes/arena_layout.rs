@@ -7,7 +7,7 @@ use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
 use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram, ALIGN_ARENA};
 use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 pub struct ArenaLayoutPass {
     pub fp16_io: bool,
@@ -44,7 +44,9 @@ impl SchedulePass for ArenaLayoutPass {
             };
             prev_was_resize = is_resize;
             let mut raw_u64 =
-                emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx).len() as u32;
+                emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx)
+                    .with_context(|| format!("RegCmd op {op_i}, tile {task_k}"))?
+                    .len() as u32;
             if let Some((mp_i, mp_k)) = coissue {
                 let mp_op = &prog.ops[mp_i];
                 let mp_task = &mp_op.tasks[mp_k];
@@ -55,8 +57,9 @@ impl SchedulePass for ArenaLayoutPass {
                     sync_before: false,
                 };
                 let mp_u64 =
-                    emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &dummy_addrs, &mp_ctx).len()
-                        as u32;
+                    emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &dummy_addrs, &mp_ctx)
+                        .with_context(|| format!("RegCmd op {mp_i}, tile {mp_k}"))?
+                        .len() as u32;
                 // Co-issued PPU drops its own GLOBAL_OP_EN (combined into primary's)
                 raw_u64 += mp_u64.saturating_sub(1);
             }

@@ -785,15 +785,27 @@
           <fields>
             <field>
               <name>bits2_0</name>
-              <description>CNA bits2 0 bitfield [2:0]</description>
+              <description>Direct convolution horizontal stride in pixels.</description>
               <bitOffset>0</bitOffset>
               <bitWidth>3</bitWidth>
+              <writeConstraint>
+                <range>
+                  <minimum>1</minimum>
+                  <maximum>7</maximum>
+                </range>
+              </writeConstraint>
             </field>
             <field>
               <name>bits5_3</name>
-              <description>CNA bits5 3 bitfield [5:3]</description>
+              <description>Direct convolution vertical stride in pixels.</description>
               <bitOffset>3</bitOffset>
               <bitWidth>3</bitWidth>
+              <writeConstraint>
+                <range>
+                  <minimum>1</minimum>
+                  <maximum>7</maximum>
+                </range>
+              </writeConstraint>
             </field>
             <field>
               <name>deconv_x_stride</name>

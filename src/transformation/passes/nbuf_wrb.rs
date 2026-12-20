@@ -15,75 +15,18 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
-use crate::backend::coefs::align_up;
-use crate::backend::regcmd::cna_entries_per_slice;
+use crate::transformation::analysis::cbuf::{conv_wt_banks, feature_banks_64b, FEATURE_ATOMIC_SIZE, TOTAL_NBUF_BANKS};
+use crate::transformation::analysis::wrb::is_eligible_wrb_conv;
 use crate::ir::engine::SurfaceLayout;
 use crate::ir::graph::{DType, TensorId};
+use crate::transformation::analysis::cna::is_tight_rgb_conv;
 use crate::ir::schedule::{
-    is_tight_rgb_conv, ConvDesc, ScheduledOp, ScheduledOpKind, ScheduledProgram, WrbInSpec,
-    WrbOutSpec,
+    ScheduledOpKind, ScheduledProgram, WrbInSpec, WrbOutSpec,
 };
 use crate::target::{SocKind, TargetSpec};
 use crate::transformation::passes::SchedulePass;
 
-const TOTAL_NBUF_BANKS: u32 = 8;
-const ENTRIES_PER_BANK_64B: u32 = 1024; // 64 KiB / 64 B
-const BYTES_PER_BANK: u32 = 64 * 1024;
-const MIN_WT_BANKS: u32 = 2;
-
 pub struct NbufWrbPass;
-
-fn is_eligible_wrb_conv(op: &ScheduledOp) -> Option<&ConvDesc> {
-    if op.tasks.len() != 1 {
-        return None;
-    }
-    let ScheduledOpKind::Conv(c) = &op.kind else {
-        return None;
-    };
-    if c.is_deconv
-        || c.dynamic_weight.is_some()
-        || c.ew_add.is_some()
-        || c.in_ch_offset != 0
-        || c.in_byte_offset != 0
-        || is_tight_rgb_conv(&op.io, c)
-    {
-        return None;
-    }
-    if op.io.input_dtype != DType::Int8
-        || op.io.output_dtype != DType::Int8
-        || op.io.input_layout != (SurfaceLayout::Nc1hwc2 { c2: 16 })
-        || op.io.output_layout != (SurfaceLayout::Nc1hwc2 { c2: 16 })
-    {
-        return None;
-    }
-    Some(c)
-}
-
-fn conv_wt_banks(op: &ScheduledOp, c: &ConvDesc) -> Option<u32> {
-    let ic = align_up(op.io.input_channels as usize, 16) as u32;
-    let oc = align_up(op.io.output_channels as usize, 2) as u32;
-    let wt_bytes = if c.depthwise {
-        ic.checked_mul(c.weights_height)?
-            .checked_mul(c.weights_width)?
-            .checked_mul(2)?
-    } else {
-        ic.checked_mul(oc)?
-            .checked_mul(c.weights_height)?
-            .checked_mul(c.weights_width)?
-    };
-    // RV1126B CNA weight ring buffer requires 1 extra wrap-around headroom bank
-    // (wt_bytes <= (wt_banks - 1) * 64 KiB) and at least MIN_WT_BANKS (2).
-    let banks = (wt_bytes.div_ceil(BYTES_PER_BANK) + 1).max(MIN_WT_BANKS);
-    if banks > TOTAL_NBUF_BANKS - 2 {
-        return None;
-    }
-    Some(banks)
-}
-
-fn feature_banks_64b(w: u32, h: u32, c: u32) -> u32 {
-    let eps = cna_entries_per_slice(w, c);
-    (h * eps).div_ceil(ENTRIES_PER_BANK_64B).max(1)
-}
 
 /// Choose a linear (non-wrapping) bank range `[out_start, out_start + out_banks)` that is
 /// disjoint from `[in_start, in_end)` and fits strictly below `upper_limit` (the lowest
@@ -420,9 +363,9 @@ impl SchedulePass for NbufWrbPass {
             };
             let [prod_pad_top, prod_pad_left, prod_pad_bottom, prod_pad_right] = prod_pads;
             let [cons_pad_top, cons_pad_left, cons_pad_bottom, cons_pad_right] = cons_pads;
-            let line_in = in_w * crate::backend::task_split::FEATURE_ATOMIC_SIZE;
+            let line_in = in_w * FEATURE_ATOMIC_SIZE;
             let line_out = prog.ops[cons_idx].io.output_width
-                * crate::backend::task_split::FEATURE_ATOMIC_SIZE;
+                * FEATURE_ATOMIC_SIZE;
             let mut prod_tasks = Vec::with_capacity(n_strips);
             let mut cons_tasks = Vec::with_capacity(n_strips);
             let mut out_start = 0u32;
@@ -457,7 +400,7 @@ impl SchedulePass for NbufWrbPass {
                     output_offset: 0,
                     cbuf_input_row_start: 0,
                     cbuf_reuse_row: 0,
-                    input_banks: best_in_b.max(1),
+                    input_banks: best_in_b,
                     weights_banks: prod_wt_banks,
                     pad_top: if mid_lo == 0 { prod_pad_top } else { 0 },
                     pad_bottom: if last_prod { prod_pad_bottom } else { 0 },
@@ -475,7 +418,7 @@ impl SchedulePass for NbufWrbPass {
                     output_offset: out_start * line_out,
                     cbuf_input_row_start: 0,
                     cbuf_reuse_row: 0,
-                    input_banks: best_out_b.max(1),
+                    input_banks: best_out_b,
                     weights_banks: cons_wt_banks,
                     pad_top: if out_start == 0 { cons_pad_top } else { 0 },
                     pad_bottom: if last_cons { cons_pad_bottom } else { 0 },

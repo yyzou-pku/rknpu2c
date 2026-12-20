@@ -599,7 +599,7 @@ impl RewritePattern for LowerSoftmaxPattern {
                         flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul);
                         let c_dim = x_sh[1];
                         let (h_dim, w_dim) = if x_sh.len() == 3 {
-                            let (h, w) = crate::transformation::lowering::graph_to_engine::factor_spatial_len(x_sh[2]);
+                            let (h, w) = crate::transformation::analysis::layout::factor_spatial_len(x_sh[2]);
                             (h as usize, w as usize)
                         } else {
                             (1usize, x_sh[3])

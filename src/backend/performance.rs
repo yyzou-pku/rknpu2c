@@ -4,12 +4,15 @@
 use crate::backend::task_split::{split_with_data_banks, SplitTask};
 use crate::ir::engine::{EngineGraph, EwBroadcast};
 use crate::ir::graph::{DType, Graph};
+use crate::transformation::analysis::cna::{is_fc_3x3_rgb, is_tight_rgb_conv};
 use crate::ir::schedule::{
-    is_fc_3x3_rgb, is_tight_rgb_conv, ScheduledOp, ScheduledOpKind, ScheduledProgram,
+    ScheduledOp, ScheduledOpKind, ScheduledProgram,
 };
 use crate::target::TargetSpec;
+use crate::transformation::passes::SchedulePass;
 use crate::transformation::passes::{
-    buffer_alloc::BufferAliasPass, nbuf_wrb::NbufWrbPass, task_split::TaskSplitPass, SchedulePass,
+    cna_views::ResolveCnaViewsPass, verify::VerifyTasksPass,
+    buffer_alloc::BufferAliasPass, nbuf_wrb::NbufWrbPass, task_split::TaskSplitPass,
 };
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -30,6 +33,11 @@ pub fn estimate_engine(
     plan: Plan,
 ) -> Result<Estimate> {
     let mut p = ScheduledProgram::from_engine(eng, graph)?;
+    ResolveCnaViewsPass.run(&mut p, target)?;
+    // Estimation bypasses emission. Query the emitter for supported types.
+    for op in &p.ops {
+        super::regcmd::validate_op_dtypes_f3(&op.io, &op.kind)?;
+    }
     BufferAliasPass {
         fp16_io: plan.fp16_io,
     }
@@ -51,8 +59,10 @@ pub fn estimate_engine(
             "infeasible F3 partition"
         );
     }
+    VerifyTasksPass.run(&mut p, target)?;
     if plan.nbuf {
         NbufWrbPass.run(&mut p, target)?;
+        VerifyTasksPass.run(&mut p, target)?;
     }
     Ok(estimate_schedule_for_target(&p, target))
 }
