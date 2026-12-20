@@ -2562,16 +2562,52 @@ fn build_qdq_model(
         }
     }
 
-    // Upgrade opset to >= 13 for emitted QDQ nodes (QuantizeLinear/DequantizeLinear axis attr),
-    // and migrate any opset <= 12 `Unsqueeze`/`Squeeze` `axes` attribute to input[1] so the
-    // emitted QDQ ONNX stays 100% valid opset-13 for ORT / tract-onnx evaluation.
-    let mut upgraded_axes_idx = 0usize;
+    // Compute minimum required opset for emitted QDQ nodes and fused ops:
+    // - QuantizeLinear/DequantizeLinear (per-channel axis): opset >= 13
+    // - HardSwish: opset >= 14
+    // - LayerNormalization: opset >= 17
+    // - Gelu: opset >= 20
+    let mut required_opset: i64 = 13;
+    for node in &g.node {
+        match node.op_type() {
+            "HardSwish" => required_opset = required_opset.max(14),
+            "LayerNormalization" => required_opset = required_opset.max(17),
+            "Gelu" => required_opset = required_opset.max(20),
+            _ => {}
+        }
+    }
+    let current_opset = model
+        .opset_import
+        .iter()
+        .find(|op| op.domain().is_empty() || op.domain() == "ai.onnx")
+        .map(|op| op.version())
+        .unwrap_or(0);
+    let target_opset = current_opset.max(required_opset);
+
+    // Migrate `axes` / `split` attributes to inputs when upgrading across opset 13 / 18
+    // so the emitted QDQ ONNX passes `onnx.checker.check_model` and loads cleanly in ORT.
+    let mut upgraded_attr_idx = 0usize;
     for node in &mut g.node {
-        if matches!(node.op_type(), "Unsqueeze" | "Squeeze") && node.input.len() == 1 {
+        let move_axes = (target_opset >= 13
+            && matches!(node.op_type(), "Unsqueeze" | "Squeeze" | "ReduceSum"))
+            || (target_opset >= 18
+                && matches!(
+                    node.op_type(),
+                    "ReduceMean"
+                        | "ReduceMax"
+                        | "ReduceMin"
+                        | "ReduceProd"
+                        | "ReduceL1"
+                        | "ReduceL2"
+                        | "ReduceLogSum"
+                        | "ReduceLogSumExp"
+                        | "ReduceSumSquare"
+                ));
+        if move_axes && node.input.len() == 1 {
             if let Some(pos) = node.attribute.iter().position(|a| a.name() == "axes") {
                 let axes = node.attribute.remove(pos).ints;
-                let ax_name = format!("__opset13_axes_{upgraded_axes_idx}");
-                upgraded_axes_idx += 1;
+                let ax_name = format!("__opset{target_opset}_axes_{upgraded_attr_idx}");
+                upgraded_attr_idx += 1;
                 g.initializer.push(proto::TensorProto {
                     dims: vec![axes.len() as i64],
                     data_type: Some(7), // INT64
@@ -2581,13 +2617,47 @@ fn build_qdq_model(
                 });
                 node.input.push(ax_name);
             }
+        } else if target_opset >= 13 && node.op_type() == "Split" && node.input.len() == 1 {
+            if let Some(pos) = node.attribute.iter().position(|a| a.name() == "split") {
+                let split = node.attribute.remove(pos).ints;
+                let sp_name = format!("__opset{target_opset}_split_{upgraded_attr_idx}");
+                upgraded_attr_idx += 1;
+                g.initializer.push(proto::TensorProto {
+                    dims: vec![split.len() as i64],
+                    data_type: Some(7), // INT64
+                    name: Some(sp_name.clone()),
+                    int64_data: split,
+                    ..Default::default()
+                });
+                node.input.push(sp_name);
+            }
         }
     }
+    let mut updated_default_opset = false;
     for op in &mut model.opset_import {
         let dom = op.domain();
-        if (dom.is_empty() || dom == "ai.onnx") && op.version() < 13 {
-            op.version = Some(13);
+        if dom.is_empty() || dom == "ai.onnx" {
+            if op.version() < target_opset {
+                op.version = Some(target_opset);
+            }
+            updated_default_opset = true;
         }
+    }
+    if !updated_default_opset {
+        model.opset_import.push(proto::OperatorSetIdProto {
+            domain: Some(String::new()),
+            version: Some(target_opset),
+        });
+    }
+    let min_ir_version = if target_opset >= 20 {
+        9
+    } else if target_opset >= 17 {
+        8
+    } else {
+        7
+    };
+    if model.ir_version() < min_ir_version {
+        model.ir_version = Some(min_ir_version);
     }
 
     Ok(model)
