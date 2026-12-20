@@ -813,6 +813,32 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                 any_changed = true;
                 continue;
             }
+            GraphOp::MaxSigmoidAttn { .. } if n.inputs.len() == 2 => {
+                // `LowerMacroOpsPattern` splits `guide` along axis 1 into `[1, c_head, n_text]`
+                // heads and feeds them to `MatMul(trans_a=true, trans_b=false)`, so `guide` must
+                // remain in physical NLC `[1, m_heads*c_head, n_text]` layout rather than being
+                // materialized back to `[1, n_text, m_heads*c_head]` by the generic fallback.
+                let feat = views[&n.inputs[0]].tid().unwrap_or(n.inputs[0]);
+                let guide = match views[&n.inputs[1]].clone() {
+                    NdView::Nlc { tid, .. } => tid,
+                    NdView::Direct(tid) => {
+                        let sh = graph.tensors[tid.0].shape.clone();
+                        if sh.len() == 3 && (sh[0] == 1 || sh[1] == 1) {
+                            let t_len = if sh[0] == 1 { sh[1] } else { sh[0] };
+                            any_changed = true;
+                            ensure_nlc_tid(graph, &mut out_nodes, &mut tr_cache, tid, t_len, sh[2])
+                        } else {
+                            tid
+                        }
+                    }
+                    v => v.tid().unwrap_or(n.inputs[1]),
+                };
+                let y = n.outputs[0];
+                let id = push_node(&mut out_nodes, n.name, n.op, vec![feat, guide], vec![y]);
+                emitted_producer.insert(y, id);
+                views.insert(y, NdView::Direct(y));
+                continue;
+            }
             GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Max { .. } => {
                 lower_binary_ew(
                     graph,

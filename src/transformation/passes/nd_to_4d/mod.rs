@@ -1266,4 +1266,74 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn max_sigmoid_attn_keeps_nlc_guide_without_to_nchw_transpose() {
+        use crate::compile_graph_to_rknn;
+        use crate::ir::graph::{DType, QuantParam};
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let tmp = std::env::temp_dir().join("rknpu2c_test_max_sigmoid_attn");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Case 1: guide produced in NLC layout via MatMul ([1, 80, 32] x [128, 32]^T -> [1, 80, 128])
+        // then reshaped to [1, 80, 4, 32] into Einsum("bmchw,bnmc->bmhwn") -> ReduceMax.
+        {
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+            let feat = g.add_tensor("feat".into(), vec![1, 128, 8, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+            let txt = g.add_tensor("txt".into(), vec![1, 80, 32], DType::Int8, q.clone(), TensorRole::Input, None);
+            let w_data = vec![1i8 as u8; 128 * 32];
+            let w = g.add_weight_i8("w", vec![128, 32], vec![0.02; 128], w_data);
+            let guide = g.add_tensor("guide".into(), vec![1, 80, 128], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let f5 = g.add_tensor("f5".into(), vec![1, 4, 32, 8, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let g4 = g.add_tensor("g4".into(), vec![1, 80, 4, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let es = g.add_tensor("es".into(), vec![1, 4, 8, 8, 80], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let out = g.add_tensor("out".into(), vec![1, 4, 8, 8], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.extend([feat, txt]);
+            g.outputs.push(out);
+
+            g.add_node("mm".into(), GraphOp::MatMul { trans_a: false, trans_b: true, scale_mul: 1.0 }, vec![txt, w], vec![guide]);
+            g.add_node("rf".into(), GraphOp::Reshape { target_shape: vec![1, 4, 32, 8, 8] }, vec![feat], vec![f5]);
+            g.add_node("rg".into(), GraphOp::Reshape { target_shape: vec![1, 80, 4, 32] }, vec![guide], vec![g4]);
+            g.add_node("es".into(), GraphOp::Einsum { equation: "bmchw,bnmc->bmhwn".into() }, vec![f5, g4], vec![es]);
+            g.add_node("rm".into(), GraphOp::ReduceMax { axis: 4 }, vec![es], vec![out]);
+
+            let mut g_check = g.clone();
+            assert!(NdTo4dPass.run(&mut g_check, &target).unwrap());
+            let msa = g_check.live_nodes().find(|n| matches!(n.op, GraphOp::MaxSigmoidAttn { .. })).unwrap();
+            assert_eq!(g_check.tensors[msa.inputs[1].0].shape, vec![1, 128, 80]);
+
+            let out_path = tmp.join("max_sigmoid_attn_nlc.rknn");
+            compile_graph_to_rknn(&mut g, &target, &out_path, false, false)
+                .expect("MaxSigmoidAttn with NLC guide must compile without DPU read mismatch");
+            assert!(out_path.exists());
+        }
+
+        // Case 2: guide is a direct 3D input [1, 80, 128] (not yet in NLC layout).
+        {
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+            let feat = g.add_tensor("feat".into(), vec![1, 128, 8, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+            let guide = g.add_tensor("guide".into(), vec![1, 80, 128], DType::Int8, q.clone(), TensorRole::Input, None);
+            let f5 = g.add_tensor("f5".into(), vec![1, 4, 32, 8, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let g4 = g.add_tensor("g4".into(), vec![1, 80, 4, 32], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let es = g.add_tensor("es".into(), vec![1, 4, 8, 8, 80], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let out = g.add_tensor("out".into(), vec![1, 4, 8, 8], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.extend([feat, guide]);
+            g.outputs.push(out);
+
+            g.add_node("rf".into(), GraphOp::Reshape { target_shape: vec![1, 4, 32, 8, 8] }, vec![feat], vec![f5]);
+            g.add_node("rg".into(), GraphOp::Reshape { target_shape: vec![1, 80, 4, 32] }, vec![guide], vec![g4]);
+            g.add_node("es".into(), GraphOp::Einsum { equation: "bmchw,bnmc->bmhwn".into() }, vec![f5, g4], vec![es]);
+            g.add_node("rm".into(), GraphOp::ReduceMax { axis: 4 }, vec![es], vec![out]);
+
+            let out_path = tmp.join("max_sigmoid_attn_direct.rknn");
+            compile_graph_to_rknn(&mut g, &target, &out_path, false, false)
+                .expect("MaxSigmoidAttn with direct 3D guide must transpose to NLC and compile cleanly");
+            assert!(out_path.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
