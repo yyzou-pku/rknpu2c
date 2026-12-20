@@ -300,7 +300,6 @@ pub enum DpuOp {
     ConvPost {
         act: ActKind,
         lut_id: Option<LutId>,
-        out_fp16: bool,
         ew_add: Option<SurfaceId>,
     },
     Elementwise {
@@ -309,7 +308,6 @@ pub enum DpuOp {
         broadcast: EwBroadcast,
         a_ch_offset: u32,
         b_ch_offset: u32,
-        out_fp16: bool,
     },
     Concat,
     SpatialConcat,

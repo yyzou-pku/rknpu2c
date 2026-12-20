@@ -159,15 +159,7 @@ impl SchedulePass for BufferAliasPass {
             if matches!(op.kind, ScheduledOpKind::LutInit { .. }) {
                 continue;
             }
-            let is_graph_out = prog.eng.outputs.iter().any(|s| s.0 == op.io.output_index);
-            let out_sz = if self.fp16_io && is_graph_out {
-                nc1hwc2_bytes(
-                    op.io.output_height,
-                    op.io.output_width,
-                    op.io.output_channels,
-                    DType::Fp16,
-                )
-            } else if let ScheduledOpKind::Concat(c) = &op.kind {
+            let out_sz = if let ScheduledOpKind::Concat(c) = &op.kind {
                 // Each Concat branch writes at a 16-ch aligned `ch_off` stride, so when
                 // branches have non-16-aligned channels (e.g. 51+51+51 -> 64+64+64=192 > 160),
                 // the total physical footprint is sum(align_up(ch_k, 16)), not align_up(sum(ch_k), 16).

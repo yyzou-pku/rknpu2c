@@ -260,7 +260,9 @@ impl SchedulePass for PackCoefsPass {
                         kw: conv.weights_width as usize,
                         stride_x: conv.stride_x as usize,
                         depthwise: conv.depthwise,
-                        fp16_io: !conv.is_deconv && self.fp16_io,
+                        fp16_io: !conv.is_deconv
+                            && op.io.input_dtype == crate::ir::graph::DType::Fp16
+                            && op.io.output_dtype == crate::ir::graph::DType::Fp16,
                         in_scale: op.io.input_scale,
                         in_zp: op.io.input_zp,
                         in_signed: op.io.input_signed,

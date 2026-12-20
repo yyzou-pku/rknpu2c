@@ -1542,7 +1542,15 @@ fn emit_conv_normal(
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
 
-    let fc_fp16_1ch = ctx.fp16_io && !is_deconv && !dw && io.input_channels == 1 && kw == 3 && kh == 3 && sx == 2 && sy == 2;
+    let fc_fp16_1ch = io.input_dtype == crate::ir::graph::DType::Fp16
+        && io.output_dtype == crate::ir::graph::DType::Fp16
+        && !is_deconv
+        && !dw
+        && io.input_channels == 1
+        && kw == 3
+        && kh == 3
+        && sx == 2
+        && sy == 2;
     if fc_fp16_1ch {
         let oc_pad = align_up(oc as usize, 16) as u32;
         let wt_bytes = 9 * oc_pad * 8;

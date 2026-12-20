@@ -22,49 +22,28 @@ impl EnginePass for LayoutPropagationPass {
         let fp16_c2 = target.atomic_bytes / 2;
         let i8_c2 = target.atomic_bytes;
 
-        // 1. Assign exact boundary layouts for external I/O.
-        if self.fp16_io {
-            for &in_sid in &eng.inputs {
-                let consumed_by_i8_to_fp16 = eng.nodes.iter().any(|n| {
-                    n.inputs.contains(&in_sid) && matches!(n.dpu, Some(DpuOp::I8ToFp16))
-                });
-                let sf = &mut eng.surfaces[in_sid.0];
-                if sf.dims_nhwc[3] == 3 && sf.dtype != DType::Fp16 {
-                    sf.layout = SurfaceLayout::Nhwc;
-                } else if !consumed_by_i8_to_fp16 && (sf.dtype == DType::Fp16 || sf.dims_nhwc[3] == 1) {
-                    sf.dtype = DType::Fp16;
-                    sf.layout = if sf.dims_nhwc[3] == 1 {
-                        SurfaceLayout::Nc1hwc2 { c2: 1 }
-                    } else {
-                        SurfaceLayout::Nc1hwc2 { c2: fp16_c2 }
-                    };
-                }
+        // 1. Assign exact boundary layouts strictly from each surface's IR `DType`
+        //    (never mutating `sf.dtype` here; dtype is owned by Graph/Engine IR).
+        for &in_sid in &eng.inputs {
+            let sf = &mut eng.surfaces[in_sid.0];
+            if sf.dtype == DType::Fp16 {
+                sf.layout = if sf.dims_nhwc[3] == 1 {
+                    SurfaceLayout::Nc1hwc2 { c2: 1 }
+                } else {
+                    SurfaceLayout::Nc1hwc2 { c2: fp16_c2 }
+                };
+            } else if sf.dims_nhwc[3] == 3 {
+                sf.layout = SurfaceLayout::Nhwc;
             }
-            for &out_sid in &eng.outputs {
-                let prod_out_fp16 = eng.nodes.iter().any(|n| {
-                    n.outputs.contains(&out_sid)
-                        && matches!(
-                            n.dpu,
-                            Some(DpuOp::ConvPost { out_fp16: true, .. })
-                                | Some(DpuOp::Elementwise { out_fp16: true, .. })
-                        )
-                });
-                let sf = &mut eng.surfaces[out_sid.0];
-                if sf.dtype == DType::Fp16 || prod_out_fp16 {
-                    sf.dtype = DType::Fp16;
-                    sf.layout = if sf.dims_nhwc[1] == 1 && sf.dims_nhwc[2] == 1 {
-                        SurfaceLayout::Linear
-                    } else {
-                        SurfaceLayout::Nc1hwc2 { c2: fp16_c2 }
-                    };
-                }
-            }
-        } else {
-            for &in_sid in &eng.inputs {
-                let sf = &mut eng.surfaces[in_sid.0];
-                if sf.dims_nhwc[3] == 3 {
-                    sf.layout = SurfaceLayout::Nhwc;
-                }
+        }
+        for &out_sid in &eng.outputs {
+            let sf = &mut eng.surfaces[out_sid.0];
+            if sf.dtype == DType::Fp16 {
+                sf.layout = if sf.dims_nhwc[1] == 1 && sf.dims_nhwc[2] == 1 {
+                    SurfaceLayout::Linear
+                } else {
+                    SurfaceLayout::Nc1hwc2 { c2: fp16_c2 }
+                };
             }
         }
 

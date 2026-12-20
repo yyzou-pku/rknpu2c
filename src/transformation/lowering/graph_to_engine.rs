@@ -282,6 +282,7 @@ pub fn lower_graph_to_engine(
                 };
 
                 if fc_fp16_1ch {
+                    eg.surfaces[x_sid.0].dtype = DType::Fp16;
                     let mid_sid = SurfaceId(eg.surfaces.len());
                     let mut mid_sf = eg.surfaces[y_sid.0].clone();
                     mid_sf.id = mid_sid;
@@ -310,7 +311,6 @@ pub fn lower_graph_to_engine(
                         dpu: Some(DpuOp::ConvPost {
                             act: final_act,
                             lut_id: conv_lut_id,
-                            out_fp16: true,
                             ew_add: None,
                         }),
                         ppu: None,
@@ -358,7 +358,6 @@ pub fn lower_graph_to_engine(
                                 Some(DpuOp::ConvPost {
                                     act: ActKind::None,
                                     lut_id: None,
-                                    out_fp16: false,
                                     ew_add: Some(_),
                                 })
                             );
@@ -403,6 +402,9 @@ pub fn lower_graph_to_engine(
                             None
                         }
                     });
+                    if fp16_io && is_last && eg.surfaces[y_sid.0].dims_nhwc[3] <= 16 {
+                        eg.surfaces[y_sid.0].dtype = DType::Fp16;
+                    }
                     let eid = EngineNodeId(eg.nodes.len());
                     eg.nodes.push(EngineNode {
                         id: eid,
@@ -424,7 +426,6 @@ pub fn lower_graph_to_engine(
                         dpu: Some(DpuOp::ConvPost {
                             act: final_act,
                             lut_id: conv_lut_id,
-                            out_fp16: fp16_io && is_last && eg.surfaces[y_sid.0].dims_nhwc[3] <= 16,
                             ew_add: None,
                         }),
                         ppu: None,
@@ -481,7 +482,6 @@ pub fn lower_graph_to_engine(
                                 Some(DpuOp::ConvPost {
                                     act: ActKind::None,
                                     lut_id: None,
-                                    out_fp16: false,
                                     ew_add: None,
                                 }),
                             ) if !cna.is_deconv
@@ -561,7 +561,6 @@ pub fn lower_graph_to_engine(
                             broadcast: bcast,
                             a_ch_offset: 0,
                             b_ch_offset: 0,
-                            out_fp16: false,
                         }),
                         ppu: None,
                         inputs: vec![a, b],
@@ -590,7 +589,6 @@ pub fn lower_graph_to_engine(
                         broadcast: bcast,
                         a_ch_offset: 0,
                         b_ch_offset: 0,
-                        out_fp16: false,
                     }),
                     ppu: None,
                     inputs: vec![a, b],
@@ -646,7 +644,6 @@ pub fn lower_graph_to_engine(
                         broadcast: bcast,
                         a_ch_offset: *a_ch_offset,
                         b_ch_offset: *b_ch_offset,
-                        out_fp16: false,
                     }),
                     ppu: None,
                     inputs: vec![a, b],
@@ -767,7 +764,6 @@ pub fn lower_graph_to_engine(
                     dpu: Some(DpuOp::ConvPost {
                         act: *act,
                         lut_id: deconv_lut_id,
-                        out_fp16: false,
                         ew_add: None,
                     }),
                     ppu: None,
@@ -796,7 +792,6 @@ pub fn lower_graph_to_engine(
                         broadcast: bcast,
                         a_ch_offset: 0,
                         b_ch_offset: 0,
-                        out_fp16: false,
                     }),
                     ppu: None,
                     inputs: vec![a, b],
@@ -843,7 +838,6 @@ pub fn lower_graph_to_engine(
                     dpu: Some(DpuOp::ConvPost {
                         act: ActKind::None,
                         lut_id: None,
-                        out_fp16: false,
                         ew_add: None,
                     }),
                     ppu: None,
@@ -883,7 +877,6 @@ pub fn lower_graph_to_engine(
                     dpu: Some(DpuOp::ConvPost {
                         act: ActKind::None,
                         lut_id: None,
-                        out_fp16: false,
                         ew_add: None,
                     }),
                     ppu: None,
