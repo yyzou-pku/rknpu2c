@@ -52,7 +52,7 @@ scp -r /tmp/rv1126b_suite root@<board>:/tmp/
 /tmp/npu-verify run model.rknn --profile-tasks --top 20
 
 # Per-operator feature-map dump & 3-way (FP32 vs QDQ vs RV1126B NPU) accuracy analysis (no ADB)
-# Step 1 (host): rknpu2c model.onnx model.rknn --cal cal.npy --diag-quant --diag-out diag.json --dump-taps taps/
+# Step 1 (host): rknpu2c model.onnx model.rknn --cal cal.npy --diag-quant diag.json --dump-taps taps/
 # Step 2 (board):
 /root/npu-verify run /userdata/model.rknn --input /userdata/in.f32 --compare-ops /userdata/taps --warmup 0 --iters 1 --top 15
 /root/npu-verify run /userdata/model.rknn --input /userdata/in.f32 --dump-ops /userdata/npu_ops --warmup 0 --iters 1
@@ -116,7 +116,7 @@ The compiler predicts kernel cycles, engine utilization and AXI bandwidth from t
 `--npu-mhz` sets the prediction frequency without changing the board clock.
 
 ```sh
-target/release/rknpu2c model.onnx model.rknn --fp16 --npu-mhz 800 --perfetto model.json
+target/release/rknpu2c model.onnx model.rknn --precision fp16 --npu-mhz 800 --perfetto model.json
 python3 tools/profile_analyze.py trace.csv model.rknn.profile.json --chrome-trace board.json
 ```
 Open the prediction (`model.json`) and board capture (`board.json`) separately in Perfetto.

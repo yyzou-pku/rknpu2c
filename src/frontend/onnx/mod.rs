@@ -18,76 +18,72 @@ use anyhow::{anyhow, bail, Result};
 use ctx::ImportCtx;
 use proto_util::*;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/onnx.rs"));
 }
 
-pub fn load_onnx_to_graph(
-    in_path: &Path,
-    cal_npy: Option<&Path>,
-    cal_method: CalibMethod,
-    save_qdq: Option<&Path>,
-    override_shape: Option<&[usize]>,
-    diag_quant: bool,
-    equalize: bool,
-    ibc: bool,
-) -> Result<Graph> {
-    load_onnx_to_graph_with_diag(
-        in_path,
-        cal_npy,
-        cal_method,
-        save_qdq,
-        override_shape,
-        diag_quant,
-        None,
-        None,
-        equalize,
-        ibc,
-        None,
-        false,
-    )
+/// Options for loading and optionally quantizing an ONNX model into `Graph IR`.
+#[derive(Clone, Debug)]
+pub struct LoadOptions {
+    pub cal: Option<PathBuf>,
+    pub cal_method: CalibMethod,
+    pub save_qdq: Option<PathBuf>,
+    pub input_shape: Option<Vec<usize>>,
+    pub diag_quant: bool,
+    pub diag_out: Option<PathBuf>,
+    pub dump_taps: Option<PathBuf>,
+    pub equalize: bool,
+    pub ibc: bool,
+    pub input_norm: Option<([f32; 3], [f32; 3])>,
+    pub rgb2bgr: bool,
 }
 
-pub fn load_onnx_to_graph_with_diag(
-    in_path: &Path,
-    cal_npy: Option<&Path>,
-    cal_method: CalibMethod,
-    save_qdq: Option<&Path>,
-    override_shape: Option<&[usize]>,
-    diag_quant: bool,
-    diag_out: Option<&Path>,
-    dump_taps: Option<&Path>,
-    equalize: bool,
-    ibc: bool,
-    input_norm: Option<([f32; 3], [f32; 3])>,
-    rgb2bgr: bool,
-) -> Result<Graph> {
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            cal: None,
+            cal_method: CalibMethod::Percentile,
+            save_qdq: None,
+            input_shape: None,
+            diag_quant: false,
+            diag_out: None,
+            dump_taps: None,
+            equalize: false,
+            ibc: false,
+            input_norm: None,
+            rgb2bgr: false,
+        }
+    }
+}
+
+pub fn load_onnx(in_path: &Path, opts: &LoadOptions) -> Result<Graph> {
     let mut model = decode_model(in_path)?;
 
     let mut calib_opt: Option<CalibResult> = None;
     if !is_qdq_model(&model) {
         let g = model.graph.as_ref().ok_or_else(|| anyhow!("ONNX model has no graph"))?;
         let in_vi = g.input.first().ok_or_else(|| anyhow!("ONNX graph has no inputs"))?;
+        let override_shape = opts.input_shape.as_deref();
         let in_shape = override_shape
             .map(|s| s.to_vec())
             .or_else(|| vi_shape(in_vi).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| vec![1, 1, 128, 128]);
         let (qdq_model, calib) = quantize_float_onnx_with_diag(
             model,
-            cal_npy,
-            cal_method,
+            opts.cal.as_deref(),
+            opts.cal_method,
             &in_shape,
             override_shape,
-            save_qdq,
-            diag_quant,
-            diag_out,
-            dump_taps,
-            equalize,
-            ibc,
-            input_norm,
-            rgb2bgr,
+            opts.save_qdq.as_deref(),
+            opts.diag_quant,
+            opts.diag_out.as_deref(),
+            opts.dump_taps.as_deref(),
+            opts.equalize,
+            opts.ibc,
+            opts.input_norm,
+            opts.rgb2bgr,
         )?;
         model = qdq_model;
         calib_opt = Some(calib);
@@ -95,7 +91,7 @@ pub fn load_onnx_to_graph_with_diag(
 
     let fp32_ref = calib_opt.as_ref().map(|c| &c.orig_fp32_consts);
     let mut graph = load_qdq_proto_to_graph_with_fp32(&model, fp32_ref)?;
-    graph.input_norm = input_norm;
+    graph.input_norm = opts.input_norm;
     if let Some(calib) = calib_opt {
         for t in &mut graph.tensors {
             if let Some(&(lo, hi)) = calib.ranges.get(&t.name) {

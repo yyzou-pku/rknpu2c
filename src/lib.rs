@@ -9,7 +9,7 @@ pub mod target;
 pub mod transformation;
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backend::emit::emit_rknn_v1004;
 use crate::ir::graph::Graph;
@@ -32,7 +32,37 @@ use crate::transformation::passes::weight_compress::WeightCompressPass;
 use crate::transformation::passes::{EnginePassManager, GraphPassManager, SchedulePassManager};
 use crate::target::TargetSpec;
 
-/// Run the full 3-tier pass pipeline (`Graph IR` -> `Engine IR` -> `Schedule IR` -> `emit_rknn_v1004`).
+/// Options controlling the 3-tier compilation pipeline (`Graph IR` -> `Engine IR` -> `Schedule IR` -> RKNN).
+#[derive(Clone, Debug)]
+pub struct CompileOptions {
+    pub fp16_io: bool,
+    pub dump_ir: bool,
+    pub fp16_layers: Vec<String>,
+    pub auto_hybrid: bool,
+    pub hybrid_ratio: f32,
+    pub compress_weight: bool,
+    pub emit_profile_meta: bool,
+    pub profile_meta_out: Option<PathBuf>,
+    pub perfetto: Option<PathBuf>,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            fp16_io: false,
+            dump_ir: false,
+            fp16_layers: Vec::new(),
+            auto_hybrid: false,
+            hybrid_ratio: 0.25,
+            compress_weight: false,
+            emit_profile_meta: false,
+            profile_meta_out: None,
+            perfetto: None,
+        }
+    }
+}
+
+/// Convenience wrapper for the default 3-tier pass pipeline.
 pub fn compile_graph_to_rknn(
     graph: &mut Graph,
     target: &TargetSpec,
@@ -40,58 +70,24 @@ pub fn compile_graph_to_rknn(
     fp16_io: bool,
     dump_ir: bool,
 ) -> Result<()> {
-    compile_graph_to_rknn_mixed(
+    compile_graph(
         graph,
         target,
         out_rknn,
-        fp16_io,
-        dump_ir,
-        &[],
-        false,
-        0.25,
-        false,
-        false,
-        None,
+        &CompileOptions {
+            fp16_io,
+            dump_ir,
+            ..Default::default()
+        },
     )
 }
 
-/// Run the full 3-tier pass pipeline with optional FP16 mixed-precision layer promotion,
-/// optional lossless hardware weight compression, and optional profiling marker injection.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_graph_to_rknn_mixed(
+/// Run the full 3-tier pass pipeline (`Graph IR` -> `Engine IR` -> `Schedule IR` -> `emit_rknn_v1004`).
+pub fn compile_graph(
     graph: &mut Graph,
     target: &TargetSpec,
     out_rknn: &Path,
-    fp16_io: bool,
-    dump_ir: bool,
-    fp16_layers: &[String],
-    auto_hybrid: bool,
-    hybrid_ratio: f32,
-    compress_weight: bool,
-    emit_profile_meta: bool,
-    profile_meta_out: Option<&Path>,
-) -> Result<()> {
-    compile_graph_with_outputs(
-        graph, target, out_rknn, fp16_io, dump_ir, fp16_layers, auto_hybrid,
-        hybrid_ratio, compress_weight, emit_profile_meta, profile_meta_out, None,
-    )
-}
-
-/// Compile with independent board metadata and model timeline outputs.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_graph_with_outputs(
-    graph: &mut Graph,
-    target: &TargetSpec,
-    out_rknn: &Path,
-    fp16_io: bool,
-    dump_ir: bool,
-    fp16_layers: &[String],
-    auto_hybrid: bool,
-    hybrid_ratio: f32,
-    compress_weight: bool,
-    emit_profile_meta: bool,
-    profile_meta_out: Option<&Path>,
-    perfetto: Option<&Path>,
+    opts: &CompileOptions,
 ) -> Result<()> {
     // Level 1: Graph IR passes
     let mut gpm = GraphPassManager::new();
@@ -99,37 +95,37 @@ pub fn compile_graph_with_outputs(
     register_canonicalize_passes(&mut gpm);
     gpm.add(ActivationFusionPass);
     register_post_fusion_passes(&mut gpm);
-    if !fp16_layers.is_empty() || auto_hybrid {
+    if !opts.fp16_layers.is_empty() || opts.auto_hybrid {
         gpm.add(MixedPrecisionPass::new(
-            fp16_layers.iter().cloned(),
-            auto_hybrid,
-            hybrid_ratio,
-            fp16_io,
+            opts.fp16_layers.iter().cloned(),
+            opts.auto_hybrid,
+            opts.hybrid_ratio,
+            opts.fp16_io,
         ));
     }
-    gpm.run(graph, target, dump_ir)?;
+    gpm.run(graph, target, opts.dump_ir)?;
 
     // Level 2: Engine IR passes
-    let mut eng = lower_graph_to_engine(graph, target, fp16_io)?;
+    let mut eng = lower_graph_to_engine(graph, target, opts.fp16_io)?;
     let mut epm = EnginePassManager::new();
-    epm.add(LayoutPropagationPass { fp16_io });
+    epm.add(LayoutPropagationPass { fp16_io: opts.fp16_io });
     epm.add(LutCanonicalizePass);
-    epm.run(&mut eng, target, dump_ir)?;
+    epm.run(&mut eng, target, opts.dump_ir)?;
 
     // Level 3: Schedule IR passes
     let mut sched = ScheduledProgram::from_engine(&eng, graph)?;
     let mut spm = SchedulePassManager::new();
-    spm.add(PackCoefsPass { fp16_io });
-    spm.add(BufferAliasPass { fp16_io });
+    spm.add(PackCoefsPass { fp16_io: opts.fp16_io });
+    spm.add(BufferAliasPass { fp16_io: opts.fp16_io });
     spm.add(TaskSplitPass);
     spm.add(NbufWrbPass);
-    if compress_weight {
+    if opts.compress_weight {
         spm.add(WeightCompressPass);
     }
-    spm.add(ArenaLayoutPass { fp16_io });
-    spm.run(&mut sched, target, dump_ir)?;
+    spm.add(ArenaLayoutPass { fp16_io: opts.fp16_io });
+    spm.run(&mut sched, target, opts.dump_ir)?;
 
-    if let Some(path) = perfetto {
+    if let Some(path) = opts.perfetto.as_deref() {
         backend::profile::write_perfetto(&sched, target, out_rknn, path)?;
     }
 
@@ -138,9 +134,9 @@ pub fn compile_graph_with_outputs(
         &sched,
         target,
         out_rknn,
-        fp16_io,
-        emit_profile_meta,
-        profile_meta_out,
+        opts.fp16_io,
+        opts.emit_profile_meta,
+        opts.profile_meta_out.as_deref(),
     )?;
     Ok(())
 }

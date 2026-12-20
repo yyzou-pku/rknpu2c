@@ -92,11 +92,11 @@ Transformer / ViT mixed-precision compilation (auto-promoting the top 15% most s
 ```bash
 ./target/release/rknpu2c clip_images.onnx clip_images.rknn \
   --cal clip_sample.npy \
-  --auto-hybrid \
+  --precision hybrid \
   --hybrid-ratio 0.15
 ```
 
-Run `./target/release/rknpu2c --help` to see all CLI options (including `--diag-quant`, `--fp16-layers`, `--fp16-io`, `--rgb2bgr`, `--save-qdq`, and `--dump-ir`).
+Run `./target/release/rknpu2c --help` to see all CLI options (including `--precision`, `--fp16-layers`, `--diag-quant`, `--rgb2bgr`, `--save-qdq`, and `--dump-ir`).
 
 ---
 
