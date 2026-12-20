@@ -437,6 +437,64 @@ fn surface_io_meta(eng: &EngineGraph, in_sid: usize, out_sid: usize) -> TensorIo
     }
 }
 
+/// Returns `true` iff `eng.inputs[0]` can safely fold `eng.input_norm` into hardware
+/// `CNA_CVT` (`uint8 [0..255]` input buffer).
+///
+/// Because `emit.rs` exports `IN[0]` as raw `Uint8 (scale=1, zp=0)` whenever any Conv
+/// enables `CNA_CVT`, **every** consumer of `IN[0]` must be an INT8 `Conv` reading
+/// `IN[0]` solely as its primary CNA activation input. If any consumer is a PPU op
+/// (e.g. `MaxPool`), DPU op (`Add`, `Concat`, `I8ToFp16`), fused `ew_add` residual,
+/// dynamic weight, FP16 Conv, or `Deconv`, folding `CNA_CVT` would cause those
+/// consumers to misinterpret raw `uint8` pixels as pre-normalized `int8`.
+fn can_fold_cna_input_norm(eng: &EngineGraph) -> bool {
+    if eng.input_norm.is_none() {
+        return false;
+    }
+    let Some(&in0_sid) = eng.inputs.first() else {
+        return false;
+    };
+    let in0 = &eng.surfaces[in0_sid.0];
+    if in0.dims_nhwc[3] != 3 || in0.dtype == DType::Fp16 || eng.outputs.contains(&in0_sid) {
+        return false;
+    }
+    let mut has_consumer = false;
+    for node in &eng.nodes {
+        let ew_add_sid = match &node.dpu {
+            Some(DpuOp::ConvPost { ew_add, .. }) => *ew_add,
+            _ => None,
+        };
+        let dyn_wt_sid = node
+            .cna_core
+            .as_ref()
+            .and_then(|c| c.dynamic_weight)
+            .map(|(sid, _, _)| sid);
+        let reads_in0 = node.inputs.contains(&in0_sid)
+            || ew_add_sid == Some(in0_sid)
+            || dyn_wt_sid == Some(in0_sid);
+        if !reads_in0 {
+            continue;
+        }
+        has_consumer = true;
+        let Some(cna) = &node.cna_core else {
+            return false;
+        };
+        if !matches!(node.dpu, Some(DpuOp::ConvPost { .. })) {
+            return false;
+        }
+        if node.inputs.first() != Some(&in0_sid)
+            || node.inputs[1..].contains(&in0_sid)
+            || ew_add_sid == Some(in0_sid)
+            || dyn_wt_sid == Some(in0_sid)
+            || cna.is_deconv
+            || cna.in_ch_offset != 0
+            || cna.in_byte_offset != 0
+        {
+            return false;
+        }
+    }
+    has_consumer
+}
+
 fn lower_engine_node(
     node: &EngineNode,
     eng: &EngineGraph,
@@ -742,6 +800,7 @@ fn lower_engine_node(
                 });
                 let conv_input_norm = if eng.inputs.first() == Some(&node.inputs[0])
                     && io.input_channels == 3
+                    && can_fold_cna_input_norm(eng)
                 {
                     eng.input_norm
                 } else {
@@ -943,5 +1002,118 @@ mod tests {
         assert!(is_fc_3x3_rgb(&io, &conv3x3));
         assert!(is_fc_4x4_rgb(&io, &conv4x4));
         assert!(is_tight_rgb_conv(&io, &conv3x3));
+    }
+
+    #[test]
+    fn cna_input_norm_requires_all_in0_consumers_to_be_eligible_convs() {
+        use crate::ir::engine::{
+            CnaCoreDesc, EngineNode, EngineNodeId, MemoryDomain, PpuDesc, SurfaceId, SurfaceTensor,
+            TilePlan, WeightLayout,
+        };
+        use crate::ir::graph::QuantParam;
+
+        let make_surf = |id: usize, dims_nhwc: [u32; 4], dtype: DType| SurfaceTensor {
+            id: SurfaceId(id),
+            name: format!("s{id}"),
+            dims_nhwc,
+            dtype,
+            layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            domain: MemoryDomain::DdrScratch,
+            quant: QuantParam::PerTensor { scale: 0.02, zp: 0 },
+            byte_size: 16 * dims_nhwc[1] * dims_nhwc[2],
+            line_stride: dims_nhwc[2] * 16,
+            surf_stride: dims_nhwc[1] * dims_nhwc[2] * 16,
+            ch_offset: 0,
+            parent: None,
+            live_range: (0, 1),
+            offset: 0,
+        };
+        let make_conv = |id: usize, in_s: SurfaceId, out_s: SurfaceId, ew_add: Option<SurfaceId>| {
+            EngineNode {
+                id: EngineNodeId(id),
+                name: format!("conv_{id}"),
+                cna_core: Some(CnaCoreDesc {
+                    weight_surface: SurfaceId(1),
+                    bias_surface: SurfaceId(1),
+                    weight_layout: WeightLayout::CbufStandard,
+                    stride: [1, 1],
+                    pads: [1, 1, 1, 1],
+                    depthwise: false,
+                    is_deconv: false,
+                    pointwise: false,
+                    in_ch_offset: 0,
+                    in_byte_offset: 0,
+                    in_view_override: None,
+                    dynamic_weight: None,
+                }),
+                dpu: Some(DpuOp::ConvPost {
+                    act: ActKind::None,
+                    lut_id: None,
+                    ew_add,
+                }),
+                ppu: None,
+                inputs: vec![in_s],
+                outputs: vec![out_s],
+                tile_plan: TilePlan::Full,
+            }
+        };
+
+        let mut eng = EngineGraph::default();
+        eng.input_norm = Some(([123.675, 116.28, 103.53], [58.395, 57.12, 57.375]));
+        eng.surfaces.push(make_surf(0, [1, 16, 16, 3], DType::Int8));
+        eng.surfaces.push(make_surf(1, [16, 3, 3, 3], DType::Int8));
+        eng.surfaces.push(make_surf(2, [1, 16, 16, 16], DType::Int8));
+        eng.surfaces.push(make_surf(3, [1, 8, 8, 3], DType::Int8));
+        eng.inputs.push(SurfaceId(0));
+        eng.outputs.push(SurfaceId(2));
+
+        // 1. Single eligible Conv consumer -> allowed
+        eng.nodes.push(make_conv(0, SurfaceId(0), SurfaceId(2), None));
+        assert!(can_fold_cna_input_norm(&eng));
+
+        // 2. Two eligible Conv consumers -> allowed
+        eng.nodes.push(make_conv(1, SurfaceId(0), SurfaceId(3), None));
+        assert!(can_fold_cna_input_norm(&eng));
+
+        // 3. Adding a PPU MaxPool consumer on IN[0] -> must disable CNA_CVT folding
+        eng.nodes[1] = EngineNode {
+            id: EngineNodeId(1),
+            name: "in_maxpool".into(),
+            cna_core: None,
+            dpu: None,
+            ppu: Some(PpuDesc {
+                kernel: [2, 2],
+                stride: [2, 2],
+                pads: [0, 0, 0, 0],
+                flying_from_dpu: false,
+            }),
+            inputs: vec![SurfaceId(0)],
+            outputs: vec![SurfaceId(3)],
+            tile_plan: TilePlan::Full,
+        };
+        assert!(!can_fold_cna_input_norm(&eng));
+
+        // 4. Adding a DPU Concat consumer on IN[0] -> must disable CNA_CVT folding
+        eng.nodes[1] = EngineNode {
+            id: EngineNodeId(1),
+            name: "in_concat".into(),
+            cna_core: None,
+            dpu: Some(DpuOp::Concat),
+            ppu: None,
+            inputs: vec![SurfaceId(2), SurfaceId(0)],
+            outputs: vec![SurfaceId(3)],
+            tile_plan: TilePlan::Full,
+        };
+        assert!(!can_fold_cna_input_norm(&eng));
+
+        // 5. Fused residual ew_add reading IN[0] -> must disable CNA_CVT folding
+        eng.nodes.pop();
+        eng.nodes[0] = make_conv(0, SurfaceId(0), SurfaceId(2), Some(SurfaceId(0)));
+        assert!(!can_fold_cna_input_norm(&eng));
+
+        // 6. IN[0] also a graph output -> must disable CNA_CVT folding
+        eng.nodes[0] = make_conv(0, SurfaceId(0), SurfaceId(2), None);
+        eng.outputs.push(SurfaceId(0));
+        assert!(!can_fold_cna_input_norm(&eng));
     }
 }
