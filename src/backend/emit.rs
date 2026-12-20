@@ -50,6 +50,7 @@ pub fn emit_rknn_v1004(
     let mut tasks_buf = vec![0u8; task_size];
 
     let mut g = 0usize;
+    let mut prev_was_resize = false;
     let mut op_metas: Vec<RknnOpMeta> = Vec::with_capacity(num_ops);
     let mut op_i = 0usize;
     while op_i < num_ops {
@@ -208,11 +209,14 @@ pub fn emit_rknn_v1004(
         for ((cur_op_i, task_k), coissue) in step_tasks {
             let cur_op = &prog.ops[cur_op_i];
             let task = &cur_op.tasks[task_k];
+            let is_resize = matches!(cur_op.kind, ScheduledOpKind::Resize);
             let ctx = EmitCtx {
                 luts: &prog.eng.luts,
                 fp16_io,
                 is_last_op: cur_op_i + 1 == num_ops,
+                sync_before: prev_was_resize && !is_resize,
             };
+            prev_was_resize = is_resize;
             let input_b_addr = match &cur_op.kind {
                 ScheduledOpKind::Elementwise(ew) => {
                     if ew.input_b_is_const {
@@ -296,6 +300,7 @@ pub fn emit_rknn_v1004(
                     luts: &prog.eng.luts,
                     fp16_io,
                     is_last_op: false,
+                    sync_before: false,
                 };
                 let mut mp_regs =
                     emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &mp_addrs, &mp_ctx);

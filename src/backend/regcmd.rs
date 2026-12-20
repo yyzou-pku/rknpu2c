@@ -69,6 +69,10 @@ pub struct EmitCtx<'a> {
     pub luts: &'a [LutSpec],
     pub fp16_io: bool,
     pub is_last_op: bool,
+    /// Emit a leading `TARGET_PC_SYNC` before programming this task's registers
+    /// (used when exiting a `Resize` unpooling sequence so non-ping-ponged DPU
+    /// registers `0x4050/0x5044/0x5048` are not overwritten mid-flight).
+    pub sync_before: bool,
 }
 
 fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
@@ -2535,6 +2539,9 @@ pub fn emit_regcmd_f3(
         unimplemented!("{e}");
     }
     let mut regs = Vec::with_capacity(140);
+    if ctx.sync_before {
+        RegCmdBuf::new(&mut regs).pc_sync();
+    }
     match kind {
         ScheduledOpKind::LutInit { lut_id, sync_prev } => {
             emit_lut_init(&ctx.luts[lut_id.0], *sync_prev, addrs, &mut regs)
@@ -2730,7 +2737,7 @@ mod tests {
             bias_addr: 0x0050_0000,
             dcomp: None,
         };
-        let ctx = EmitCtx { luts: &[], fp16_io: false, is_last_op: false };
+        let ctx = EmitCtx { luts: &[], fp16_io: false, is_last_op: false, sync_before: false };
         let base_task = SplitTask {
             num: 0,
             input_banks: 4,
@@ -2906,7 +2913,7 @@ mod tests {
             oflow_val: 32767,
         };
         let luts = [lut];
-        let lut_ctx = EmitCtx { luts: &luts, fp16_io: false, is_last_op: false };
+        let lut_ctx = EmitCtx { luts: &luts, fp16_io: false, is_last_op: false, sync_before: false };
 
         let w_lut_init = emit_regcmd_f3(
             &i8_io,

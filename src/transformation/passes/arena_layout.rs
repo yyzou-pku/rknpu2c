@@ -31,14 +31,18 @@ impl SchedulePass for ArenaLayoutPass {
             bias_addr: 0,
             dcomp: None,
         };
+        let mut prev_was_resize = false;
         for ((op_i, task_k), coissue) in prog.emit_task_schedule() {
             let op = &prog.ops[op_i];
             let task = &op.tasks[task_k];
+            let is_resize = matches!(op.kind, ScheduledOpKind::Resize);
             let ctx = EmitCtx {
                 luts: &prog.eng.luts,
                 fp16_io: self.fp16_io,
                 is_last_op: op_i + 1 == num_ops,
+                sync_before: prev_was_resize && !is_resize,
             };
+            prev_was_resize = is_resize;
             let mut raw_u64 =
                 emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx).len() as u32;
             if let Some((mp_i, mp_k)) = coissue {
@@ -48,6 +52,7 @@ impl SchedulePass for ArenaLayoutPass {
                     luts: &prog.eng.luts,
                     fp16_io: self.fp16_io,
                     is_last_op: false,
+                    sync_before: false,
                 };
                 let mp_u64 =
                     emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &dummy_addrs, &mp_ctx).len()
