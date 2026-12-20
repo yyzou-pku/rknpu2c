@@ -1053,6 +1053,8 @@ dependencies = [
  "prost 0.13.5",
  "prost-build",
  "rknpu-pac",
+ "serde",
+ "serde_json",
  "tract-onnx",
 ]
 
@@ -1517,6 +1519,7 @@ dependencies = [
  "clap",
  "prost 0.13.5",
  "rknpu2c",
+ "serde_json",
  "tract-onnx",
 ]
 

@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
-use rknpu2c::compile_graph_to_rknn_mixed;
+use rknpu2c::compile_graph_with_outputs;
 use rknpu2c::frontend::onnx::load_onnx_to_graph_with_diag;
 use rknpu2c::frontend::quantize::CalibMethod;
 use rknpu2c::target::TargetSpec;
@@ -115,6 +115,10 @@ struct Cli {
     /// Optional path for the profiling sidecar JSON (defaults to <output>.profile.json)
     #[arg(long)]
     profile_meta: Option<PathBuf>,
+
+    /// Write the predicted F3 kernel and resource timeline as Perfetto trace JSON.
+    #[arg(long, value_name = "PATH")]
+    perfetto: Option<PathBuf>,
 }
 
 fn parse_norm3(s: &str, flag: &str) -> Result<[f32; 3]> {
@@ -131,6 +135,13 @@ fn parse_norm3(s: &str, flag: &str) -> Result<[f32; 3]> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(path) = &cli.perfetto {
+        let mut default_meta = cli.output.as_os_str().to_owned();
+        default_meta.push(".profile.json");
+        let meta = cli.profile_meta.as_deref().unwrap_or(std::path::Path::new(&default_meta));
+        anyhow::ensure!(path != &cli.input && path != &cli.output && path != meta,
+            "Use a separate Perfetto output path");
+    }
     let mut target = TargetSpec::from_name(&cli.soc)?;
     if let Some(mhz) = cli.npu_mhz {
         target.npu_mhz = mhz;
@@ -192,7 +203,7 @@ fn main() -> Result<()> {
     };
     let fp16_io = cli.fp16_io || cli.fp16;
 
-    compile_graph_to_rknn_mixed(
+    compile_graph_with_outputs(
         &mut graph,
         &target,
         &cli.output,
@@ -204,6 +215,7 @@ fn main() -> Result<()> {
         cli.compress_weight,
         cli.profile || cli.npu_mhz.is_some(),
         cli.profile_meta.as_deref(),
+        cli.perfetto.as_deref(),
     )?;
     Ok(())
 }

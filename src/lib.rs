@@ -71,6 +71,28 @@ pub fn compile_graph_to_rknn_mixed(
     emit_profile_meta: bool,
     profile_meta_out: Option<&Path>,
 ) -> Result<()> {
+    compile_graph_with_outputs(
+        graph, target, out_rknn, fp16_io, dump_ir, fp16_layers, auto_hybrid,
+        hybrid_ratio, compress_weight, emit_profile_meta, profile_meta_out, None,
+    )
+}
+
+/// Compile with independent board metadata and model timeline outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_graph_with_outputs(
+    graph: &mut Graph,
+    target: &TargetSpec,
+    out_rknn: &Path,
+    fp16_io: bool,
+    dump_ir: bool,
+    fp16_layers: &[String],
+    auto_hybrid: bool,
+    hybrid_ratio: f32,
+    compress_weight: bool,
+    emit_profile_meta: bool,
+    profile_meta_out: Option<&Path>,
+    perfetto: Option<&Path>,
+) -> Result<()> {
     // Level 1: Graph IR passes
     let mut gpm = GraphPassManager::new();
     gpm.add(NdTo4dPass);
@@ -106,6 +128,10 @@ pub fn compile_graph_to_rknn_mixed(
     }
     spm.add(ArenaLayoutPass { fp16_io });
     spm.run(&mut sched, target, dump_ir)?;
+
+    if let Some(path) = perfetto {
+        backend::profile::write_perfetto(&sched, target, out_rknn, path)?;
+    }
 
     // Pure Backend Emit
     emit_rknn_v1004(

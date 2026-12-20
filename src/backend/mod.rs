@@ -14,3 +14,4 @@ pub mod profile;
 pub mod regcmd;
 pub mod rknn_export;
 pub mod task_split;
+pub mod performance;

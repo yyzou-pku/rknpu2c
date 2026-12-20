@@ -10,7 +10,8 @@
 use crate::ir::graph::{ActKind, DType};
 use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram};
 use anyhow::Result;
-use std::fmt::Write as _;
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::path::Path;
 
 fn format_op_type(k: &ScheduledOpKind) -> String {
@@ -67,26 +68,6 @@ fn format_op_type(k: &ScheduledOpKind) -> String {
         ScheduledOpKind::Fp16ToI8 { .. } => "FP16ToI8".to_string(),
         ScheduledOpKind::I8ToFp16 => "I8ToFP16".to_string(),
     }
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 struct OpSpanMeta {
@@ -155,32 +136,11 @@ fn op_cost(op: &crate::ir::schedule::ScheduledOp) -> (u64, u64, u64, &'static st
     (macs, weight_bytes, act_bytes, dtype, is_dw, oh * ow, oc)
 }
 
-/// Serialize zero-instrumentation per-operator profiling metadata (`*.profile.json`)
-/// directly from `ScheduledProgram` without modifying a single byte of the `.rknn`.
-pub fn write_schedule_profile_json(
-    prog: &ScheduledProgram<'_>,
-    out_rknn: &Path,
-    meta_path: &Path,
-    fp16_io: bool,
-) -> Result<()> {
-    write_schedule_profile_json_for_target(
-        prog,
-        out_rknn,
-        meta_path,
-        fp16_io,
-        &crate::target::TargetSpec::rv1126b(),
-    )
-}
+mod perfetto;
+pub(crate) use perfetto::write_perfetto;
 
-pub(crate) fn write_schedule_profile_json_for_target(
-    prog: &ScheduledProgram<'_>,
-    out_rknn: &Path,
-    meta_path: &Path,
-    fp16_io: bool,
-    target: &crate::target::TargetSpec,
-) -> Result<()> {
+fn schedule_spans(prog: &ScheduledProgram<'_>) -> Vec<OpSpanMeta> {
     let num_ops = prog.ops.len();
-    let total_tasks = prog.task_packed.len();
     let mut spans: Vec<OpSpanMeta> = Vec::new();
     let mut g = 0usize;
     let mut emitted_op_idx = 0u32;
@@ -270,111 +230,116 @@ pub(crate) fn write_schedule_profile_json_for_target(
         };
     }
 
+    spans
+}
+
+/// Serialize zero-instrumentation per-operator profiling metadata (`*.profile.json`)
+/// directly from `ScheduledProgram` without modifying a single byte of the `.rknn`.
+pub fn write_schedule_profile_json(
+    prog: &ScheduledProgram<'_>,
+    out_rknn: &Path,
+    meta_path: &Path,
+    fp16_io: bool,
+) -> Result<()> {
+    write_schedule_profile_json_for_target(
+        prog,
+        out_rknn,
+        meta_path,
+        fp16_io,
+        &crate::target::TargetSpec::rv1126b(),
+    )
+}
+
+pub(crate) fn write_schedule_profile_json_for_target(
+    prog: &ScheduledProgram<'_>,
+    out_rknn: &Path,
+    meta_path: &Path,
+    fp16_io: bool,
+    target: &crate::target::TargetSpec,
+) -> Result<()> {
+    let total_tasks = prog.task_packed.len();
+    let spans = schedule_spans(prog);
     let model_name = out_rknn
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model.rknn")
         .to_string();
 
-    let mut s = String::with_capacity(spans.len() * 256 + 512);
-    writeln!(s, "{{").unwrap();
-    writeln!(s, "  \"schema_version\": 2,").unwrap();
-    writeln!(s, "  \"mode\": \"pc_status\",").unwrap();
-    writeln!(s, "  \"model\": {},", json_escape(&model_name)).unwrap();
-    writeln!(s, "  \"total_tasks\": {},", total_tasks).unwrap();
-    crate::backend::performance::write_profile(&mut s, prog, fp16_io, target);
-    writeln!(s, "  \"spans\": [").unwrap();
-    for (si, sp) in spans.iter().enumerate() {
-        writeln!(s, "    {{").unwrap();
-        writeln!(s, "      \"span_idx\": {},", sp.span_idx).unwrap();
-        writeln!(s, "      \"task_start\": {},", sp.task_start).unwrap();
-        writeln!(s, "      \"task_end\": {},", sp.task_end).unwrap();
-        writeln!(s, "      \"task_count\": {},", sp.task_count).unwrap();
-        writeln!(s, "      \"dtype\": {},", json_escape(sp.dtype)).unwrap();
-        writeln!(s, "      \"is_depthwise\": {},", sp.is_depthwise).unwrap();
-        // Geometry belongs to the leading scheduled op of a composite span.
-        let op = &prog.ops[sp.schedule_idx];
-        let io = &op.io;
-        writeln!(
-            s,
-            "      \"input_chw\": [{}, {}, {}],",
-            io.input_channels, io.input_height, io.input_width
-        )
-        .unwrap();
-        match &op.kind {
-            ScheduledOpKind::Conv(c) => {
-                writeln!(
-                    s,
-                    "      \"kernel\": [{}, {}],",
-                    c.weights_height, c.weights_width
-                )
-                .unwrap();
-                writeln!(s, "      \"stride\": [{}, {}],", c.stride_y, c.stride_x).unwrap();
-                writeln!(
-                    s,
-                    "      \"static_uncompressed_weights\": {},",
-                    c.dynamic_weight.is_none() && op.packed.dcomp.is_none()
-                )
-                .unwrap();
-                writeln!(s, "      \"pads\": {:?},", c.pads).unwrap();
-                writeln!(
-                    s,
-                    "      \"uses_wrb\": {},",
-                    c.wrb_in.is_some() || c.wrb_out.is_some()
-                )
-                .unwrap();
-            }
-            ScheduledOpKind::MaxPool(p) => {
-                writeln!(s, "      \"kernel\": [{}, {}],", p.kh, p.kw).unwrap();
-                writeln!(s, "      \"stride\": [{}, {}],", p.stride_y, p.stride_x).unwrap();
-                writeln!(
-                    s,
-                    "      \"pads\": [{}, {}, {}, {}],",
-                    p.pad_top, p.pad_left, p.pad_bottom, p.pad_right
-                )
-                .unwrap();
-            }
-            ScheduledOpKind::Elementwise(e) => {
-                writeln!(
-                    s,
-                    "      \"same_input\": {},",
-                    !e.input_b_is_const && e.input_b_index == io.input_index
-                )
-                .unwrap();
-            }
-            _ => {}
-        }
-        writeln!(s, "      \"out_pixels\": {},", sp.out_pixels).unwrap();
-        writeln!(s, "      \"out_channels\": {},", sp.out_channels).unwrap();
-        writeln!(s, "      \"macs\": {},", sp.macs).unwrap();
-        writeln!(s, "      \"weight_bytes\": {},", sp.weight_bytes).unwrap();
-        writeln!(s, "      \"act_bytes\": {},", sp.act_bytes).unwrap();
-        writeln!(
-            s,
-            "      \"ops\": [{{\"op_idx\": {}, \"op_type\": {}, \"name\": {}, \"tasks\": {}, \"macs\": {}, \"weight_bytes\": {}, \"act_bytes\": {}}}]",
-            sp.op_idx,
-            json_escape(&sp.op_type),
-            json_escape(&sp.op_name),
-            sp.task_count,
-            sp.macs,
-            sp.weight_bytes,
-            sp.act_bytes
-        )
-        .unwrap();
-        if si + 1 < spans.len() {
-            writeln!(s, "    }},").unwrap();
-        } else {
-            writeln!(s, "    }}").unwrap();
-        }
+    #[derive(Serialize)]
+    struct ScheduleProfile {
+        schema_version: u8,
+        mode: &'static str,
+        model: String,
+        total_tasks: usize,
+        f3: super::performance::F3Profile,
+        spans: Vec<Value>,
     }
-    writeln!(s, "  ]").unwrap();
-    writeln!(s, "}}").unwrap();
-    std::fs::write(meta_path, s)?;
+
+    let profile = ScheduleProfile {
+        schema_version: 2,
+        mode: "pc_status",
+        model: model_name,
+        total_tasks,
+        f3: super::performance::profile(prog, fp16_io, target),
+        spans: spans.iter().map(|sp| sp.metadata(prog)).collect(),
+    };
+    std::fs::write(meta_path, serde_json::to_vec(&profile)?)?;
     eprintln!(
-        "[profile:meta] wrote {} operator spans ({} tasks, zero instrumentation) -> {}",
+        "[profile:meta] wrote {} operator spans ({} tasks) -> {}",
         spans.len(),
         total_tasks,
         meta_path.display()
     );
     Ok(())
+}
+
+impl OpSpanMeta {
+    fn metadata(&self, prog: &ScheduledProgram<'_>) -> Value {
+        // Geometry belongs to the leading scheduled op of a composite span.
+        let op = &prog.ops[self.schedule_idx];
+        let io = &op.io;
+        let mut span = json!({
+            "span_idx": self.span_idx,
+            "task_start": self.task_start,
+            "task_end": self.task_end,
+            "task_count": self.task_count,
+            "dtype": self.dtype,
+            "is_depthwise": self.is_depthwise,
+            "input_chw": [io.input_channels, io.input_height, io.input_width],
+            "out_pixels": self.out_pixels,
+            "out_channels": self.out_channels,
+            "macs": self.macs,
+            "weight_bytes": self.weight_bytes,
+            "act_bytes": self.act_bytes,
+            "ops": [{
+                "op_idx": self.op_idx,
+                "op_type": self.op_type,
+                "name": self.op_name,
+                "tasks": self.task_count,
+                "macs": self.macs,
+                "weight_bytes": self.weight_bytes,
+                "act_bytes": self.act_bytes,
+            }],
+        });
+        match &op.kind {
+            ScheduledOpKind::Conv(c) => {
+                span["kernel"] = json!([c.weights_height, c.weights_width]);
+                span["stride"] = json!([c.stride_y, c.stride_x]);
+                span["static_uncompressed_weights"] =
+                    json!(c.dynamic_weight.is_none() && op.packed.dcomp.is_none());
+                span["pads"] = json!(c.pads);
+                span["uses_wrb"] = json!(c.wrb_in.is_some() || c.wrb_out.is_some());
+            }
+            ScheduledOpKind::MaxPool(p) => {
+                span["kernel"] = json!([p.kh, p.kw]);
+                span["stride"] = json!([p.stride_y, p.stride_x]);
+                span["pads"] = json!([p.pad_top, p.pad_left, p.pad_bottom, p.pad_right]);
+            }
+            ScheduledOpKind::Elementwise(e) => {
+                span["same_input"] = json!(!e.input_b_is_const && e.input_b_index == io.input_index);
+            }
+            _ => {}
+        }
+        span
+    }
 }

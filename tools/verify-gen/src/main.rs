@@ -868,27 +868,23 @@ fn emit_model_layer_prefixes(
 }
 
 fn write_manifest(out_dir: &Path, cases: &[CaseEntry]) -> Result<()> {
-    let mut json = String::from("{\n  \"cases\": [\n");
-    for (i, c) in cases.iter().enumerate() {
-        let comma = if i + 1 < cases.len() { "," } else { "" };
-        json.push_str(&format!(
-            "    {{\n      \"name\": \"{}\",\n      \"category\": \"{}\",\n      \"rknn\": \"{}.rknn\",\n      \"input\": \"{}.in.f32\",\n      \"fp32_golden\": \"{}.fp32.f32\",\n      \"qdq_golden\": \"{}.qdq.f32\",\n      \"in_shape\": {:?},\n      \"out_shape\": {:?},\n      \"fp16_io\": {},\n      \"min_cos_qdq\": {:.4},\n      \"min_cos_fp32\": {:.4}\n    }}{}\n",
-            c.name,
-            c.category,
-            c.name,
-            c.name,
-            c.name,
-            c.name,
-            c.in_shape,
-            c.out_shape,
-            c.fp16_io,
-            c.min_cos_qdq,
-            c.min_cos_fp32,
-            comma
-        ));
-    }
-    json.push_str("  ]\n}\n");
-    std::fs::write(out_dir.join("manifest.json"), json)?;
+    let entries: Vec<_> = cases.iter().map(|c| {
+        serde_json::json!({
+            "name": c.name,
+            "category": c.category,
+            "rknn": format!("{}.rknn", c.name),
+            "input": format!("{}.in.f32", c.name),
+            "fp32_golden": format!("{}.fp32.f32", c.name),
+            "qdq_golden": format!("{}.qdq.f32", c.name),
+            "in_shape": c.in_shape,
+            "out_shape": c.out_shape,
+            "fp16_io": c.fp16_io,
+            "min_cos_qdq": (f64::from(c.min_cos_qdq) * 1e4).round_ties_even() / 1e4,
+            "min_cos_fp32": (f64::from(c.min_cos_fp32) * 1e4).round_ties_even() / 1e4,
+        })
+    }).collect();
+    let manifest = serde_json::json!({ "cases": entries });
+    std::fs::write(out_dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
     Ok(())
 }
 

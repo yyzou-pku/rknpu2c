@@ -17,6 +17,129 @@ from collections import defaultdict
 from pathlib import Path
 
 
+AXI = ("Feature read", "Feature write", "Weight read")
+
+
+def read_tasks(path, iteration):
+    tasks = {}
+    with path.open() as stream:
+        for row in csv.DictReader(stream):
+            if int(row["iter"]) != iteration:
+                continue
+            idx = int(row["task"])
+            lo, hi = float(row["start_us"]), float(row["end_us"])
+            if idx != len(tasks) or hi < lo or (idx and lo != tasks[idx - 1][1]):
+                raise ValueError(f"Invalid task sequence in {path}")
+            tasks[idx] = (lo, hi, row["start_source"], row["end_source"])
+    if not tasks:
+        raise ValueError(f"No task timings for iteration {iteration} in {path}")
+    return tasks
+
+
+class BoardTrace:
+    def __init__(self, title):
+        self.events = []
+        self.tracks = {}
+        self.add("M", "process_name", args={"name": title})
+
+    def add(self, ph, name, **fields):
+        self.events.append({"pid": 1, "ph": ph, "name": name, **fields})
+
+    def interval(self, track, name, lo, hi, args):
+        if track not in self.tracks:
+            tid = len(self.tracks) + 1
+            self.tracks[track] = tid
+            self.add("M", "thread_name", tid=tid, args={"name": track})
+            self.add("M", "thread_sort_index", tid=tid, args={"sort_index": tid})
+        lo, hi = round(lo, 3), round(hi, 3)
+        if hi < lo:
+            raise ValueError(f"Negative interval on {track}")
+        self.add(
+            "X",
+            name,
+            tid=self.tracks[track],
+            cat=track,
+            ts=lo,
+            dur=round(hi - lo, 3),
+            args=args,
+        )
+
+    def counter(self, name, ts, value):
+        self.add("C", name, ts=round(ts, 3), args={"value": round(value, 4)})
+
+    def save(self, path):
+        # Preserve the shared PC/AXI clock, including any AXI pre-roll.
+        origin = min(e.get("ts", 0) for e in self.events)
+        if origin < 0:
+            for e in self.events:
+                if "ts" in e:
+                    e["ts"] = round(e["ts"] - origin, 3)
+        path.write_text(
+            json.dumps(
+                {"traceEvents": self.events}, allow_nan=False, separators=(",", ":")
+            )
+        )
+
+
+def bandwidth(trace, samples):
+    # The CSV uses interval midpoints. Perfetto holds counters until the next event.
+    last = None
+    names = (*AXI, "Total")
+    for sample in samples:
+        t = sample["t_us"] - sample["dt_us"] / 2
+        if last is not None and t > last + 0.02:
+            for name in names:
+                trace.counter(f"AXI {name} GB/s", last, 0)
+            trace.interval("Capture gaps", "No AXI samples", last, t, {})
+        for name, field in zip(names, ("rd_gbs", "wr_gbs", "wt_gbs", "tot_gbs")):
+            trace.counter(f"AXI {name} GB/s", t, sample[field])
+        last = t + sample["dt_us"]
+    if last is not None:
+        for name in names:
+            trace.counter(f"AXI {name} GB/s", last, 0)
+
+
+def title(span):
+    return f"[{span['span_idx']}] " + " + ".join(
+        f"{op['op_type']} {op['name']}" for op in span["ops"]
+    )
+
+
+def export_board(path, model_name, spans, timings, tasks, samples, iteration):
+    trace = BoardTrace(f"Board · {model_name} · iteration {iteration}")
+    if tasks and len(tasks) != sum(s["task_end"] - s["task_start"] + 1 for s in spans):
+        raise ValueError("Task CSV and kernel map have different task counts")
+    for span in spans:
+        idx = span["span_idx"]
+        first, last = span["task_start"], span["task_end"]
+        lo, hi, _ = timings[idx]
+        if tasks:
+            if abs(tasks[first][0] - lo) > 0.011 or abs(tasks[last][1] - hi) > 0.011:
+                raise ValueError(f"Kernel {idx} and task CSV timing mismatch")
+            lo, hi = tasks[first][0], tasks[last][1]
+        args = {"iteration": iteration, "first_task": first, "last_task": last}
+        if hi == lo:
+            args["resolution"] = "Unresolved transition"
+        trace.interval("Board kernels", title(span), lo, hi, args)
+        if tasks:
+            for t in range(first, last + 1):
+                a, b, left, right = tasks[t]
+                trace.interval(
+                    "Board PC tasks",
+                    f"T{t} · {title(span)}",
+                    a,
+                    b,
+                    {
+                        "task": t,
+                        "kernel": idx,
+                        "start_source": left,
+                        "end_source": right,
+                    },
+                )
+    bandwidth(trace, samples)
+    trace.save(path)
+
+
 def quantile(vals, q):
     s = sorted(vals)
     if not s:
@@ -326,8 +449,6 @@ def main():
         )
 
     if args.chrome_trace:
-        from rv1126b_trace import export_board, read_tasks
-
         path = args.tasks_csv or args.csv.with_suffix(".tasks.csv")
         tasks = read_tasks(path, trace_iter) if args.tasks_csv or path.exists() else {}
         export_board(args.chrome_trace, meta["model"], meta["spans"], iter_spans[trace_iter],

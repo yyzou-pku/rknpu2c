@@ -3378,19 +3378,27 @@ fn nncf_perturbation_rank_candidates(
 }
 
 pub fn write_quant_diag_json(path: &Path, diags: &[LayerQuantDiag]) -> Result<()> {
-    let mut s = String::from("[\n");
-    for (i, d) in diags.iter().enumerate() {
-        let esc = d.tensor_name.replace('\\', "\\\\").replace('"', "\\\"");
-        let comma = if i + 1 < diags.len() { "," } else { "" };
-        s.push_str(&format!(
-            "  {{\"tensor\":\"{esc}\",\"op\":\"{}\",\"cos\":{:.6},\"self_cos\":{:.6},\"euc_dist\":{:.6},\"sqnr_db\":{:.3},\"mae\":{:.6},\"obs_range\":[{:.6},{:.6}],\"cal_range\":[{:.6},{:.6}],\"ch_outlier_ratio\":{:.3},\"is_output\":{}}}{comma}\n",
-            d.op_type, d.cos, d.self_cos, d.euc_dist, d.sqnr_db, d.mae,
-            d.obs_range.0, d.obs_range.1, d.cal_range.0, d.cal_range.1,
-            d.ch_outlier_ratio, d.is_graph_output
-        ));
-    }
-    s.push_str("]\n");
-    std::fs::write(path, s).with_context(|| format!("write diag JSON {}", path.display()))
+    // Preserve the diagnostic report's six-decimal metrics and three-decimal ratios.
+    let metric = |x: f64| (x * 1e6).round_ties_even() / 1e6;
+    let ratio = |x: f64| (x * 1e3).round_ties_even() / 1e3;
+    let range = |(lo, hi): (f32, f32)| [metric(lo.into()), metric(hi.into())];
+    let rows: Vec<_> = diags.iter().map(|d| {
+        serde_json::json!({
+            "tensor": d.tensor_name,
+            "op": d.op_type,
+            "cos": metric(d.cos),
+            "self_cos": metric(d.self_cos),
+            "euc_dist": metric(d.euc_dist),
+            "sqnr_db": ratio(d.sqnr_db),
+            "mae": metric(d.mae),
+            "obs_range": range(d.obs_range),
+            "cal_range": range(d.cal_range),
+            "ch_outlier_ratio": ratio(d.ch_outlier_ratio.into()),
+            "is_output": d.is_graph_output,
+        })
+    }).collect();
+    std::fs::write(path, serde_json::to_vec_pretty(&rows)?)
+        .with_context(|| format!("write diag JSON {}", path.display()))
 }
 
 pub fn print_quant_diag_report(diags: &[LayerQuantDiag]) {

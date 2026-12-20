@@ -54,6 +54,17 @@ pub fn split_tasks_f3(
     kind: &ScheduledOpKind,
     target: &TargetSpec,
 ) -> Vec<SplitTask> {
+    split_with_data_banks(io, kind, target, None)
+}
+
+/// Cost-model candidates share all legality checks and window construction with codegen.
+/// An empty result for a requested partition means that it is infeasible.
+pub(crate) fn split_with_data_banks(
+    io: &TensorIoMeta,
+    kind: &ScheduledOpKind,
+    target: &TargetSpec,
+    requested: Option<u32>,
+) -> Vec<SplitTask> {
     let conv = match kind {
         ScheduledOpKind::Concat(c) => {
             let is_fp16 = io.output_dtype == crate::ir::graph::DType::Fp16;
@@ -361,6 +372,9 @@ pub fn split_tasks_f3(
         let mut best_d = 4u32;
         let mut best_cost = u64::MAX;
         for d in 4u32..=6u32 {
+            if requested.is_some_and(|banks| banks != d) {
+                continue;
+            }
             let wb = cbuf_banks.saturating_sub(d);
             // RV1126B F3 CNA weight ring-buffer requires 1 spare bank of wrap-around headroom:
             // - With `wb == 2` (1 usable bank = 64 KB), normal Conv double-buffering requires
@@ -406,6 +420,9 @@ pub fn split_tasks_f3(
                 best_cost = cost;
                 best_d = d;
             }
+        }
+        if requested.is_some() && best_cost == u64::MAX {
+            return Vec::new();
         }
         (best_d, cbuf_banks - best_d)
     } else {
