@@ -274,14 +274,13 @@ impl GraphPass for MixedPrecisionPass {
     }
 
     fn run(&self, graph: &mut Graph, _target: &TargetSpec) -> Result<bool> {
-        if self.fp16_layers.is_empty() && !self.auto_hybrid {
-            return Ok(false);
-        }
-
-        // 1. Identify nodes to promote to FP16 (explicit list + optional sensitivity-driven solver).
+        // 1. Identify nodes to promote to FP16 (explicit list + optional sensitivity-driven solver
+        //    + terminal probability-map Sigmoid graph outputs).
         let mut fp16_nodes: HashSet<NodeId> = HashSet::new();
+        let mut native_fp16_outs: HashSet<TensorId> = HashSet::new();
         let mut orig_quant: HashMap<TensorId, (DType, QuantParam)> = HashMap::new();
         let mut eligible_nodes: Vec<(NodeId, TensorId)> = Vec::new();
+        let graph_outs: HashSet<TensorId> = graph.outputs.iter().copied().collect();
 
         for node in &graph.nodes {
             if node.dead || !Self::op_supports_fp16(&node.op, graph, &node.inputs, &node.outputs) {
@@ -312,7 +311,19 @@ impl GraphPass for MixedPrecisionPass {
             }
             eligible_nodes.push((node.id, out_tid));
             let out_name = &graph.tensors[out_tid.0].name;
-            if self.matches_pattern(&node.name) || self.matches_pattern(out_name) {
+            // Probability-map `Sigmoid` directly producing a terminal graph output suffers
+            // severe precision collapse under uniform INT8 `[0, 1]` quantization (`scale = 1/255`),
+            // crushing low-confidence detection heads to 0/1 bits. Emit it via native FP16 DPU
+            // LUT (`1/32767` resolution across `[0, 1]` with zero clipping) and keep the output FP16.
+            let is_terminal_sigmoid_out = matches!(
+                node.op,
+                GraphOp::Conv { act: crate::ir::graph::ActKind::Sigmoid, .. }
+            ) && graph_outs.contains(&out_tid)
+                && graph.tensors[out_tid.0].users.is_empty();
+            if is_terminal_sigmoid_out {
+                fp16_nodes.insert(node.id);
+                native_fp16_outs.insert(out_tid);
+            } else if self.matches_pattern(&node.name) || self.matches_pattern(out_name) {
                 fp16_nodes.insert(node.id);
             }
         }
@@ -866,11 +877,15 @@ impl GraphPass for MixedPrecisionPass {
             new_nodes.push(node);
         }
 
-        // 3. Convert any promoted graph outputs back to INT8 unless fp16_io is enabled.
+        // 3. Convert any promoted graph outputs back to INT8 unless fp16_io is enabled
+        //    or the output is a natively-FP16 terminal probability-map Sigmoid output.
         if !self.fp16_io {
             for out_slot in 0..graph.outputs.len() {
                 let out_tid = graph.outputs[out_slot];
-                if graph.tensors[out_tid.0].dtype == DType::Fp16 {
+                if graph.tensors[out_tid.0].dtype == DType::Fp16
+                    && !native_fp16_outs.contains(&out_tid)
+                    && orig_quant.contains_key(&out_tid)
+                {
                     let (orig_dt, orig_q) = orig_quant
                         .get(&out_tid)
                         .cloned()
@@ -1161,5 +1176,139 @@ mod tests {
                 "scale_mul={scale_mul}: expected fp16={expect_fp16}, got {actual_fp16}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_sigmoid_graph_output_auto_promotes_to_fp16_in_int8_mode() {
+        let target = TargetSpec::rv1126b();
+        let q_in = QuantParam::PerTensor { scale: 0.1, zp: 0 };
+        let q_prob = QuantParam::PerTensor { scale: 1.0 / 255.0, zp: -128 };
+        let mut g = Graph::default();
+        let x = g.add_tensor("x".into(), vec![1, 80, 20, 20], DType::Int8, q_in.clone(), TensorRole::Input, None);
+        let w_cls = g.add_tensor(
+            "w_cls".into(),
+            vec![80, 1, 1, 1],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 1.0 / 127.0, zp: 0 },
+            TensorRole::Constant,
+            Some(vec![127u8; 80]),
+        );
+        let b_cls = g.add_tensor(
+            "b_cls".into(),
+            vec![80],
+            DType::Int32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(vec![0u8; 80 * 4]),
+        );
+        let y_cls = g.add_tensor("y_cls".into(), vec![1, 80, 20, 20], DType::Int8, q_prob, TensorRole::Output, None);
+
+        let w_box = g.add_tensor(
+            "w_box".into(),
+            vec![4, 80, 1, 1],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.02, zp: 0 },
+            TensorRole::Constant,
+            Some(vec![1u8; 4 * 80]),
+        );
+        let b_box = g.add_tensor(
+            "b_box".into(),
+            vec![4],
+            DType::Int32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(vec![0u8; 4 * 4]),
+        );
+        let y_box = g.add_tensor("y_box".into(), vec![1, 4, 20, 20], DType::Int8, q_in, TensorRole::Output, None);
+
+        g.inputs.push(x);
+        g.outputs.extend([y_cls, y_box]);
+        g.add_node(
+            "cls_sigmoid".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                group: 80,
+                dilation: [1, 1],
+                act: crate::ir::graph::ActKind::Sigmoid,
+            },
+            vec![x, w_cls, b_cls],
+            vec![y_cls],
+        );
+        g.add_node(
+            "box_head".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                group: 1,
+                dilation: [1, 1],
+                act: crate::ir::graph::ActKind::None,
+            },
+            vec![x, w_box, b_box],
+            vec![y_box],
+        );
+        g.rebuild_use_def();
+
+        let pass = MixedPrecisionPass::new(Vec::<String>::new(), false, 0.25, false);
+        let changed = pass.run(&mut g, &target).unwrap();
+        assert!(changed, "terminal Sigmoid graph output must be promoted to FP16");
+        assert_eq!(g.tensors[g.outputs[0].0].dtype, DType::Fp16, "cls Sigmoid output must remain FP16");
+        assert_eq!(g.tensors[g.outputs[1].0].dtype, DType::Int8, "non-Sigmoid bbox output must remain INT8");
+        assert!(
+            g.nodes.iter().any(|n| !n.dead && matches!(n.op, GraphOp::DataConvert { dst_dtype: DType::Fp16 })),
+            "expected I8->FP16 DataConvert before promoted Sigmoid head"
+        );
+        assert!(
+            !g.nodes.iter().any(|n| !n.dead && matches!(n.op, GraphOp::DataConvert { dst_dtype: DType::Int8 })),
+            "terminal FP16 Sigmoid output must not be converted back to INT8"
+        );
+    }
+
+    #[test]
+    fn non_terminal_sigmoid_graph_output_with_consumer_stays_int8() {
+        let target = TargetSpec::rv1126b();
+        let q_in = QuantParam::PerTensor { scale: 0.1, zp: 0 };
+        let q_prob = QuantParam::PerTensor { scale: 1.0 / 255.0, zp: -128 };
+        let mut g = Graph::default();
+        let x = g.add_tensor("x".into(), vec![1, 80, 20, 20], DType::Int8, q_in, TensorRole::Input, None);
+        let w = g.add_tensor(
+            "w".into(),
+            vec![80, 1, 1, 1],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 1.0 / 127.0, zp: 0 },
+            TensorRole::Constant,
+            Some(vec![127u8; 80]),
+        );
+        let b = g.add_tensor(
+            "b".into(),
+            vec![80],
+            DType::Int32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(vec![0u8; 80 * 4]),
+        );
+        let y_sig = g.add_tensor("y_sig".into(), vec![1, 80, 20, 20], DType::Int8, q_prob.clone(), TensorRole::Output, None);
+        let y_sum = g.add_tensor("y_sum".into(), vec![1, 80, 20, 20], DType::Int8, q_prob, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.extend([y_sig, y_sum]);
+        g.add_node(
+            "cls_sigmoid".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                group: 80,
+                dilation: [1, 1],
+                act: crate::ir::graph::ActKind::Sigmoid,
+            },
+            vec![x, w, b],
+            vec![y_sig],
+        );
+        g.add_node("downstream".into(), GraphOp::Add, vec![y_sig, y_sig], vec![y_sum]);
+        g.rebuild_use_def();
+
+        let pass = MixedPrecisionPass::new(Vec::<String>::new(), false, 0.25, false);
+        let changed = pass.run(&mut g, &target).unwrap();
+        assert!(!changed, "Sigmoid output with downstream consumer must not auto-promote in INT8 mode");
+        assert_eq!(g.tensors[g.outputs[0].0].dtype, DType::Int8);
     }
 }

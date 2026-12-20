@@ -105,14 +105,12 @@ pub fn compile_graph(
     register_canonicalize_passes(&mut gpm);
     gpm.add(ActivationFusionPass);
     register_post_fusion_passes(&mut gpm);
-    if !opts.fp16_layers.is_empty() || opts.auto_hybrid {
-        gpm.add(MixedPrecisionPass::new(
-            opts.fp16_layers.iter().cloned(),
-            opts.auto_hybrid,
-            opts.hybrid_ratio,
-            opts.fp16_io,
-        ));
-    }
+    gpm.add(MixedPrecisionPass::new(
+        opts.fp16_layers.iter().cloned(),
+        opts.auto_hybrid,
+        opts.hybrid_ratio,
+        opts.fp16_io,
+    ));
     register_post_precision_passes(&mut gpm);
     gpm.add(VerifyLowerableGraphPass);
     gpm.run(graph, target, opts.dump_ir)?;
