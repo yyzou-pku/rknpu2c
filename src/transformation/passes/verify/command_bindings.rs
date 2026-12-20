@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::ir::schedule::ScheduledOpKind;
-use crate::transformation::analysis::cna::fetch_bytes;
-use crate::transformation::analysis::cna::{is_fp16_single_channel_stem, is_tight_rgb_conv};
+use crate::transformation::analysis::cbuf::{
+    resident_capacity, verify_weight_ring, TOTAL_NBUF_BANKS,
+};
+use crate::transformation::analysis::cna::{
+    fetch_bytes, is_fc_3x3_rgb, is_fc_4x4_rgb, is_fp16_single_channel_stem,
+};
 use crate::transformation::passes::{Command, CommandPass};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rknpu_pac::f3::{self as pac, cna};
 
 pub(crate) struct VerifyCommandBindingsPass;
@@ -56,23 +60,63 @@ impl CommandPass for VerifyCommandBindingsPass {
         let banks = cna::cbuf_bank_cfg::R::new(read(cna::cbuf_bank_cfg::ADDR)?);
         let weight_start =
             cna::cbuf_wt_addr::R::new(read(cna::cbuf_wt_addr::ADDR)?).wt_start_bank();
+        // Reconstruct capacity from the final writes even when the schedule
+        // and the encoder agree on an unsafe partition.
+        let wb = TOTAL_NBUF_BANKS
+            .checked_sub(weight_start)
+            .context("weight start outside CBUF")?;
+        let con = cna::cbuf_con0::R::new(read(cna::cbuf_con0::ADDR)?);
+        if con.weight_reuse() {
+            ensure!(
+                t.num > 0
+                    && op
+                        .tasks
+                        .get(t.num as usize)
+                        .is_some_and(|tile| std::ptr::eq(tile, t))
+                    && u64::from(bytes) <= resident_capacity(wb),
+                "CBUF weight reuse requires a previous tile and resident weights"
+            );
+        }
+        use cna::conv_con1::{ConvMode, Precision};
+        let mode = cna::conv_con1::R::new(read(cna::conv_con1::ADDR)?);
+        let precision = if io.input_dtype == crate::ir::graph::DType::Fp16 {
+            Precision::Fp16
+        } else {
+            Precision::Int8
+        };
+        let kind = if is_fc_3x3_rgb(io, c) {
+            ConvMode::FirstConvRgbF3
+        } else if is_fc_4x4_rgb(io, c) || is_fp16_single_channel_stem(io, c) {
+            ConvMode::FirstConvF3
+        } else if c.depthwise {
+            ConvMode::DepthwiseF3
+        } else {
+            ConvMode::Direct
+        };
+        ensure!(
+            mode.conv_mode() == kind as u32
+                && mode.proc_precision() == precision as u32
+                && mode.weight_precision() == precision as u32
+                && mode.in_precision() == precision as u32,
+            "CNA mode or precision differs from scheduled weight layout"
+        );
+        verify_weight_ring(io, c, wb)?;
         // FirstConv selects a dedicated partition at emission. Only ordinary
         // and WRB tiles carry a binding for the partition in the schedule.
-        if !is_tight_rgb_conv(io, c) && !is_fp16_single_channel_stem(io, c) {
+        if matches!(kind, ConvMode::Direct | ConvMode::DepthwiseF3) {
             let data = c.wrb_in.map_or(t.input_banks, |wi| wi.bank_num);
             let weight_matches = if let Some(wi) = c.wrb_in {
                 weight_start == wi.wt_start_bank
             } else if let Some(wo) = c.wrb_out {
                 weight_start == wo.wt_start_bank
             } else {
-                weight_start.checked_add(t.weights_banks) == Some(8)
+                wb == t.weights_banks && weight_start == data
             };
             ensure!(
                 banks.bits7_0() == data && banks.bits15_8() == data && weight_matches,
                 "encoded CNA banks differ from schedule"
             );
         }
-        let con = cna::cbuf_con0::R::new(read(cna::cbuf_con0::ADDR)?);
         ensure!(
             con.data_reuse() == c.wrb_in.is_some(),
             "CBUF input ownership mismatch"

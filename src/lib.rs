@@ -18,7 +18,7 @@ use crate::transformation::passes::arena_layout::{ArenaLayoutPass, ScratchLayout
 use crate::transformation::passes::sync::{PlanSyncPass, Wait};
 use crate::transformation::passes::buffer_alloc::BufferAliasPass;
 use crate::transformation::passes::canonicalize::{
-    register_canonicalize_passes, register_post_fusion_passes,
+    register_canonicalize_passes, register_post_fusion_passes, register_post_precision_passes,
 };
 use crate::transformation::passes::cna_views::ResolveCnaViewsPass;
 use crate::transformation::passes::verify::{
@@ -113,6 +113,7 @@ pub fn compile_graph(
             opts.fp16_io,
         ));
     }
+    register_post_precision_passes(&mut gpm);
     gpm.add(VerifyLowerableGraphPass);
     gpm.run(graph, target, opts.dump_ir)?;
 

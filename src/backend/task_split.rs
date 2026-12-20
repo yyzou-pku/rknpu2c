@@ -2,7 +2,8 @@
 //! RV1126B (RKNPU F3) CBUF banking and row-window task splitter.
 
 use crate::backend::coefs::align_up;
-use crate::transformation::analysis::cbuf::{cna_entries_per_slice, ring_fits, weight_group_bytes};
+use crate::transformation::analysis::dpu::{needs_channel_windows, CHANNEL_LIMIT};
+use crate::transformation::analysis::cbuf::{cna_entries_per_slice, partition_fits, weight_group_bytes, weight_residency_ok};
 use crate::transformation::analysis::cna::{is_fc_3x3_rgb, is_fc_4x4_rgb};
 use crate::ir::schedule::{
     ConvDesc, ScheduledOpKind, TensorIoMeta,
@@ -245,22 +246,23 @@ pub(crate) fn split_with_data_banks(
             }
             return vec![SplitTask::default()];
         }
-        ScheduledOpKind::Elementwise(ew)
-            if ew.broadcast == crate::ir::engine::EwBroadcast::PerPixel
-                && io.output_channels > 8192 => {
-            // Identical spatial strides allow all three DMA bases to advance
-            // together by an integral number of channel surfaces.
-            let Some(stride) = io.output_height.checked_mul(io.output_width)
-                .and_then(|v| v.checked_mul(io.output_dtype.byte_width() as u32))
+        _ if needs_channel_windows(io, kind) => {
+            // All DMA windows advance by whole channel surfaces. Conversion
+            // uses different byte strides on the read and write sides.
+            let Some(plane) = io.output_height.checked_mul(io.output_width)
                 else { return Vec::new() };
             let mut tasks = Vec::new();
-            for ch in (0..io.output_channels).step_by(8192) {
-                let Some(offset) = ch.checked_mul(stride) else { return Vec::new() };
+            for ch in (0..io.output_channels).step_by(CHANNEL_LIMIT as usize) {
+                let Some(elements) = ch.checked_mul(plane) else { return Vec::new() };
+                let Some(input_offset) = elements.checked_mul(io.input_dtype.byte_width() as u32)
+                    else { return Vec::new() };
+                let Some(output_offset) = elements.checked_mul(io.output_dtype.byte_width() as u32)
+                    else { return Vec::new() };
                 tasks.push(SplitTask {
                     num: tasks.len() as u32,
-                    input_offset: offset,
-                    output_offset: offset,
-                    input_banks: (io.output_channels - ch).min(8192),
+                    input_offset,
+                    output_offset,
+                    input_banks: (io.output_channels - ch).min(CHANNEL_LIMIT),
                     ..Default::default()
                 });
             }
@@ -416,15 +418,13 @@ pub(crate) fn split_with_data_banks(
             // single input row (`eps <= 4 * cbuf_entries_per_bank`); otherwise (e.g. FP16 `fc2`
             // with `ic=3072, W=50, eps=4800`), we MUST expand `data_banks` to 5 or 6 so CNA does
             // not overflow into weight banks and silently corrupt the output.
-            if !ring_fits(grp_bytes, conv.depthwise, wb)
+            if !weight_residency_ok(io, conv, wb)
+                || !partition_fits(eps, kh.min(io.input_height), grp_bytes, conv.depthwise, d, wb)
                 || (d > 4 && eps <= 4 * cbuf_entries_per_bank && wt_bytes > usable_wb_bytes)
             {
                 continue;
             }
             let total_e = d * cbuf_entries_per_bank;
-            if u64::from(eps) * u64::from(kh.min(io.input_height)) > u64::from(total_e) {
-                continue;
-            }
             let usable_e = total_e;
             let rows_per_tile = (usable_e / eps.max(1)).max(1);
             let n_tiles = if u64::from(eps) * u64::from(io.input_height) <= u64::from(total_e) {

@@ -4,11 +4,11 @@ use crate::backend::task_split::SplitTask;
 use crate::ir::graph::DType;
 use crate::ir::schedule::*;
 use crate::target::TargetSpec;
-use crate::transformation::analysis::cbuf::{ring_fits, weight_group_bytes};
+use crate::transformation::analysis::cbuf::verify_weight_ring;
 use crate::transformation::analysis::cna::{
     is_fc_3x3_rgb, is_fc_4x4_rgb, is_fp16_single_channel_stem,
 };
-use crate::transformation::analysis::dpu::paired_read;
+use crate::transformation::analysis::dpu::{needs_channel_windows, paired_read, CHANNEL_LIMIT};
 use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use anyhow::{ensure, Context, Result};
 fn conv_window(io: &TensorIoMeta, c: &ConvDesc, t: &SplitTask) -> Result<()> {
@@ -70,11 +70,7 @@ fn conv_window(io: &TensorIoMeta, c: &ConvDesc, t: &SplitTask) -> Result<()> {
         );
         (t.input_banks, t.weights_banks)
     };
-    let group = weight_group_bytes(io, c);
-    ensure!(
-        ring_fits(group, c.depthwise, wb),
-        "CNA weight group {group} bytes exceeds {wb}-bank ring"
-    );
+    verify_weight_ring(io, c, wb)?;
     let row = |w: u32, ch: u32, dt: DType| {
         let atoms = (u64::from(ch) * dt.byte_width() as u64).div_ceil(16);
         let width = u64::from(w);
@@ -218,6 +214,33 @@ fn verify_op(prog: &ScheduledProgram<'_>, op: &ScheduledOp) -> Result<()> {
                 c.wrb_out.is_some() || y == u64::from(io.output_height),
                 "CNA tiles cover {y} output rows, expected {}",
                 io.output_height
+            );
+        }
+        kind if needs_channel_windows(io, kind) => {
+            let pixels = u64::from(io.output_width) * u64::from(io.output_height);
+            let mut channel = 0u32;
+            let in_bytes = io.input_dtype.byte_width() as u64;
+            let out_bytes = io.output_dtype.byte_width() as u64;
+            // A window must begin on a complete surface in both layouts.
+            for t in &op.tasks {
+                let elements = u64::from(channel)
+                    .checked_mul(pixels)
+                    .context("DPU plane overflow")?;
+                let count = t.input_banks;
+                ensure!(
+                    (1..=CHANNEL_LIMIT).contains(&count)
+                        && count <= io.output_channels - channel
+                        && u64::from(channel) * in_bytes % 16 == 0
+                        && u64::from(channel) * out_bytes % 16 == 0
+                        && elements.checked_mul(in_bytes) == Some(u64::from(t.input_offset))
+                        && elements.checked_mul(out_bytes) == Some(u64::from(t.output_offset)),
+                    "invalid DPU channel window at channel {channel}"
+                );
+                channel += count;
+            }
+            ensure!(
+                channel == io.output_channels,
+                "incomplete DPU channel coverage"
             );
         }
         ScheduledOpKind::MaxPool(p) => {

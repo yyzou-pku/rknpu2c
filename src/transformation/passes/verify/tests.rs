@@ -829,3 +829,270 @@ fn resplitting_invalidates_dependencies_and_sync_together() {
     assert!(analyses.dependencies().is_ok());
     assert_eq!(analyses.sync().unwrap().waits, [Wait::None]);
 }
+
+#[test]
+fn wide_conversion_preserves_independent_dma_strides() {
+    let (e, g) = (EngineGraph::default(), Graph::default());
+    let mut p = program(&e, &g);
+    let mut op = task(0, 1, ScheduledOpKind::I8ToFp16);
+    let target = TargetSpec::rv1126b();
+    op.io.input_dtype = DType::Int8;
+    op.io.input_layout = SurfaceLayout::Nc1hwc2 { c2: 16 };
+    op.io.input_channels = 18710;
+    op.io.output_channels = 18710;
+    op.tasks = split_tasks_f3(&op.io, &op.kind, &target);
+    assert_eq!(op.tasks.len(), 3);
+    assert_eq!(op.tasks[1].input_offset, 8192 * 64);
+    assert_eq!(op.tasks[1].output_offset, 8192 * 64 * 2);
+    assert_eq!(op.tasks[2].input_banks, 2326);
+    for buf in &mut p.scratch_bufs {
+        buf.size = 4 * 1024 * 1024;
+    }
+    p.ops.push(op);
+    VerifyTasksPass
+        .run(&mut p, &target, &mut Default::default())
+        .unwrap();
+    p.ops[0].tasks[1].output_offset /= 2;
+    let err = VerifyTasksPass
+        .run(&mut p, &target, &mut Default::default())
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("DPU channel window"));
+}
+
+#[test]
+fn cbuf_legalization_preserves_fp16_constants_and_spatial_extent() -> anyhow::Result<()> {
+    use crate::ir::graph::{GraphOp, QuantParam, TensorRole};
+    use crate::transformation::lowering::lower_graph_to_engine;
+    use crate::transformation::passes::{
+        canonicalize::register_post_precision_passes, cna_views::ResolveCnaViewsPass,
+        task_split::TaskSplitPass, GraphPassManager,
+    };
+    let target = TargetSpec::rv1126b();
+    for (ic, oc, groups, h, w, k, branches) in [
+        (384, 384, 384, 3, 170, 3, 1),
+        (384, 384, 384, 3, 171, 3, 2),
+        (384, 384, 384, 3, 240, 3, 2),
+        (18710, 1, 1, 4, 30, 1, 1),
+        (768, 384, 1, 3, 240, 1, 1),
+    ] {
+        let mut g = Graph::default();
+        let x = g.add_intermediate("x", vec![1, ic, h, w], DType::Fp16, QuantParam::None);
+        let y = g.add_intermediate_like("y", x, vec![1, oc, h, w]);
+        g.inputs.push(x);
+        g.outputs.push(y);
+        let weights: Vec<u8> = (0..oc * ic / groups * k * k)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect();
+        let biases: Vec<u8> = (0..oc).flat_map(|i| (-(i as f32)).to_le_bytes()).collect();
+        let wt = g.add_tensor(
+            "w".into(),
+            vec![oc, ic / groups, k, k],
+            DType::Fp32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(weights.clone()),
+        );
+        let bias = g.add_tensor(
+            "b".into(),
+            vec![oc],
+            DType::Fp32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(biases.clone()),
+        );
+        g.add_node(
+            "conv".into(),
+            GraphOp::Conv {
+                group: groups as u32,
+                pads: [(k / 2) as u32; 4],
+                stride: [1; 2],
+                dilation: [1; 2],
+                act: ActKind::None,
+            },
+            vec![x, wt, bias],
+            vec![y],
+        );
+        g.rebuild_use_def();
+        let mut gpm = GraphPassManager::new();
+        register_post_precision_passes(&mut gpm);
+        gpm.run(&mut g, &target, false)?;
+        let convs: Vec<_> = g
+            .live_nodes()
+            .filter(|n| matches!(n.op, GraphOp::Conv { .. }))
+            .collect();
+        assert_eq!(convs.len(), branches);
+        for (index, expected) in [(1usize, weights), (2, biases)] {
+            let actual: Vec<_> = convs
+                .iter()
+                .flat_map(|n| {
+                    g.tensors[n.inputs[index].0]
+                        .const_data
+                        .as_deref()
+                        .unwrap()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        let engine = lower_graph_to_engine(&g, &target, true)?;
+        let mut p = ScheduledProgram::from_engine(&engine, &g)?;
+        let mut spm = SchedulePassManager::new();
+        spm.add(ResolveCnaViewsPass);
+        spm.add(TaskSplitPass);
+        spm.run(&mut p, &target, false)?;
+        for op in &p.ops {
+            if matches!(op.kind, ScheduledOpKind::Conv(_)) {
+                assert!(!op.tasks.is_empty());
+                assert_eq!(op.io.input_width * op.io.input_height, (h * w) as u32);
+                assert_eq!(op.io.output_width * op.io.output_height, (h * w) as u32);
+                if k == 1 {
+                    assert!(op.io.input_width < w as u32);
+                    assert!(op.tasks.iter().all(|t| t.weights_banks >= 3));
+                } else {
+                    assert_eq!(op.io.input_width, w as u32);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn minimum_fp16_ring_requires_resident_weights_even_when_a_group_fits() {
+    use crate::backend::task_split::split_with_data_banks;
+    let mut x = io();
+    x.input_channels = 768;
+    x.output_channels = 384;
+    x.input_width = 240;
+    x.output_width = 240;
+    x.input_height = 3;
+    x.output_height = 3;
+    let kind = ScheduledOpKind::Conv(conv());
+    let target = TargetSpec::rv1126b();
+    assert!(split_with_data_banks(&x, &kind, &target, Some(6)).is_empty());
+    let (e, g) = (EngineGraph::default(), Graph::default());
+    let mut p = program(&e, &g);
+    let mut op = task(0, 1, kind);
+    op.io = x;
+    op.tasks[0] = SplitTask {
+        input_width: 240,
+        output_width: 240,
+        input_height: 1,
+        output_height: 1,
+        input_banks: 6,
+        weights_banks: 2,
+        ..Default::default()
+    };
+    p.scratch_bufs[1].size = 1024 * 1024;
+    p.ops.push(op);
+    let err = VerifyTasksPass
+        .run(&mut p, &target, &mut Default::default())
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("FP16 weight streaming"),
+        "{err:#}"
+    );
+    x.output_channels = 32;
+    assert!(!split_with_data_banks(&x, &p.ops[0].kind, &target, Some(6)).is_empty());
+}
+
+#[test]
+fn command_checks_ring_even_when_schedule_agrees() -> anyhow::Result<()> {
+    use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
+    use crate::transformation::passes::{Command, CommandPass};
+    use rknpu_pac::f3::{self as pac, cna};
+
+    let (e, g) = (EngineGraph::default(), Graph::default());
+    let mut p = program(&e, &g);
+    let check = |p: &ScheduledProgram<'_>, words: &[u64]| {
+        VerifyCommandBindingsPass.run(&Command {
+            op: &p.ops[0],
+            tile: p.ops[0].tasks.last().unwrap(),
+            program: p,
+            partner: None,
+            launch: p.ops[0].tasks.len(),
+            descriptor: &[0; 40],
+            words,
+            offset: 0,
+            next: None,
+        })
+    };
+    for (ic, oc, width, data, valid) in [
+        (768, 384, 240, 6, false),
+        (768, 384, 180, 5, true),
+        (512, 64, 336, 6, true),  // Exactly 64 KiB.
+        (512, 65, 336, 6, false), // Packed as 66 kernels.
+    ] {
+        let mut op = task(0, 1, ScheduledOpKind::Conv(conv()));
+        op.io = TensorIoMeta {
+            input_channels: ic,
+            output_channels: oc,
+            input_width: width,
+            output_width: width,
+            input_height: 1,
+            output_height: 1,
+            ..io()
+        };
+        op.tasks[0] = SplitTask {
+            input_width: width,
+            output_width: width,
+            input_height: 1,
+            output_height: 1,
+            staged_rows: 1,
+            input_banks: data,
+            weights_banks: 8 - data,
+            ..Default::default()
+        };
+        let mut words = emit_regcmd_f3(
+            &op.io,
+            &op.kind,
+            &op.tasks[0],
+            &RegCmdAddrs {
+                input_addr: p.tensor_addr(0),
+                output_addr: p.tensor_addr(1),
+                weight_addr: 0,
+                bias_addr: 0,
+                input_b_addr: 0,
+                dcomp: None,
+            },
+            &EmitCtx {
+                luts: &[],
+                fp16_io: true,
+                is_last_op: true,
+                wait: Wait::None,
+            },
+        )?;
+        p.ops = vec![op];
+        if !valid {
+            let err = check(&p, &words).unwrap_err();
+            assert!(err.to_string().contains("FP16 weight streaming"), "{err:#}");
+            continue;
+        }
+        check(&p, &words)?;
+        // A late register write must override the earlier valid configuration.
+        words.push(pac::pack_word(pac::TARGET_CNA, cna::conv_con1::ADDR, 0));
+        let err = check(&p, &words).unwrap_err();
+        assert!(err.to_string().contains("precision"), "{err:#}");
+        words.pop();
+        let reuse = cna::cbuf_con0::W::reset()
+            .data_bank(7)
+            .weight_reuse(true)
+            .raw()?;
+        words.push(pac::pack_word(pac::TARGET_CNA, cna::cbuf_con0::ADDR, reuse));
+        let err = check(&p, &words).unwrap_err();
+        assert!(err.to_string().contains("weight reuse"), "{err:#}");
+
+        // A second tile may reuse only the resident payload.
+        let mut second = p.ops[0].tasks[0].clone();
+        second.num = 1;
+        p.ops[0].tasks.push(second);
+        if oc == 64 {
+            check(&p, &words)?;
+        } else {
+            let err = check(&p, &words).unwrap_err();
+            assert!(err.to_string().contains("weight reuse"), "{err:#}");
+        }
+    }
+    Ok(())
+}

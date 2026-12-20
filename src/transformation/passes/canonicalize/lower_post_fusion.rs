@@ -3,12 +3,12 @@
 //! - `LowerStandaloneActPattern` (`Ops(&["Relu", "Sigmoid", ...])`): lowers unfused standalone
 //!   activations into 1x1 identity depthwise Conv with the activation attached.
 //! - `SplitOversizedConvOcPattern` (`Ops(&["Conv"])`): splits RV1126B Conv nodes whose 32-OC
-//!   weight group exceeds 256 KB (or OC > 8192) into smaller OC chunks + `Concat`.
+//!   weight group exceeds 192 KB (or OC > 8192) into smaller OC chunks + `Concat`.
 
 use crate::ir::graph::{ActKind, GraphOp, NodeId, QuantParam, TensorRole};
 use crate::target::{SocKind, TargetSpec};
 use crate::transformation::passes::pattern::{MatchScope, PatternRewriter, RewritePattern};
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 pub struct LowerStandaloneActPattern;
 
@@ -111,12 +111,12 @@ impl RewritePattern for SplitOversizedConvOcPattern {
             return Ok(false);
         }
         // RV1126B F3 CNA weight ring-buffer requires 1 spare bank of headroom out of max 4 weight
-        // banks => max 3 usable weight banks (192 KB) per kernel group / DWConv weight tensor.
+        // banks => max 3 usable weight banks (192 KB) per kernel group.
         const MAX_WT_GROUP_BYTES: usize = 192 * 1024;
         const MAX_HW_OC: usize = 8192;
 
         let n = rewriter.graph.node(node_id).clone();
-        let GraphOp::Conv { group, stride, pads, dilation, act } = n.op else {
+        let GraphOp::Conv { group, .. } = n.op else {
             return Ok(false);
         };
         if n.inputs.len() < 3 {
@@ -128,106 +128,6 @@ impl RewritePattern for SplitOversizedConvOcPattern {
             return Ok(false);
         }
         let (oc, ic, kh, kw) = (wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3]);
-
-        // Oversized or high-res large-kernel Depthwise Conv:
-        // 1) ResNet50 GlobalAvgPool 7x7 C=2048 -> 200.7 KB > 192 KB weight ring-buffer limit.
-        // 2) RV1126B high-res large-kernel DWConv (e.g. 7x7 C=96 W=360/480) where full-channel
-        //    CBUF tiling fits < 2*kh rows (>2x DDR row-overlap amplification); splitting into
-        //    64-channel chunks (zero-copy via `in_ch_offset` + `Concat` in lowering) halves DDR reads.
-        if group > 1 && group as usize == oc && ic == 1 {
-            let ic_aligned = (oc + 15) & !15;
-            let wt_over = ic_aligned * kh * kw * 2 > MAX_WT_GROUP_BYTES;
-            let xt_shape = &rewriter.graph.tensors[x_tid.0].shape;
-            let high_res_dw = target.soc == SocKind::Rv1126b
-                && kh >= 5
-                && oc >= 96
-                && oc % 16 == 0
-                && xt_shape.len() == 4
-                && {
-                    let eps = crate::transformation::analysis::cbuf::cna_entries_per_slice(
-                        xt_shape[3] as u32,
-                        oc as u32,
-                    );
-                    eps > 0 && (6 * 1024) / eps < 2 * (kh as u32)
-                };
-            if !wt_over && !high_res_dw {
-                return Ok(false);
-            }
-            let max_c = if wt_over {
-                ((MAX_WT_GROUP_BYTES / (kh * kw * 2).max(1)) & !15).max(16)
-            } else {
-                64
-            };
-            let wt = rewriter.graph.tensors[w_tid.0].clone();
-            let bt = rewriter.graph.tensors[b_tid.0].clone();
-            let xt = rewriter.graph.tensors[x_tid.0].clone();
-            let yt = rewriter.graph.tensors[y_tid.0].clone();
-            let w_raw = wt.const_data.as_deref().unwrap();
-            let b_raw = bt.const_data.as_deref().unwrap();
-            let w_stride = kh * kw;
-
-            let mut branch_outs = Vec::new();
-            let (mut o0, mut ci) = (0usize, 0usize);
-            while o0 < oc {
-                let o1 = (o0 + max_c).min(oc);
-                let oc_c = o1 - o0;
-                let mut cx_shape = xt.shape.clone();
-                cx_shape[1] = oc_c;
-                let cx_tid = rewriter.graph.add_intermediate_like(format!("{}_dw{ci}_in", n.name), x_tid, cx_shape);
-                rewriter.emit(
-                    format!("{}_dw{ci}_slice", n.name),
-                    GraphOp::Max { a_ch_offset: o0 as u32, b_ch_offset: o0 as u32 },
-                    vec![x_tid, x_tid],
-                    vec![cx_tid],
-                );
-                let w_quant = match &wt.quant {
-                    QuantParam::PerChannel { axis, scales, zps } => QuantParam::PerChannel {
-                        axis: *axis,
-                        scales: scales[o0..o1].to_vec(),
-                        zps: zps[o0..o1].to_vec(),
-                    },
-                    other => other.clone(),
-                };
-                let cw_tid = rewriter.graph.add_tensor(
-                    format!("{}_dw{ci}_w", n.name),
-                    vec![oc_c, 1, kh, kw],
-                    wt.dtype,
-                    w_quant,
-                    TensorRole::Constant,
-                    Some(w_raw[o0 * w_stride..o1 * w_stride].to_vec()),
-                );
-                let b_quant = match &bt.quant {
-                    QuantParam::PerChannel { axis, scales, zps } => QuantParam::PerChannel {
-                        axis: *axis,
-                        scales: scales[o0..o1].to_vec(),
-                        zps: zps[o0..o1].to_vec(),
-                    },
-                    other => other.clone(),
-                };
-                let cb_tid = rewriter.graph.add_tensor(
-                    format!("{}_dw{ci}_b", n.name),
-                    vec![oc_c],
-                    bt.dtype,
-                    b_quant,
-                    TensorRole::Constant,
-                    Some(b_raw[o0 * 4..o1 * 4].to_vec()),
-                );
-                let mut cy_shape = yt.shape.clone();
-                cy_shape[1] = oc_c;
-                let cy_tid = rewriter.graph.add_intermediate_like(format!("{}_dw{ci}_out", n.name), y_tid, cy_shape);
-                rewriter.emit(
-                    format!("{}_dw{ci}", n.name),
-                    GraphOp::Conv { stride, pads, group: oc_c as u32, dilation, act },
-                    vec![cx_tid, cw_tid, cb_tid],
-                    vec![cy_tid],
-                );
-                branch_outs.push(cy_tid);
-                o0 = o1;
-                ci += 1;
-            }
-            rewriter.emit(format!("{}_dw_cat", n.name), GraphOp::Concat { axis: 1 }, branch_outs, vec![y_tid]);
-            return Ok(true);
-        }
 
         if group != 1 {
             return Ok(false);
@@ -294,6 +194,155 @@ impl RewritePattern for SplitOversizedConvOcPattern {
             ci += 1;
         }
         rewriter.emit(format!("{}_oc_cat", n.name), GraphOp::Concat { axis: 1 }, branch_outs, vec![y_tid]);
+        Ok(true)
+    }
+}
+
+
+/// Split after precision selection so the CBUF model sees the actual
+/// feature width and each branch takes its own slice of the final constants.
+pub struct SplitDepthwisePattern;
+
+impl RewritePattern for SplitDepthwisePattern {
+    fn name(&self) -> &'static str {
+        "DepthwiseChannelSplit"
+    }
+
+    fn scope(&self) -> MatchScope {
+        MatchScope::Ops(&["Conv"])
+    }
+
+    fn match_and_rewrite_op(
+        &self,
+        node_id: NodeId,
+        rewriter: &mut PatternRewriter<'_>,
+        target: &TargetSpec,
+    ) -> Result<bool> {
+        if target.soc != SocKind::Rv1126b {
+            return Ok(false);
+        }
+        let n = rewriter.graph.node(node_id).clone();
+        let GraphOp::Conv { group, stride, pads, dilation, act } = n.op else {
+            return Ok(false);
+        };
+        if n.inputs.len() < 3 {
+            return Ok(false);
+        }
+        let (x_tid, w_tid, b_tid, y_tid) = (n.inputs[0], n.inputs[1], n.inputs[2], n.outputs[0]);
+        let wt = &rewriter.graph.tensors[w_tid.0];
+        if wt.shape.len() != 4 || wt.const_data.is_none() {
+            return Ok(false);
+        }
+        let (oc, ic, kh, kw) = (wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3]);
+
+        if group <= 1 || group as usize != oc || ic != 1 {
+            return Ok(false);
+        }
+        let input = &rewriter.graph.tensors[x_tid.0];
+        let (channels, height, width) = match input.shape[..] {
+            [_, c, h, w] => (c, h.try_into()?, w.try_into()?),
+            [_, c, spatial] => {
+                let (h, w) = crate::transformation::analysis::layout::factor_spatial_len(spatial);
+                (c, h, w)
+            }
+            _ => return Ok(false),
+        };
+        anyhow::ensure!(channels == oc, "invalid depthwise input channel count");
+        let bytes = input.dtype.byte_width() as u32;
+        let mut max_c = crate::transformation::analysis::cbuf::depthwise_chunk(
+            width, height, oc.try_into()?, bytes,
+            kh.try_into()?, kw.try_into()?,
+        ).ok_or_else(|| anyhow::anyhow!(
+            "{}: no F3 CBUF partition for one depthwise channel group at width {width}, kernel {kh}x{kw}",
+            n.name
+        ))? as usize;
+        // Keep the large-kernel overlap optimization for windows that fit
+        // but would spend more than half their rows on repeated reads.
+        if kh >= 5 && oc >= 96 && oc % 16 == 0 && height as usize >= 2 * kh {
+            let entries = crate::transformation::analysis::cbuf::cna_entries_per_slice(
+                width, oc as u32 * bytes,
+            );
+            if u64::from(entries) * 2 * kh as u64 > 6 * 1024 {
+                max_c = max_c.min(64);
+            }
+        }
+        if max_c >= oc {
+            return Ok(false);
+        }
+        let wt = rewriter.graph.tensors[w_tid.0].clone();
+        let bt = rewriter.graph.tensors[b_tid.0].clone();
+        let xt = rewriter.graph.tensors[x_tid.0].clone();
+        let yt = rewriter.graph.tensors[y_tid.0].clone();
+        let w_raw = wt.const_data.as_deref().context("missing depthwise weights")?;
+        let b_raw = bt.const_data.as_deref().context("missing depthwise bias")?;
+        let w_stride = kh.checked_mul(kw).and_then(|k| k.checked_mul(wt.dtype.byte_width()))
+            .context("depthwise kernel size overflow")?;
+        let b_stride = bt.dtype.byte_width();
+        anyhow::ensure!(
+            oc.checked_mul(w_stride) == Some(w_raw.len()) && oc.checked_mul(b_stride) == Some(b_raw.len()),
+            "{}: malformed depthwise constants", n.name
+        );
+
+        let mut branch_outs = Vec::new();
+        let (mut o0, mut ci) = (0usize, 0usize);
+        while o0 < oc {
+            let o1 = (o0 + max_c).min(oc);
+            let oc_c = o1 - o0;
+            let mut cx_shape = xt.shape.clone();
+            cx_shape[1] = oc_c;
+            let cx_tid = rewriter.graph.add_intermediate_like(format!("{}_dw{ci}_in", n.name), x_tid, cx_shape);
+            rewriter.emit(
+                format!("{}_dw{ci}_slice", n.name),
+                GraphOp::Max { a_ch_offset: o0 as u32, b_ch_offset: o0 as u32 },
+                vec![x_tid, x_tid],
+                vec![cx_tid],
+            );
+            let w_quant = match &wt.quant {
+                QuantParam::PerChannel { axis, scales, zps } => QuantParam::PerChannel {
+                    axis: *axis,
+                    scales: scales[o0..o1].to_vec(),
+                    zps: zps[o0..o1].to_vec(),
+                },
+                other => other.clone(),
+            };
+            let cw_tid = rewriter.graph.add_tensor(
+                format!("{}_dw{ci}_w", n.name),
+                vec![oc_c, 1, kh, kw],
+                wt.dtype,
+                w_quant,
+                TensorRole::Constant,
+                Some(w_raw[o0 * w_stride..o1 * w_stride].to_vec()),
+            );
+            let b_quant = match &bt.quant {
+                QuantParam::PerChannel { axis, scales, zps } => QuantParam::PerChannel {
+                    axis: *axis,
+                    scales: scales[o0..o1].to_vec(),
+                    zps: zps[o0..o1].to_vec(),
+                },
+                other => other.clone(),
+            };
+            let cb_tid = rewriter.graph.add_tensor(
+                format!("{}_dw{ci}_b", n.name),
+                vec![oc_c],
+                bt.dtype,
+                b_quant,
+                TensorRole::Constant,
+                Some(b_raw[o0 * b_stride..o1 * b_stride].to_vec()),
+            );
+            let mut cy_shape = yt.shape.clone();
+            cy_shape[1] = oc_c;
+            let cy_tid = rewriter.graph.add_intermediate_like(format!("{}_dw{ci}_out", n.name), y_tid, cy_shape);
+            rewriter.emit(
+                format!("{}_dw{ci}", n.name),
+                GraphOp::Conv { stride, pads, group: oc_c as u32, dilation, act },
+                vec![cx_tid, cw_tid, cb_tid],
+                vec![cy_tid],
+            );
+            branch_outs.push(cy_tid);
+            o0 = o1;
+            ci += 1;
+        }
+        rewriter.emit(format!("{}_dw_cat", n.name), GraphOp::Concat { axis: 1 }, branch_outs, vec![y_tid]);
         Ok(true)
     }
 }

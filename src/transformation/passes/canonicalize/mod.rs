@@ -10,6 +10,7 @@
 //! 6. `LowerConcatAndSplit` (`LowerConcat`, `LowerSplit`)
 //! 7. `LowerReduceAndElemwise` (`LowerReduceSumMean`, `LowerReduceMax`, `LowerDiv`, `ExpandChannelBroadcast`)
 //! 8. Post-fusion: `StandaloneAct` + `ConvOcSplit`
+//! 9. After precision selection: `SplitDepthwise`
 
 pub mod lower_concat_split;
 pub mod lower_layernorm;
@@ -31,7 +32,7 @@ use lower_pool_resize::{
     DecomposeLargeMaxPoolPattern, ExpandResizeNearestPattern, FactorLargePoolPyramidPattern,
     FactorStridedAvgPoolPattern, LowerGemmAndPoolToConvPattern,
 };
-use lower_post_fusion::{LowerStandaloneActPattern, SplitOversizedConvOcPattern};
+use lower_post_fusion::{LowerStandaloneActPattern, SplitDepthwisePattern, SplitOversizedConvOcPattern};
 use lower_reduce_elemwise::{
     ExpandChannelBroadcastPattern, LowerDivPattern, LowerReduceMaxPattern,
     LowerReduceSumMeanPattern,
@@ -113,4 +114,9 @@ pub fn register_canonicalize_passes(gpm: &mut GraphPassManager) {
 pub fn register_post_fusion_passes(gpm: &mut GraphPassManager) {
     gpm.add(PatternRewritePass::single(LowerStandaloneActPattern));
     gpm.add(PatternRewritePass::single(SplitOversizedConvOcPattern));
+}
+
+/// CBUF row capacity depends on the final input element width.
+pub(crate) fn register_post_precision_passes(gpm: &mut GraphPassManager) {
+    gpm.add(PatternRewritePass::single(SplitDepthwisePattern));
 }

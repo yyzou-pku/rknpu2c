@@ -12,6 +12,7 @@ use crate::ir::schedule::{
     ScheduledOpKind, SpatialConcatDesc, SpatialSliceDesc, TensorIoMeta,
 };
 
+use crate::transformation::analysis::dpu::{needs_channel_windows, CHANNEL_LIMIT};
 use crate::transformation::analysis::cbuf::{cna_entries_per_slice, FEATURE_ATOMIC_SIZE};
 use crate::transformation::analysis::cna::{is_fc_3x3_rgb, is_fc_4x4_rgb, is_fp16_single_channel_stem};
 use rknpu_pac::f3::{self as pac, RegCmdBuf};
@@ -363,7 +364,7 @@ fn emit_fp16_to_i8(
     Ok(())
 }
 
-fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
+fn emit_i8_to_fp16(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
     let surf = ow * oh;
@@ -381,7 +382,7 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
     cmd.dpu().data_format(|w| w.bits31_29(pac::dpu::data_format::DpuPrecision::Fp16));
     cmd.dpu().offset_pend_raw(0);
-    cmd.dpu().dst_base_addr_raw(addrs.output_addr);
+    cmd.dpu().dst_base_addr_raw(addrs.output_addr + task.output_offset);
     cmd.dpu().dst_surf_stride_raw(surf);
     cmd.dpu().data_cube_width(|w| w.bits12_0(ow - 1));
     cmd.dpu().data_cube_height_f3(|w| w.bits12_0(oh - 1));
@@ -421,7 +422,7 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) 
     cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(ow - 1));
     cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(oh - 1));
     cmd.dpu_rdma().data_cube_channel(|w| w.channel(oc - 1));
-    cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr);
+    cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr + task.input_offset);
     cmd.dpu_rdma().brdma_cfg_raw(0);
     cmd.dpu_rdma().bs_base_addr_raw(0);
     cmd.dpu_rdma().bs_coeff_addr_raw(0);
@@ -2581,9 +2582,8 @@ pub fn emit_regcmd_f3(
 ) -> anyhow::Result<Vec<u64>> {
     // Apply the channel window to both RDMA and WDMA configuration.
     let window;
-    let io = if matches!(kind, ScheduledOpKind::Elementwise(ew) if ew.broadcast == EwBroadcast::PerPixel)
-        && io.output_channels > 8192 {
-        anyhow::ensure!((1..=8192).contains(&task.input_banks), "missing elementwise channel window");
+    let io = if needs_channel_windows(io, kind) {
+        anyhow::ensure!((1..=CHANNEL_LIMIT).contains(&task.input_banks), "missing DPU channel window");
         window = TensorIoMeta { output_channels: task.input_banks, ..*io };
         &window
     } else { io };
@@ -2601,7 +2601,7 @@ pub fn emit_regcmd_f3(
         ScheduledOpKind::Fp16ToI8 { quantize } => {
             emit_fp16_to_i8(io, *quantize, task, addrs, &mut regs)
         }
-        ScheduledOpKind::I8ToFp16 => emit_i8_to_fp16(io, addrs, &mut regs),
+        ScheduledOpKind::I8ToFp16 => emit_i8_to_fp16(io, task, addrs, &mut regs),
         ScheduledOpKind::Elementwise(ew)
             if io.input_dtype == crate::ir::graph::DType::Fp16
                 && io.output_dtype == crate::ir::graph::DType::Fp16 =>

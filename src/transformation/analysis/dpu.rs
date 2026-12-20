@@ -3,7 +3,19 @@
 
 use crate::ir::engine::EwBroadcast;
 use crate::ir::graph::DType;
+use crate::ir::schedule::{ScheduledOpKind, TensorIoMeta};
 use anyhow::{ensure, Result};
+
+pub(crate) const CHANNEL_LIMIT: u32 = 1 << 13;
+
+/// These operations can advance every operand by the same logical channels.
+pub(crate) fn needs_channel_windows(io: &TensorIoMeta, kind: &ScheduledOpKind) -> bool {
+    io.output_channels > CHANNEL_LIMIT && match kind {
+        ScheduledOpKind::I8ToFp16 => true,
+        ScheduledOpKind::Elementwise(ew) => ew.broadcast == EwBroadcast::PerPixel,
+        _ => false,
+    }
+}
 
 // Fused ERDMA reads complete pairs of 16-byte surfaces. Padding the last
 // surface does not supply the missing logical channels (T04, T20).
