@@ -376,9 +376,23 @@ pub fn pack_biases_f3(p: &ConvCoefParams<'_>) -> Vec<u8> {
     b8
 }
 
+/// Effective input-channel stride for RV1126B (F3) FP16 CNA weights.
+///
+/// FP16 feature surfaces hold 8 channels (`surfs = ceil(in_ch / 8)`). In CBUF,
+/// surfaces are grouped in quads of 4 (`32` ch), and the CNA only pads a 3-surface
+/// tail (`surfs % 4 == 3`, e.g. `in_ch = 17..=24` -> `32`, `49..=56` -> `64`) up
+/// to a full 4-surface quad. A 1-surface tail (`surfs % 4 == 1`, e.g. `in_ch = 33..=40`
+/// -> `40`, `65..=72` -> `72`) is NOT padded to 16 channels; padding it to 16 causes
+/// every subsequent 16-oc weight group to drift by +4 output channels on silicon.
+pub fn fp16_wt_ic_aligned(in_ch: usize) -> usize {
+    let surfs = in_ch.div_ceil(8).max(2);
+    let eff_surfs = if surfs % 4 == 3 { surfs + 1 } else { surfs };
+    eff_surfs * 8
+}
+
 /// Pack FP32 OIHW weights into RV1126B (F3) FP16 CBUF layout:
-/// - Depthwise: `[oc/16][kh][kw][oc%16]` (`f16`, 32B per spatial tap per 16-ch group)
-/// - Normal / 1x1: `[oc/16][ic/16][kh*kw][oc%16][ic%16]` (`f16`, 32B per IC-16 atom)
+/// - Depthwise: `[oc/32][kh][kw][oc%32]` (`f16`, each group padded to 16 channels)
+/// - Normal / 1x1: `[oc/16][ic/32][kh*kw][oc%16][ic%32]`, with `ic` aligned to `fp16_wt_ic_aligned(in_ch)`
 pub fn pack_weights_f3_fp16(
     in_ch: usize,
     out_ch: usize,
@@ -411,8 +425,8 @@ pub fn pack_weights_f3_fp16(
         return out;
     }
 
-    // Normal / 1x1 FP16: [oc/16][ic/32][kh*kw][oc%16][ic%32], with ic padded to 16.
-    let ic_aligned = align_up(in_ch, 16);
+    // Normal / 1x1 FP16: [oc/16][ic/32][kh*kw][oc%16][ic%32], with ic aligned to fp16_wt_ic_aligned.
+    let ic_aligned = fp16_wt_ic_aligned(in_ch);
     let oc_aligned = align_up(out_ch, 2);
     let ic1_cnt = ic_aligned.div_ceil(32);
     let oc1_cnt = oc_aligned.div_ceil(16);
@@ -508,5 +522,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fp16_wt_ic_aligned_matches_cna_quad_surface_rule() {
+        for &(ic, exp) in &[
+            (9, 16),
+            (16, 16),
+            (17, 32),
+            (24, 32),
+            (32, 32),
+            (33, 40),
+            (40, 40),
+            (41, 48),
+            (48, 48),
+            (49, 64),
+            (56, 64),
+            (64, 64),
+            (65, 72),
+            (72, 72),
+        ] {
+            assert_eq!(fp16_wt_ic_aligned(ic), exp, "in_ch={ic}");
+        }
+        // ic=33, oc=57, 1x1 -> oc_aligned=58, ic_aligned=40 -> 58*40*2 = 4640 bytes.
+        let w = vec![1.0f32; 57 * 33];
+        let packed = pack_weights_f3_fp16(33, 57, 1, 1, false, &w);
+        assert_eq!(packed.len(), 58 * 40 * 2);
     }
 }

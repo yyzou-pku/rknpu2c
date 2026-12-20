@@ -1117,4 +1117,77 @@ mod tests {
         assert_eq!(g.node(live[0]).inputs[0], x);
         assert_eq!(g.tensors[g.outputs[0].0].shape, vec![1, 32, 14, 14]);
     }
+
+    #[test]
+    fn nd_to_4d_materializes_nlc_transpose_before_depthwise_conv_and_flips_matmul_trans() {
+        use crate::ir::graph::ActKind;
+        use crate::transformation::passes::canonicalize::lower_post_fusion::SplitDepthwisePattern;
+        use crate::transformation::passes::pattern::PatternRewritePass;
+
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor { scale: 0.01, zp: 0 };
+        // Reproduces Wave 2 DepthwiseChannelSplit failure:
+        // Q/K/V [1, 24, 1, 8] -> Reshape [1, 24, 8] -> Transpose([0, 2, 1]) -> MatMul -> Softmax
+        // -> MatMul -> Transpose([0, 2, 1]) -> Reshape([1, 24, 1, 8]) -> Tanh -> Exp -> DWConv(g=24)
+        // -> Reshape([1, 24, 1, 8]) (trivial output reshape).
+        let q_in = g.add_tensor("q".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+        let k_in = g.add_tensor("k".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+        let v_in = g.add_tensor("v".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Input, None);
+        let q3 = g.add_tensor("q3".into(), vec![1, 24, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let k3 = g.add_tensor("k3".into(), vec![1, 24, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let v3 = g.add_tensor("v3".into(), vec![1, 24, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let qt = g.add_tensor("qt".into(), vec![1, 8, 24], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let vt = g.add_tensor("vt".into(), vec![1, 8, 24], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let sc = g.add_tensor("sc".into(), vec![1, 8, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let ctx = g.add_tensor("ctx".into(), vec![1, 8, 24], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let ctx_t = g.add_tensor("ctx_t".into(), vec![1, 24, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let ctx_4d = g.add_tensor("ctx_4d".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let th = g.add_tensor("th".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let ex = g.add_tensor("ex".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let dw_w = g.add_weight_i8("dw_w", vec![24, 1, 1, 1], vec![0.01; 24], vec![127u8; 24]);
+        let dw_b = g.add_zero_bias("dw_b", 0.01, &vec![0.01; 24]);
+        let dw_y = g.add_tensor("dw_y".into(), vec![1, 24, 1, 8], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let out = g.add_tensor("out".into(), vec![1, 24, 1, 8], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.extend([q_in, k_in, v_in]);
+        g.outputs.push(out);
+
+        g.add_node("rq".into(), GraphOp::Reshape { target_shape: vec![1, 24, 8] }, vec![q_in], vec![q3]);
+        g.add_node("rk".into(), GraphOp::Reshape { target_shape: vec![1, 24, 8] }, vec![k_in], vec![k3]);
+        g.add_node("rv".into(), GraphOp::Reshape { target_shape: vec![1, 24, 8] }, vec![v_in], vec![v3]);
+        g.add_node("tq".into(), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![q3], vec![qt]);
+        g.add_node("tv".into(), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![v3], vec![vt]);
+        g.add_node("mm1".into(), GraphOp::MatMul { trans_a: false, trans_b: false, scale_mul: 1.0 }, vec![qt, k3], vec![sc]);
+        g.add_node("mm2".into(), GraphOp::MatMul { trans_a: false, trans_b: false, scale_mul: 1.0 }, vec![sc, vt], vec![ctx]);
+        g.add_node("tctx".into(), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![ctx], vec![ctx_t]);
+        g.add_node("rctx".into(), GraphOp::Reshape { target_shape: vec![1, 24, 1, 8] }, vec![ctx_t], vec![ctx_4d]);
+        g.add_node("tanh".into(), GraphOp::Tanh, vec![ctx_4d], vec![th]);
+        g.add_node("exp".into(), GraphOp::UnaryAct { act: ActKind::Exp }, vec![th], vec![ex]);
+        g.add_node(
+            "dw".into(),
+            GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], group: 24, dilation: [1, 1], act: ActKind::None },
+            vec![ex, dw_w, dw_b],
+            vec![dw_y],
+        );
+        g.add_node("rout".into(), GraphOp::Reshape { target_shape: vec![1, 24, 1, 8] }, vec![dw_y], vec![out]);
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        assert!(NdTo4dPass.run(&mut g, &target).unwrap());
+
+        // 1. Dynamic MatMul trans_a / trans_b must be flipped for NLC inputs.
+        let mm1 = g.live_nodes().find(|n| n.name == "mm1").unwrap();
+        assert!(matches!(mm1.op, GraphOp::MatMul { trans_a: true, trans_b: false, .. }));
+        let mm2 = g.live_nodes().find(|n| n.name == "mm2").unwrap();
+        assert!(matches!(mm2.op, GraphOp::MatMul { trans_a: false, trans_b: true, .. }));
+
+        // 2. Depthwise Conv must receive a [1, 24, 1, 8] NCHW tensor (materialized Transpose), not [1, 8, 1, 24].
+        let dw = g.live_nodes().find(|n| n.name == "dw").unwrap();
+        assert_eq!(g.tensors[dw.inputs[0].0].shape, vec![1, 24, 1, 8]);
+
+        // 3. Trivial output reshape must resolve to `dw_y` instead of leaving `out` dangling.
+        assert_eq!(g.outputs[0], dw_y);
+
+        // 4. DepthwiseChannelSplit must succeed without `invalid depthwise input channel count`.
+        let dw_split = PatternRewritePass::single(SplitDepthwisePattern);
+        dw_split.run(&mut g, &target).unwrap();
+    }
 }

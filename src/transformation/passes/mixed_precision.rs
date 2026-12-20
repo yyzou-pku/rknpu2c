@@ -169,8 +169,10 @@ impl MixedPrecisionPass {
             GraphOp::Conv { group, act, .. } => {
                 // Support static-weight FP16 Conv/DWConv with any activation (None, Relu, or DPU LUT),
                 // except 1-channel INT8 Softmax Recip/Exp sub-ops which must remain in INT8 Softmax.
-                // CNA FP16 weight atoms are aligned to 16 input channels (>= 2 FP16 surfaces),
-                // so require `in_c > 8` to avoid reading past a 1-surface input buffer.
+                // CNA FP16 weight atoms are aligned to 16 input channels (2 FP16 surfaces per atom),
+                // so require an even FP16 input surface count (`in_c.div_ceil(8) % 2 == 0`, i.e.
+                // `align_up(in_c, 8) == align_up(in_c, 16)`); odd surface counts (e.g. ic=24, 36,
+                // 516) misalign CNA feature vs weight channel strides across oc1 blocks on RV1126B.
                 if out_c < 2
                     && matches!(
                         act,
@@ -181,6 +183,7 @@ impl MixedPrecisionPass {
                 }
                 let in_t = inputs.first().map(|t| &graph.tensors[t.0]);
                 let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
+                let even_fp16_in_surf = in_c > 8 && in_c.div_ceil(8) % 2 == 0;
                 let ok_grp = *group == 1 || (*group as usize == in_c && in_c > 0 && in_c % 16 == 0);
                 let static_wt = inputs
                     .get(1)
@@ -189,11 +192,12 @@ impl MixedPrecisionPass {
                 let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
                 let eps_fp16 = crate::transformation::analysis::cbuf::entries_per_slice(in_w, (in_c as u32) * 2);
                 let fits_cbuf = eps_fp16 <= 6 * 512;
-                ok_grp && in_c > 8 && static_wt && inputs.len() >= 3 && fits_cbuf
+                ok_grp && even_fp16_in_surf && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             GraphOp::ConvTranspose { stride, pads, .. } => {
                 let in_t = inputs.first().map(|t| &graph.tensors[t.0]);
                 let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
+                let even_fp16_in_surf = in_c > 8 && in_c.div_ceil(8) % 2 == 0;
                 let w_shape = inputs.get(1).map(|t| &graph.tensors[t.0].shape);
                 let static_wt = inputs
                     .get(1)
@@ -205,7 +209,7 @@ impl MixedPrecisionPass {
                 let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
                 let eps_fp16 = crate::transformation::analysis::cbuf::entries_per_slice(in_w, (in_c as u32) * 2);
                 let fits_cbuf = eps_fp16 <= 6 * 512;
-                is_2x2_s2 && in_c > 8 && static_wt && inputs.len() >= 3 && fits_cbuf
+                is_2x2_s2 && even_fp16_in_surf && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             _ => false,
         }
@@ -239,12 +243,16 @@ impl GraphPass for MixedPrecisionPass {
             if graph.tensors[out_tid.0].dtype == DType::Fp16 {
                 continue;
             }
-            if graph.tensors[out_tid.0].may_overflow_fp16() {
+            let input_may_overflow = node.inputs.iter().any(|&tid| {
+                let t = &graph.tensors[tid.0];
+                t.role != TensorRole::Constant && t.may_overflow_fp16()
+            });
+            if graph.tensors[out_tid.0].may_overflow_fp16() || input_may_overflow {
                 if self.matches_pattern(&node.name)
                     || self.matches_pattern(&graph.tensors[out_tid.0].name)
                 {
                     eprintln!(
-                        "[mixed_precision] Skipping '{}' (output '{}' may overflow FP16)",
+                        "[mixed_precision] Skipping '{}' (output '{}' or input may overflow FP16)",
                         node.name, graph.tensors[out_tid.0].name
                     );
                 }
@@ -427,6 +435,9 @@ impl GraphPass for MixedPrecisionPass {
             for &out_tid in &graph.nodes[nid.0].outputs {
                 let t = &mut graph.tensors[out_tid.0];
                 if t.dtype != DType::Fp16 {
+                    if t.qmeta.calib_range.is_none() {
+                        t.qmeta.calib_range = t.effective_range();
+                    }
                     orig_quant.insert(out_tid, (t.dtype, t.quant.clone()));
                     t.dtype = DType::Fp16;
                     t.quant = QuantParam::None;
@@ -441,12 +452,16 @@ impl GraphPass for MixedPrecisionPass {
                 let t = &graph.tensors[in_tid.0];
                 let c = t.shape.get(1).copied().unwrap_or(0);
                 if t.dtype == DType::Int8
+                    && !t.may_overflow_fp16()
                     && t.shape.len() == 4
                     && c > 8
                     && !t.users.is_empty()
                     && t.users.iter().all(|u| fp16_nodes.contains(u))
                 {
                     let t_mut = &mut graph.tensors[in_tid.0];
+                    if t_mut.qmeta.calib_range.is_none() {
+                        t_mut.qmeta.calib_range = t_mut.effective_range();
+                    }
                     orig_quant.insert(in_tid, (t_mut.dtype, t_mut.quant.clone()));
                     t_mut.dtype = DType::Fp16;
                     t_mut.quant = QuantParam::None;
@@ -493,6 +508,7 @@ impl GraphPass for MixedPrecisionPass {
                     if let Some(&out_tid) = node.outputs.first() {
                         let users = &graph.tensors[out_tid.0].users;
                         if graph.tensors[out_tid.0].dtype == DType::Int8
+                            && !graph.tensors[out_tid.0].may_overflow_fp16()
                             && !users.is_empty()
                             && users.iter().all(|u| fp16_nodes.contains(u))
                         {
@@ -506,6 +522,9 @@ impl GraphPass for MixedPrecisionPass {
             if let Some(&out_tid) = graph.nodes[nid.0].outputs.first() {
                 let t = &mut graph.tensors[out_tid.0];
                 if t.dtype != DType::Fp16 {
+                    if t.qmeta.calib_range.is_none() {
+                        t.qmeta.calib_range = t.effective_range();
+                    }
                     orig_quant.insert(out_tid, (t.dtype, t.quant.clone()));
                     t.dtype = DType::Fp16;
                     t.quant = QuantParam::None;
@@ -677,6 +696,10 @@ impl GraphPass for MixedPrecisionPass {
                         } else {
                             let shape = in_t.shape.clone();
                             let layout = in_t.logical_layout;
+                            let mut qmeta = in_t.qmeta;
+                            if qmeta.calib_range.is_none() {
+                                qmeta.calib_range = in_t.effective_range();
+                            }
                             let name = format!("{}__fp16", in_t.name);
                             let dst_tid = graph.add_tensor(
                                 name.clone(),
@@ -687,6 +710,7 @@ impl GraphPass for MixedPrecisionPass {
                                 None,
                             );
                             graph.tensors[dst_tid.0].logical_layout = layout;
+                            graph.tensors[dst_tid.0].qmeta = qmeta;
                             let cvt_nid = NodeId(new_nodes.len());
                             new_nodes.push(GraphNode {
                                 id: cvt_nid,
@@ -712,6 +736,10 @@ impl GraphPass for MixedPrecisionPass {
                                 .unwrap_or((DType::Int8, QuantParam::PerTensor { scale: 1.0 / 127.0, zp: 0 }));
                             let shape = in_t.shape.clone();
                             let layout = in_t.logical_layout;
+                            let mut qmeta = in_t.qmeta;
+                            if qmeta.calib_range.is_none() {
+                                qmeta.calib_range = in_t.effective_range();
+                            }
                             let name = format!("{}__int8", in_t.name);
                             let dst_tid = graph.add_tensor(
                                 name,
@@ -722,6 +750,7 @@ impl GraphPass for MixedPrecisionPass {
                                 None,
                             );
                             graph.tensors[dst_tid.0].logical_layout = layout;
+                            graph.tensors[dst_tid.0].qmeta = qmeta;
                             let cvt_nid = NodeId(new_nodes.len());
                             new_nodes.push(GraphNode {
                                 id: cvt_nid,
@@ -797,6 +826,7 @@ impl GraphPass for MixedPrecisionPass {
                     let orig_name = graph.tensors[out_tid.0].name.clone();
                     let shape = graph.tensors[out_tid.0].shape.clone();
                     let layout = graph.tensors[out_tid.0].logical_layout;
+                    let qmeta = graph.tensors[out_tid.0].qmeta;
                     graph.tensors[out_tid.0].name = format!("{orig_name}__fp16");
                     graph.tensors[out_tid.0].role = TensorRole::Intermediate;
                     let dst_tid = graph.add_tensor(
@@ -808,6 +838,7 @@ impl GraphPass for MixedPrecisionPass {
                         None,
                     );
                     graph.tensors[dst_tid.0].logical_layout = layout;
+                    graph.tensors[dst_tid.0].qmeta = qmeta;
                     let cvt_nid = NodeId(new_nodes.len());
                     new_nodes.push(GraphNode {
                         id: cvt_nid,
@@ -883,5 +914,121 @@ mod tests {
         let cvt_to_i8 = g.nodes.iter().filter(|n| matches!(n.op, GraphOp::DataConvert { dst_dtype: DType::Int8 })).count();
         assert_eq!(cvt_to_fp16, 1);
         assert_eq!(cvt_to_i8, 1);
+    }
+
+    #[test]
+    fn mixed_precision_skips_per_tensor_fp16_overflow_and_preserves_lut_ranges() {
+        let mut g = Graph::default();
+        // PerTensor scale 1000.0 -> effective_range [-128000, 127000] overflows FP16 even without observed_range.
+        let q_big = QuantParam::PerTensor { scale: 1000.0, zp: 0 };
+        let q_pos = QuantParam::PerTensor { scale: 2.0 / 127.0, zp: 0 };
+        let q_exp = QuantParam::PerTensor { scale: 8.0 / 255.0, zp: -128 };
+        let x = g.add_tensor("x".into(), vec![1, 16, 4, 4], DType::Int8, q_pos.clone(), TensorRole::Input, None);
+        let e = g.add_tensor("e".into(), vec![1, 16, 4, 4], DType::Int8, q_exp, TensorRole::Intermediate, None);
+        let big = g.add_tensor("big".into(), vec![1, 16, 4, 4], DType::Int8, q_big, TensorRole::Intermediate, None);
+        let y = g.add_tensor("y".into(), vec![1, 16, 4, 4], DType::Int8, q_pos, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+
+        let w = g.add_weight_i8("w", vec![16, 1, 1, 1], vec![1.0 / 127.0; 16], vec![127u8; 16]);
+        let b = g.add_zero_bias("b", 2.0 / 127.0, &vec![1.0 / 127.0; 16]);
+        g.nodes.push(GraphNode {
+            id: NodeId(0),
+            name: "exp_dw".into(),
+            op: GraphOp::Conv {
+                stride: [1, 1],
+                pads: [0, 0, 0, 0],
+                group: 16,
+                dilation: [1, 1],
+                act: crate::ir::graph::ActKind::Exp,
+            },
+            inputs: vec![x, w, b],
+            outputs: vec![e],
+            dead: false,
+        });
+        g.emit_add("overflow_out", e, e, big);
+        g.emit_add("overflow_in", big, big, y);
+        g.rebuild_use_def();
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let pass = MixedPrecisionPass::new(["*".into()], true, 1.0, false);
+        assert!(pass.run(&mut g, &target).unwrap());
+        g.rebuild_use_def();
+        g.verify().unwrap();
+
+        // exp_dw promoted to FP16 and preserved positive effective_range on both its DataConvert input and output.
+        assert_eq!(g.tensors[e.0].dtype, DType::Fp16);
+        let exp_node = g.nodes.iter().find(|n| n.name == "exp_dw").unwrap();
+        let in_r = g.tensors[exp_node.inputs[0].0].effective_range().expect("DataConvert input range preserved");
+        let out_r = g.tensors[e.0].effective_range().expect("promoted output range preserved");
+        assert!(in_r.max > 1.5);
+        assert!(out_r.max > 4.0);
+        // overflow_out (output > 65504) and overflow_in (input > 65504) must both stay INT8.
+        assert_eq!(g.tensors[big.0].dtype, DType::Int8);
+        assert_eq!(g.tensors[y.0].dtype, DType::Int8);
+    }
+
+    #[test]
+    fn fp16_conv_rejects_odd_fp16_input_surface_counts() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let q = QuantParam::PerTensor { scale: 0.02, zp: 0 };
+
+        for (ic, expect_fp16) in [
+            (3usize, false),
+            (8, false),
+            (16, true),
+            (24, false),
+            (28, true),
+            (32, true),
+            (36, false),
+            (48, true),
+            (512, true),
+            (516, false),
+            (528, true),
+        ] {
+            let mut g = Graph::default();
+            let x = g.add_tensor("x".into(), vec![1, ic, 4, 18], DType::Int8, q.clone(), TensorRole::Input, None);
+            let w = g.add_tensor(
+                "w".into(),
+                vec![16, ic, 1, 1],
+                DType::Int8,
+                q.clone(),
+                TensorRole::Constant,
+                Some(vec![1u8; 16 * ic]),
+            );
+            let b = g.add_tensor(
+                "b".into(),
+                vec![16],
+                DType::Int32,
+                QuantParam::None,
+                TensorRole::Constant,
+                Some(vec![0u8; 16 * 4]),
+            );
+            let y = g.add_tensor("y".into(), vec![1, 16, 4, 18], DType::Int8, q.clone(), TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "conv0".into(),
+                GraphOp::Conv {
+                    stride: [1, 1],
+                    pads: [0, 0, 0, 0],
+                    group: 1,
+                    dilation: [1, 1],
+                    act: crate::ir::graph::ActKind::None,
+                },
+                vec![x, w, b],
+                vec![y],
+            );
+            g.rebuild_use_def();
+
+            let pass = MixedPrecisionPass::new(["*".to_string()], false, 0.25, true);
+            let _ = pass.run(&mut g, &target).unwrap();
+            let actual_fp16 = g.tensors[y.0].dtype == DType::Fp16;
+            assert_eq!(
+                actual_fp16, expect_fp16,
+                "ic={ic} (fp16_c1={}): expected fp16={expect_fp16}, got {actual_fp16}",
+                ic.div_ceil(8)
+            );
+        }
     }
 }

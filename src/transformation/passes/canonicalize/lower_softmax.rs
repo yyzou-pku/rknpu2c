@@ -609,12 +609,15 @@ impl RewritePattern for LowerSoftmaxPattern {
                         continue;
                     } else if (x_sh.len() == 3 && axis == 2)
                         || (x_sh.len() == 4 && axis == 3 && x_sh[2] == 1)
+                        || (x_sh.len() == 4 && axis == 2 && x_sh[3] == 1)
                     {
                         flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul, &mut sm_outs);
                         let c_dim = x_sh[1];
                         let (h_dim, w_dim) = if x_sh.len() == 3 {
                             let (h, w) = crate::transformation::analysis::layout::factor_spatial_len(x_sh[2]);
                             (h as usize, w as usize)
+                        } else if axis == 2 {
+                            (x_sh[2], 1usize)
                         } else {
                             (1usize, x_sh[3])
                         };
@@ -800,6 +803,42 @@ mod tests {
             }
             assert!(defined.contains(&y2));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lowers_4d_vertical_1d_softmax_axis2() -> Result<()> {
+        let mut graph = Graph::default();
+        let x = graph.add_tensor(
+            "x".into(),
+            vec![1, 16, 16, 1],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 0.05, zp: 0 },
+            TensorRole::Input,
+            None,
+        );
+        let y = graph.add_tensor(
+            "y".into(),
+            vec![1, 16, 16, 1],
+            DType::Int8,
+            QuantParam::PerTensor { scale: 1.0 / 255.0, zp: -128 },
+            TensorRole::Output,
+            None,
+        );
+        graph.inputs.push(x);
+        graph.outputs.push(y);
+        graph.add_node("sm_h".into(), GraphOp::Softmax { axis: 2 }, vec![x], vec![y]);
+
+        let target = TargetSpec::rv1126b();
+        let changed = PatternRewritePass::single(LowerSoftmaxPattern).run(&mut graph, &target)?;
+        assert!(changed);
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .any(|n| !n.dead && matches!(n.op, GraphOp::Softmax { .. })),
+            "4D [1,C,H,1] Softmax axis=2 must be fully lowered"
+        );
         Ok(())
     }
 }

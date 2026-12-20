@@ -28,7 +28,11 @@ pub(crate) fn is_fp16_single_channel_stem(io: &TensorIoMeta, c: &ConvDesc) -> bo
 
 pub(crate) fn fetch_bytes(io: &TensorIoMeta, c: &ConvDesc) -> u64 {
     let oc = u64::from(io.output_channels);
-    let ic = u64::from(io.input_channels).next_multiple_of(16);
+    let ic = if io.input_dtype == DType::Fp16 && !c.depthwise {
+        crate::backend::coefs::fp16_wt_ic_aligned(io.input_channels as usize) as u64
+    } else {
+        u64::from(io.input_channels).next_multiple_of(16)
+    };
     let k = u64::from(c.weights_height) * u64::from(c.weights_width);
     if is_fc_4x4_rgb(io, c) {
         64 * oc.next_multiple_of(2)

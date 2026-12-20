@@ -102,7 +102,8 @@ impl DependencyGraph {
                 last[i] = k + 1;
             }
             let op = &prog.ops[primary.0];
-            let resize = matches!(op.kind, ScheduledOpKind::Resize);
+            let resize = matches!(op.kind, ScheduledOpKind::Resize)
+                && op.tasks[primary.1].input_banks == 0;
             let enter = resize && op.tasks[primary.1].num == 0;
             let load = matches!(op.kind, ScheduledOpKind::LutInit { .. });
             launches.push(Launch {

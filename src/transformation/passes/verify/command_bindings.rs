@@ -216,10 +216,10 @@ fn verify_dma(
                 base(e.input_b_index)
             };
             let off = u64::from(e.b_ch_offset) * elem;
-            ew(b + if e.broadcast == EwBroadcast::PerChannel {
-                off
-            } else {
-                off * plane + u64::from(t.input_offset)
+            ew(b + match e.broadcast {
+                EwBroadcast::PerChannel => off,
+                EwBroadcast::PerChannelByPixel => off * plane,
+                EwBroadcast::PerPixel => off * plane + u64::from(t.input_offset),
             })?;
         }
         AtomTranspose(c) => dst += u64::from(c.dst_pix_offs[k]) * 16,

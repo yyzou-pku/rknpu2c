@@ -305,13 +305,22 @@ fn verify_op(prog: &ScheduledProgram<'_>, op: &ScheduledOp) -> Result<()> {
                     && io.input_channels == io.output_channels,
                 "unsupported unpool geometry"
             );
+            let planes = io.output_channels.div_ceil(lanes) as usize;
+            let has_flush = op.tasks.len() == planes + 1
+                && op.tasks.last().is_some_and(|t| {
+                    t.num as usize == planes
+                        && t.input_banks == 1
+                        && t.input_offset == 0
+                        && t.output_offset == 0
+                });
             ensure!(
-                op.tasks.len() == io.output_channels.div_ceil(lanes) as usize,
+                op.tasks.len() == planes || has_flush,
                 "incomplete unpool planes"
             );
-            for (i, t) in op.tasks.iter().enumerate() {
+            for (i, t) in op.tasks.iter().take(planes).enumerate() {
                 ensure!(
                     t.num as usize == i
+                        && t.input_banks == 0
                         && u64::from(t.output_offset) == plane * i as u64
                         && u64::from(t.input_offset) == input_plane * i as u64,
                     "invalid unpool plane {i}"
@@ -346,6 +355,34 @@ fn verify_op(prog: &ScheduledProgram<'_>, op: &ScheduledOp) -> Result<()> {
                 check_range(prog, io.output_index, off)?;
             }
             ensure!(tasks.next().is_none(), "extra Concat copies");
+        }
+        ScheduledOpKind::Fp16ToI8 { .. } => {
+            let pixels = u64::from(io.output_width) * u64::from(io.output_height);
+            let mut channel = 0u32;
+            for t in &op.tasks {
+                let count = if t.staged_rows > 0 {
+                    t.staged_rows
+                } else {
+                    io.output_channels
+                };
+                let elements = u64::from(channel)
+                    .checked_mul(pixels)
+                    .context("Fp16ToI8 plane overflow")?;
+                ensure!(
+                    (1..=CHANNEL_LIMIT).contains(&count)
+                        && count <= io.output_channels - channel
+                        && channel % 16 == 0
+                        && elements.checked_mul(2) == Some(u64::from(t.input_offset))
+                        && Some(elements) == Some(u64::from(t.output_offset)),
+                    "invalid Fp16ToI8 channel window at channel {channel} (count={count})"
+                );
+                channel += count;
+            }
+            ensure!(
+                channel == io.output_channels,
+                "incomplete Fp16ToI8 channel coverage ({channel} != {})",
+                io.output_channels
+            );
         }
         _ => {}
     }

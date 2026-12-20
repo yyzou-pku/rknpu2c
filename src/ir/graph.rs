@@ -108,6 +108,13 @@ pub enum TensorRole {
     PersistentState,
 }
 
+/// Coordinate transformation mode for bilinear `Resize` lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResizeCoordMode {
+    HalfPixel,
+    Asymmetric,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActKind {
     None,
@@ -383,7 +390,7 @@ impl GraphTensor {
     pub fn may_overflow_fp16(&self) -> bool {
         self.qmeta
             .observed_range
-            .or(self.qmeta.calib_range)
+            .or_else(|| self.effective_range())
             .map_or(false, ValueRange::may_overflow_fp16)
     }
 }
@@ -586,6 +593,10 @@ define_graph_ops! {
         => emit_concat([ins]) -> y [layout_preserving: true, elemwise: false],
     ResizeNearest { scale_h: u32, scale_w: u32 }
         => emit_resize_nearest(x) -> y [layout_preserving: true, elemwise: false],
+    /// Exact 2x/4x bilinear resize, lowered by `LowerResizeBilinearPattern` to
+    /// `ResizeNearest` + depthwise separable smoothing `Conv` + border-correction `Mul`.
+    ResizeBilinear { scale_h: u32, scale_w: u32, coord_mode: ResizeCoordMode }
+        => emit_resize_bilinear(x) -> y [layout_preserving: true, elemwise: false],
     /// Zero-copy logical view reshape (`input` -> `output` with `target_shape`).
     /// Resolved and canonicalized to 4D NCHW by `NdTo4dPass` before `CanonicalizePass`.
     Reshape { target_shape: Vec<usize> }

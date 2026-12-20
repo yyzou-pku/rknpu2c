@@ -3,11 +3,62 @@
 //! computes deterministic `(line_stride, surf_stride, byte_size)` as the single source of truth,
 //! and verifies layout/dtype invariants across every `EngineNode` edge before Schedule lowering.
 
-use crate::ir::engine::{DpuOp, EngineGraph, MemoryDomain, SurfaceLayout};
+use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, MemoryDomain, SurfaceId, SurfaceLayout};
 use crate::ir::graph::DType;
 use crate::target::TargetSpec;
 use crate::transformation::passes::EnginePass;
 use anyhow::{bail, Result};
+
+fn node_uses_surface(node: &EngineNode, sid: SurfaceId) -> bool {
+    if node.inputs.contains(&sid) {
+        return true;
+    }
+    matches!(
+        &node.dpu,
+        Some(DpuOp::ConvPost { ew_add: Some(b), .. }) if *b == sid
+    ) || matches!(
+        &node.dpu,
+        Some(DpuOp::Elementwise { input_b, .. }) if *input_b == sid
+    )
+}
+
+/// Returns true iff `node` consumes `in_sid` as a tight 3-channel RGB first-conv
+/// (`3x3 s=2` or `4x4 s=4`, matching `schedule::is_fc_3x3_rgb` / `is_fc_4x4_rgb`).
+fn is_tight_rgb_consumer(eng: &EngineGraph, in_sid: SurfaceId, node: &EngineNode) -> bool {
+    if node.inputs.first() != Some(&in_sid) {
+        return false;
+    }
+    if matches!(
+        &node.dpu,
+        Some(DpuOp::ConvPost { ew_add: Some(ew_sid), .. }) if *ew_sid == in_sid
+    ) {
+        return false;
+    }
+    let Some(cna) = &node.cna_core else {
+        return false;
+    };
+    if cna.is_deconv
+        || cna.depthwise
+        || cna.in_view_override.is_some()
+        || cna.in_ch_offset != 0
+        || cna.in_byte_offset != 0
+        || cna.dynamic_weight.is_some()
+    {
+        return false;
+    }
+    let sf = &eng.surfaces[in_sid.0];
+    let (in_h, in_w, in_c) = (sf.dims_nhwc[1], sf.dims_nhwc[2], sf.dims_nhwc[3]);
+    if sf.dtype == DType::Fp16 || in_c != 3 {
+        return false;
+    }
+    let w_sf = &eng.surfaces[cna.weight_surface.0];
+    // Weight surfaces store [OC, IC, KH, KW] in `dims_nhwc`.
+    let (kh, kw) = (w_sf.dims_nhwc[2], w_sf.dims_nhwc[3]);
+    let (sy, sx) = (cna.stride[0], cna.stride[1]);
+    let is_4x4 = kw == 4 && kh == 4 && sx == 4 && sy == 4 && in_w % 16 == 0 && in_h % 4 == 0;
+    let is_3x3 = kw == 3 && kh == 3 && sx == 2 && sy == 2 && in_w % 16 == 0 && in_h % 2 == 0;
+    is_4x4 || is_3x3
+}
 
 pub struct LayoutPropagationPass {
     pub fp16_io: bool,
@@ -24,16 +75,38 @@ impl EnginePass for LayoutPropagationPass {
 
         // 1. Assign exact boundary layouts strictly from each surface's IR `DType`
         //    (never mutating `sf.dtype` here; dtype is owned by Graph/Engine IR).
-        for &in_sid in &eng.inputs {
-            let sf = &mut eng.surfaces[in_sid.0];
-            if sf.dtype == DType::Fp16 {
-                sf.layout = if sf.dims_nhwc[3] == 1 {
+        let inputs = eng.inputs.clone();
+        for in_sid in inputs {
+            let (dtype, in_c) = {
+                let sf = &eng.surfaces[in_sid.0];
+                (sf.dtype, sf.dims_nhwc[3])
+            };
+            if dtype == DType::Fp16 {
+                eng.surfaces[in_sid.0].layout = if in_c == 1 {
                     SurfaceLayout::Nc1hwc2 { c2: 1 }
                 } else {
                     SurfaceLayout::Nc1hwc2 { c2: fp16_c2 }
                 };
-            } else if sf.dims_nhwc[3] == 3 {
-                sf.layout = SurfaceLayout::Nhwc;
+            } else if in_c == 3 {
+                // Only assign tight NHWC to 3-ch inputs when there are no consumers (nodeless
+                // graph) or every consumer is a tight-RGB first-conv. Otherwise keep NC1HWC2
+                // so Concat / 1x1 Conv / residual branches share one consistent physical layout.
+                let mut has_consumer = false;
+                let mut all_tight_rgb = true;
+                for node in &eng.nodes {
+                    if node_uses_surface(node, in_sid) {
+                        has_consumer = true;
+                        if !is_tight_rgb_consumer(eng, in_sid, node) {
+                            all_tight_rgb = false;
+                            break;
+                        }
+                    }
+                }
+                eng.surfaces[in_sid.0].layout = if !has_consumer || all_tight_rgb {
+                    SurfaceLayout::Nhwc
+                } else {
+                    SurfaceLayout::Nc1hwc2 { c2: i8_c2 }
+                };
             }
         }
         for &out_sid in &eng.outputs {
@@ -185,5 +258,119 @@ mod tests {
         });
         let target = TargetSpec::from_name("rv1126b").unwrap();
         assert!(LayoutPropagationPass { fp16_io: false }.run(&mut eng, &target).is_err());
+    }
+
+    #[test]
+    fn layout_propagation_uses_nc1hwc2_for_3ch_input_feeding_concat_and_conv() {
+        use crate::ir::engine::{CnaCoreDesc, WeightLayout};
+        use crate::ir::graph::ActKind;
+
+        let mut eng = EngineGraph::default();
+        // s0: 3-ch INT8 model input [1, 16, 16, 3]
+        eng.surfaces.push(make_surface(0, [1, 16, 16, 3], DType::Int8, SurfaceLayout::Nc1hwc2 { c2: 16 }));
+        // s1: 3x3 s=2 conv weight [16, 3, 3, 3]
+        let mut w = make_surface(1, [16, 3, 3, 3], DType::Int8, SurfaceLayout::Linear);
+        w.domain = MemoryDomain::DdrWeight;
+        eng.surfaces.push(w);
+        // s2: bias
+        let mut b = make_surface(2, [16, 1, 1, 1], DType::Int32, SurfaceLayout::Linear);
+        b.domain = MemoryDomain::DdrWeight;
+        eng.surfaces.push(b);
+        // s3: conv output [1, 16, 16, 16] (stride 1 here so spatial matches x for concat)
+        eng.surfaces.push(make_surface(3, [1, 16, 16, 16], DType::Int8, SurfaceLayout::Nc1hwc2 { c2: 16 }));
+        // s4: concat output [1, 16, 16, 19]
+        eng.surfaces.push(make_surface(4, [1, 16, 16, 19], DType::Int8, SurfaceLayout::Nc1hwc2 { c2: 16 }));
+        eng.inputs.push(SurfaceId(0));
+        eng.outputs.push(SurfaceId(4));
+
+        eng.nodes.push(EngineNode {
+            id: EngineNodeId(0),
+            name: "conv".into(),
+            cna_core: Some(CnaCoreDesc {
+                weight_surface: SurfaceId(1),
+                bias_surface: SurfaceId(2),
+                weight_layout: WeightLayout::CbufStandard,
+                stride: [1, 1],
+                pads: [1, 1, 1, 1],
+                is_deconv: false,
+                depthwise: false,
+                pointwise: false,
+                in_ch_offset: 0,
+                in_byte_offset: 0,
+                in_view_override: None,
+                dynamic_weight: None,
+            }),
+            dpu: Some(DpuOp::ConvPost { act: ActKind::None, lut_id: None, ew_add: None }),
+            ppu: None,
+            inputs: vec![SurfaceId(0)],
+            outputs: vec![SurfaceId(3)],
+            tile_plan: TilePlan::Full,
+        });
+        eng.nodes.push(EngineNode {
+            id: EngineNodeId(1),
+            name: "concat".into(),
+            cna_core: None,
+            dpu: Some(DpuOp::Concat),
+            ppu: None,
+            inputs: vec![SurfaceId(3), SurfaceId(0)],
+            outputs: vec![SurfaceId(4)],
+            tile_plan: TilePlan::Full,
+        });
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        LayoutPropagationPass { fp16_io: false }.run(&mut eng, &target).unwrap();
+        assert_eq!(eng.surfaces[0].layout, SurfaceLayout::Nc1hwc2 { c2: 16 });
+    }
+
+    #[test]
+    fn layout_propagation_uses_nhwc_only_when_all_consumers_are_tight_rgb() {
+        use crate::ir::engine::{CnaCoreDesc, WeightLayout};
+        use crate::ir::graph::ActKind;
+
+        let mut eng = EngineGraph::default();
+        eng.surfaces.push(make_surface(0, [1, 16, 16, 3], DType::Int8, SurfaceLayout::Nc1hwc2 { c2: 16 }));
+        let mut w = make_surface(1, [16, 3, 3, 3], DType::Int8, SurfaceLayout::Linear);
+        w.domain = MemoryDomain::DdrWeight;
+        eng.surfaces.push(w);
+        let mut b = make_surface(2, [16, 1, 1, 1], DType::Int32, SurfaceLayout::Linear);
+        b.domain = MemoryDomain::DdrWeight;
+        eng.surfaces.push(b);
+        eng.surfaces.push(make_surface(3, [1, 8, 8, 16], DType::Int8, SurfaceLayout::Nc1hwc2 { c2: 16 }));
+        eng.inputs.push(SurfaceId(0));
+        eng.outputs.push(SurfaceId(3));
+
+        eng.nodes.push(EngineNode {
+            id: EngineNodeId(0),
+            name: "stem_3x3_s2".into(),
+            cna_core: Some(CnaCoreDesc {
+                weight_surface: SurfaceId(1),
+                bias_surface: SurfaceId(2),
+                weight_layout: WeightLayout::CbufStandard,
+                stride: [2, 2],
+                pads: [1, 1, 1, 1],
+                is_deconv: false,
+                depthwise: false,
+                pointwise: false,
+                in_ch_offset: 0,
+                in_byte_offset: 0,
+                in_view_override: None,
+                dynamic_weight: None,
+            }),
+            dpu: Some(DpuOp::ConvPost { act: ActKind::None, lut_id: None, ew_add: None }),
+            ppu: None,
+            inputs: vec![SurfaceId(0)],
+            outputs: vec![SurfaceId(3)],
+            tile_plan: TilePlan::Full,
+        });
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        LayoutPropagationPass { fp16_io: false }.run(&mut eng, &target).unwrap();
+        assert_eq!(eng.surfaces[0].layout, SurfaceLayout::Nhwc);
+
+        // Changing kernel to 1x1 must demote the 3-ch input to NC1HWC2.
+        eng.surfaces[1].dims_nhwc = [16, 3, 1, 1];
+        eng.nodes[0].cna_core.as_mut().unwrap().stride = [1, 1];
+        LayoutPropagationPass { fp16_io: false }.run(&mut eng, &target).unwrap();
+        assert_eq!(eng.surfaces[0].layout, SurfaceLayout::Nc1hwc2 { c2: 16 });
     }
 }

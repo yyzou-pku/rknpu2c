@@ -29,8 +29,9 @@ use lower_layernorm::LowerLayerNormPattern;
 use lower_macro_ops::LowerMacroOpsPattern;
 use lower_matmul_transpose::{LowerMatMulPattern, LowerTransposePattern};
 use lower_pool_resize::{
-    DecomposeLargeMaxPoolPattern, ExpandResizeNearestPattern, FactorLargePoolPyramidPattern,
-    FactorStridedAvgPoolPattern, LowerGemmAndPoolToConvPattern,
+    CanonicalizeDegenerateMaxPoolPattern, DecomposeLargeMaxPoolPattern,
+    ExpandResizeNearestPattern, FactorLargePoolPyramidPattern, FactorStridedAvgPoolPattern,
+    LowerGemmAndPoolToConvPattern, LowerResizeBilinearPattern,
 };
 use lower_post_fusion::{LowerStandaloneActPattern, SplitDepthwisePattern, SplitOversizedConvOcPattern};
 use lower_reduce_elemwise::{
@@ -87,6 +88,7 @@ pub fn register_canonicalize_passes(gpm: &mut GraphPassManager) {
         vec![
             Box::new(FactorStridedAvgPoolPattern),
             Box::new(FactorLargePoolPyramidPattern),
+            Box::new(CanonicalizeDegenerateMaxPoolPattern),
             Box::new(DecomposeLargeMaxPoolPattern),
         ],
     ));
@@ -95,6 +97,7 @@ pub fn register_canonicalize_passes(gpm: &mut GraphPassManager) {
         "LowerGemmPoolResize",
         vec![
             Box::new(LowerGemmAndPoolToConvPattern),
+            Box::new(LowerResizeBilinearPattern),
             Box::new(ExpandResizeNearestPattern),
         ],
     ));

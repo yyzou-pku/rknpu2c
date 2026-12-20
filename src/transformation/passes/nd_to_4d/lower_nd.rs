@@ -957,11 +957,59 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
         }
 
         // Default: remap inputs through `views` and preserve node.
-        let remapped_ins: Vec<TensorId> = n
-            .inputs
-            .iter()
-            .map(|&t| views.get(&t).and_then(|v| v.tid()).unwrap_or(t))
-            .collect();
+        let mut remapped_ins: Vec<TensorId> = Vec::with_capacity(n.inputs.len());
+        for &t in &n.inputs {
+            let mapped = match views.get(&t) {
+                Some(&NdView::Nlc { tid, .. }) => {
+                    let phys_sh = graph.tensors[tid.0].shape.clone();
+                    let orig_sh = orig_shapes[t.0].clone();
+                    let (c_phys, l_phys) = match phys_sh.as_slice() {
+                        [1, c, l] => (*c, *l),
+                        [1, c, h, w] => (*c, h * w),
+                        _ => (0, 0),
+                    };
+                    if c_phys > 0
+                        && l_phys > 0
+                        && ((orig_sh.len() == 4
+                            && orig_sh[0] == 1
+                            && orig_sh[1] == l_phys
+                            && orig_sh[2] * orig_sh[3] == c_phys)
+                            || (orig_sh.len() == 3
+                                && orig_sh[0] == 1
+                                && orig_sh[1] == l_phys
+                                && orig_sh[2] == c_phys))
+                    {
+                        let tr = match tr_cache.get(&tid).copied() {
+                            Some(cached) if graph.tensors[cached.0].shape == orig_sh => cached,
+                            _ => {
+                                let t_name = graph.tensors[tid.0].name.clone();
+                                let tr = graph.add_intermediate_like(
+                                    format!("{t_name}_to_nchw"),
+                                    tid,
+                                    orig_sh,
+                                );
+                                push_node(
+                                    &mut out_nodes,
+                                    format!("{t_name}_to_nchw"),
+                                    GraphOp::Transpose { perm: vec![0, 2, 1] },
+                                    vec![tid],
+                                    vec![tr],
+                                );
+                                tr_cache.insert(tid, tr);
+                                tr
+                            }
+                        };
+                        any_changed = true;
+                        tr
+                    } else {
+                        tid
+                    }
+                }
+                Some(v) => v.tid().unwrap_or(t),
+                None => t,
+            };
+            remapped_ins.push(mapped);
+        }
         let outs = n.outputs.clone();
         let id = push_node(&mut out_nodes, n.name, n.op, remapped_ins, outs.clone());
         for o in outs {
@@ -1053,7 +1101,7 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                     graph.tensors[graph.outputs[i].0].logical_layout = LogicalLayout::Nchw;
                 }
             }
-            Some(NdView::Direct(tid)) if tid != out_tid => {
+            Some(NdView::Direct(tid) | NdView::Packed4d { tid, .. }) if tid != out_tid => {
                 graph.tensors[tid.0].role = TensorRole::Output;
                 graph.outputs[i] = tid;
                 any_changed = true;
@@ -1432,6 +1480,14 @@ fn lower_reshape(
                 || is_spatial_unflatten
                 || (in_sh.len() == 4 && in_sh[2] == 1 && in_sh[3] == 1 && out_sh == [in_sh[0], in_sh[1]])
                 || (out_sh.len() == 4 && out_sh[2] == 1 && out_sh[3] == 1 && in_sh == [out_sh[0], out_sh[1]]);
+            if is_trivial {
+                if let NdView::Packed4d { k, m, s, spatial, .. } = in_view {
+                    views.insert(out_tid, NdView::Packed4d { tid: x, k, m, s, spatial });
+                } else {
+                    views.insert(out_tid, NdView::Direct(x));
+                }
+                return Ok(true);
+            }
             if is_channel_pack_4d || is_channel_pack_4d_from_4d {
                 let spatial = if is_channel_pack_4d_from_4d {
                     Some((in_sh[2], in_sh[3]))
@@ -1442,14 +1498,6 @@ fn lower_reshape(
                     out_tid,
                     NdView::Packed4d { tid: x, k: out_sh[1], m: out_sh[2], s: out_sh[3], spatial },
                 );
-                return Ok(true);
-            }
-            if is_trivial {
-                if let NdView::Packed4d { k, m, s, spatial, .. } = in_view {
-                    views.insert(out_tid, NdView::Packed4d { tid: x, k, m, s, spatial });
-                } else {
-                    views.insert(out_tid, NdView::Direct(x));
-                }
                 return Ok(true);
             }
             // Keep explicit Reshape (e.g. for batch unroll or later singleton elimination)
@@ -2674,12 +2722,18 @@ fn lower_matmul(
     }
 
     // 3. Dynamic single-head MatMul
-    let a = views[&a_in].tid().unwrap_or(a_in);
-    let b = views[&b_in].tid().unwrap_or(b_in);
+    let (a, ta) = match &views[&a_in] {
+        NdView::Nlc { tid, .. } => (*tid, !trans_a),
+        v => (v.tid().unwrap_or(a_in), trans_a),
+    };
+    let (b, tb) = match &views[&b_in] {
+        NdView::Nlc { tid, .. } => (*tid, !trans_b),
+        v => (v.tid().unwrap_or(b_in), trans_b),
+    };
     let id = push_node(
         out_nodes,
         node_name.to_string(),
-        GraphOp::MatMul { trans_a, trans_b, scale_mul },
+        GraphOp::MatMul { trans_a: ta, trans_b: tb, scale_mul },
         vec![a, b],
         vec![out_tid],
     );

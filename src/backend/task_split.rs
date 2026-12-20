@@ -207,7 +207,7 @@ pub(crate) fn split_with_data_banks(
             };
             let in_plane = io.input_height * io.input_width * FEATURE_ATOMIC_SIZE;
             let out_plane = io.output_height * io.output_width * FEATURE_ATOMIC_SIZE;
-            return (0..planes)
+            let mut tasks: Vec<SplitTask> = (0..planes)
                 .map(|p| SplitTask {
                     num: p,
                     input_offset: p * in_plane,
@@ -215,36 +215,90 @@ pub(crate) fn split_with_data_banks(
                     ..Default::default()
                 })
                 .collect();
+            if target.soc == SocKind::Rv1126b && planes > 0 {
+                // RV1126B silicon erratum: DPU unpooling mode (BS_OW_CFG.size_e_* = rep,
+                // SRC_DMA_CFG.unpooling_en = 1) leaves internal BS_OW/WDMA state dirty when
+                // followed on the DPU lane by a Conv/DWConv with `size_e_2 != 0` (even output
+                // surface count or DWConv > 16ch), causing silent corruption or hardware hangs.
+                // Appending an idempotent 1-atom (1x1x16) non-unpooling DPU passthrough copy of
+                // pixel (0,0) resets DPU state with <0.5us overhead.
+                tasks.push(SplitTask {
+                    num: planes,
+                    input_banks: 1,
+                    input_offset: 0,
+                    output_offset: 0,
+                    ..Default::default()
+                });
+            }
+            return tasks;
         }
         ScheduledOpKind::Fp16ToI8 { .. } => {
             let oc = io.output_channels;
-            let fp16_c1 = oc.div_ceil(8);
-            // RV1126B dual-surface FP16->I8 (RDMA_FEAT_FLY_FP16_COMB) pairs 2 FP16 surfaces
-            // (16 ch) per INT8 surface. When fp16_c1 >= 3 is odd (e.g. oc=24 -> 3 surfaces),
-            // split into an even dual-surface prefix + a single-surface (<=8 ch) tail task.
-            if fp16_c1 >= 3 && fp16_c1 % 2 == 1 {
-                let surf = io.output_width * io.output_height;
-                let even_c1 = fp16_c1 - 1;
-                let oc0 = even_c1 * 8;
-                let oc1 = oc - oc0;
-                return vec![
-                    SplitTask {
-                        num: 0,
+            let Some(surf) = io.output_height.checked_mul(io.output_width) else {
+                return Vec::new();
+            };
+            let mut tasks = Vec::new();
+            let mut ch = 0u32;
+            while ch < oc {
+                let rem = (oc - ch).min(CHANNEL_LIMIT);
+                let fp16_c1 = rem.div_ceil(8);
+                let Some(base_elem) = ch.checked_mul(surf) else {
+                    return Vec::new();
+                };
+                let Some(in_base) = base_elem.checked_mul(2) else {
+                    return Vec::new();
+                };
+                let out_base = base_elem;
+                // RV1126B dual-surface FP16->I8 (RDMA_FEAT_FLY_FP16_COMB) pairs 2 FP16 surfaces
+                // (16 ch) per INT8 surface, and the 13-bit channel register caps each task at
+                // CHANNEL_LIMIT (8192) channels. When fp16_c1 >= 3 is odd (e.g. rem=24 -> 3
+                // surfaces), split into an even dual-surface prefix + a single-surface (<=8 ch) tail.
+                if fp16_c1 >= 3 && fp16_c1 % 2 == 1 {
+                    let even_c1 = fp16_c1 - 1;
+                    let oc0 = even_c1 * 8;
+                    let oc1 = rem - oc0;
+                    let Some(in_delta) = even_c1.checked_mul(surf).and_then(|v| v.checked_mul(16))
+                    else {
+                        return Vec::new();
+                    };
+                    let Some(out_delta) = (even_c1 / 2)
+                        .checked_mul(surf)
+                        .and_then(|v| v.checked_mul(16))
+                    else {
+                        return Vec::new();
+                    };
+                    let Some(in_tail) = in_base.checked_add(in_delta) else {
+                        return Vec::new();
+                    };
+                    let Some(out_tail) = out_base.checked_add(out_delta) else {
+                        return Vec::new();
+                    };
+                    tasks.push(SplitTask {
+                        num: tasks.len() as u32,
                         staged_rows: oc0,
-                        input_offset: 0,
-                        output_offset: 0,
+                        input_offset: in_base,
+                        output_offset: out_base,
                         ..Default::default()
-                    },
-                    SplitTask {
-                        num: 1,
+                    });
+                    tasks.push(SplitTask {
+                        num: tasks.len() as u32,
                         staged_rows: oc1,
-                        input_offset: even_c1 * surf * 16,
-                        output_offset: (even_c1 / 2) * surf * 16,
+                        input_offset: in_tail,
+                        output_offset: out_tail,
                         ..Default::default()
-                    },
-                ];
+                    });
+                } else {
+                    tasks.push(SplitTask {
+                        num: tasks.len() as u32,
+                        staged_rows: if oc > CHANNEL_LIMIT { rem } else { 0 },
+                        input_offset: in_base,
+                        output_offset: out_base,
+                        ..Default::default()
+                    });
+                }
+                ch += rem;
             }
-            return vec![SplitTask::default()];
+            return tasks;
         }
         _ if needs_channel_windows(io, kind) => {
             // All DMA windows advance by whole channel surfaces. Conversion
@@ -263,6 +317,33 @@ pub(crate) fn split_with_data_banks(
                     input_offset,
                     output_offset,
                     input_banks: (io.output_channels - ch).min(CHANNEL_LIMIT),
+                    ..Default::default()
+                });
+            }
+            return tasks;
+        }
+        ScheduledOpKind::Elementwise(ew)
+            if ew.broadcast == crate::ir::engine::EwBroadcast::PerChannelByPixel =>
+        {
+            // RV1126B ERDMA does not broadcast a single `[1, 1, H, W]` surface across multiple
+            // C1 groups in one task; split per C1 atom group so every task uses standard PerPixel
+            // ERDMA (`erdma_data_mode = 1`) reading the same replicated single-surface mask.
+            let is_fp16 = io.output_dtype == crate::ir::graph::DType::Fp16;
+            let atom_ch = if is_fp16 { 8u32 } else { 16u32 };
+            let elem_bytes = io.output_dtype.byte_width() as u32;
+            let Some(plane) = io.output_height.checked_mul(io.output_width) else {
+                return Vec::new();
+            };
+            let mut tasks = Vec::new();
+            for ch in (0..io.output_channels).step_by(atom_ch as usize) {
+                let Some(off) = ch.checked_mul(elem_bytes).and_then(|v| v.checked_mul(plane)) else {
+                    return Vec::new();
+                };
+                tasks.push(SplitTask {
+                    num: tasks.len() as u32,
+                    input_offset: off,
+                    output_offset: off,
+                    input_banks: (io.output_channels - ch).min(atom_ch),
                     ..Default::default()
                 });
             }
@@ -978,5 +1059,91 @@ mod tests {
             assert_eq!(iw + t.pad_left + t.pad_right - 5 + 1, ow);
             assert_eq!(t.input_height + t.pad_top + t.pad_bottom - 5 + 1, t.output_height);
         }
+    }
+
+    #[test]
+    fn resize_appends_dpu_unpool_state_flush_task_on_rv1126b() {
+        let io = TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_width: 4,
+            input_height: 2,
+            input_channels: 24,
+            output_width: 8,
+            output_height: 4,
+            output_channels: 24,
+            input_scale: 0.05,
+            input_zp: 0,
+            input_signed: true,
+            input_dtype: crate::ir::graph::DType::Int8,
+            input_layout: crate::ir::engine::SurfaceLayout::Nc1hwc2 { c2: 16 },
+            output_scale: 0.05,
+            output_zp: 0,
+            output_signed: true,
+            output_dtype: crate::ir::graph::DType::Int8,
+            output_layout: crate::ir::engine::SurfaceLayout::Nc1hwc2 { c2: 16 },
+        };
+        let tasks = split_tasks_f3(&io, &ScheduledOpKind::Resize, &TargetSpec::rv1126b());
+        // 2 planes (24ch / 16) + 1 trailing 1-atom flush task
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].input_banks, 0);
+        assert_eq!(tasks[1].input_banks, 0);
+        assert_eq!(tasks[2].num, 2);
+        assert_eq!(tasks[2].input_banks, 1);
+        assert_eq!(tasks[2].input_offset, 0);
+        assert_eq!(tasks[2].output_offset, 0);
+    }
+
+    #[test]
+    fn fp16_to_i8_splits_channels_exceeding_channel_limit() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let make_io = |oc: u32| TensorIoMeta {
+            input_index: 0,
+            output_index: 1,
+            input_height: 1,
+            input_width: 40,
+            input_channels: oc,
+            output_height: 1,
+            output_width: 40,
+            output_channels: oc,
+            input_dtype: DType::Fp16,
+            output_dtype: DType::Int8,
+            input_layout: SurfaceLayout::Nc1hwc2 { c2: 8 },
+            output_layout: SurfaceLayout::Nc1hwc2 { c2: 16 },
+            input_signed: true,
+            output_signed: true,
+            input_scale: 1.0,
+            input_zp: 0,
+            output_scale: 0.01,
+            output_zp: 0,
+        };
+        let kind = ScheduledOpKind::Fp16ToI8 { quantize: true };
+
+        // 18710 channels (PP-OCRv6_small_rec Softmax): splits into 8192 + 8192 + 2320 + 6.
+        let io = make_io(18_710);
+        let tasks = split_tasks_f3(&io, &kind, &target);
+        assert_eq!(tasks.len(), 4);
+        let counts: Vec<u32> = tasks.iter().map(|t| t.staged_rows).collect();
+        assert_eq!(counts, vec![8192, 8192, 2320, 6]);
+        let mut ch = 0u32;
+        for (i, t) in tasks.iter().enumerate() {
+            assert_eq!(t.num as usize, i);
+            assert!((1..=CHANNEL_LIMIT).contains(&t.staged_rows));
+            assert_eq!(t.input_offset, ch * 40 * 2);
+            assert_eq!(t.output_offset, ch * 40);
+            ch += t.staged_rows;
+        }
+        assert_eq!(ch, 18_710);
+
+        // Exact CHANNEL_LIMIT (8192) remains a single task with default staged_rows = 0.
+        let t_exact = split_tasks_f3(&make_io(8192), &kind, &target);
+        assert_eq!(t_exact.len(), 1);
+        assert_eq!(t_exact[0].staged_rows, 0);
+
+        // Odd FP16 surface count within CHANNEL_LIMIT (24 -> 16 + 8) still splits cleanly.
+        let t_odd = split_tasks_f3(&make_io(24), &kind, &target);
+        assert_eq!(t_odd.len(), 2);
+        assert_eq!(t_odd[0].staged_rows, 16);
+        assert_eq!(t_odd[1].staged_rows, 8);
     }
 }

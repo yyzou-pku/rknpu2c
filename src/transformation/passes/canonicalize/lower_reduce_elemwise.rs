@@ -5,7 +5,7 @@
 //! - `LowerDivPattern` (`Ops(&["Div"])`)
 //! - `ExpandChannelBroadcastPattern` (`Ops(&["Add", "Sub", "Mul", "Max"])`)
 
-use crate::ir::graph::{ActKind, GraphOp, NodeId, QuantParam, ValueRange};
+use crate::ir::graph::{ActKind, GraphOp, NodeId, QuantParam, TensorRole, ValueRange};
 use crate::target::TargetSpec;
 use crate::transformation::passes::pattern::{MatchScope, PatternRewriter, RewritePattern};
 use anyhow::Result;
@@ -282,6 +282,11 @@ impl RewritePattern for ExpandChannelBroadcastPattern {
         };
 
         let src_tid = n.inputs[bcast_idx];
+        if rewriter.graph.tensors[src_tid.0].role == TensorRole::Constant && sa[2..] == sb[2..] {
+            // Spatial-broadcast constant `[1, 1, H, W]` is supported natively by DPU
+            // `EwBroadcast::PerChannelByPixel` without materializing a Conv on a constant.
+            return Ok(false);
+        }
         let mut dst_sh = rewriter.graph.tensors[src_tid.0].shape.clone();
         dst_sh[1] = target_c;
         let in_scale = rewriter.graph.tensor_scale(src_tid);

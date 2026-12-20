@@ -200,7 +200,7 @@ impl SchedulePass for PackCoefsPass {
                             let n_groups = (op.io.output_channels as usize).div_ceil(8).max(1);
                             let total_bn_bytes = n_groups * 64;
                             bm.resize(bn_off + total_bn_bytes, 0);
-                            let sc_f16 = half::f16::from_f32((16384.0 / x_max) as f32)
+                            let sc_f16 = half::f16::from_f32(((16384.0 / x_max).min(65504.0)) as f32)
                                 .to_bits()
                                 .to_le_bytes();
                             for g in 0..n_groups {
@@ -339,33 +339,61 @@ impl SchedulePass for PackCoefsPass {
                             let hw = h * w;
                             let c1 = c.div_ceil(8);
                             let mut nc1 = vec![0u8; c1 * hw * 16];
-                            for ch in 0..c {
-                                let g = ch / 8;
-                                let lane = ch % 8;
-                                let dst_base = g * hw * 16;
+                            if c == 1 && ew.broadcast == crate::ir::engine::EwBroadcast::PerChannelByPixel {
                                 for p in 0..hw {
-                                    let idx = ch * hw + p;
                                     let f16_bytes = if b_t.dtype == crate::ir::graph::DType::Fp16 {
                                         let raw = b_raw.context("Constant FP16 Elementwise input_b missing const_data")?;
-                                        [raw[idx * 2], raw[idx * 2 + 1]]
-                                    } else if let Some(fp32) = b_f32.filter(|v| idx < v.len()) {
-                                        half::f16::from_f32(fp32[idx]).to_bits().to_le_bytes()
+                                        [raw[p * 2], raw[p * 2 + 1]]
+                                    } else if let Some(fp32) = b_f32.filter(|v| p < v.len()) {
+                                        half::f16::from_f32(fp32[p]).to_bits().to_le_bytes()
                                     } else if b_t.dtype == crate::ir::graph::DType::Fp32 {
                                         let raw = b_raw.context("Constant FP32 Elementwise input_b missing const_data")?;
                                         let v = f32::from_le_bytes([
-                                            raw[idx * 4],
-                                            raw[idx * 4 + 1],
-                                            raw[idx * 4 + 2],
-                                            raw[idx * 4 + 3],
+                                            raw[p * 4],
+                                            raw[p * 4 + 1],
+                                            raw[p * 4 + 2],
+                                            raw[p * 4 + 3],
                                         ]);
                                         half::f16::from_f32(v).to_bits().to_le_bytes()
                                     } else {
                                         let raw = b_raw.context("Constant INT8 Elementwise input_b missing const_data")?;
-                                        let v = ((raw[idx] as i8 as i32) - ew.b_zp) as f32 * ew.b_scale;
+                                        let v = ((raw[p] as i8 as i32) - ew.b_zp) as f32 * ew.b_scale;
                                         half::f16::from_f32(v).to_bits().to_le_bytes()
                                     };
-                                    let off = dst_base + p * 16 + lane * 2;
-                                    nc1[off..off + 2].copy_from_slice(&f16_bytes);
+                                    for lane in 0..8 {
+                                        let off = p * 16 + lane * 2;
+                                        nc1[off..off + 2].copy_from_slice(&f16_bytes);
+                                    }
+                                }
+                            } else {
+                                for ch in 0..c {
+                                    let g = ch / 8;
+                                    let lane = ch % 8;
+                                    let dst_base = g * hw * 16;
+                                    for p in 0..hw {
+                                        let idx = ch * hw + p;
+                                        let f16_bytes = if b_t.dtype == crate::ir::graph::DType::Fp16 {
+                                            let raw = b_raw.context("Constant FP16 Elementwise input_b missing const_data")?;
+                                            [raw[idx * 2], raw[idx * 2 + 1]]
+                                        } else if let Some(fp32) = b_f32.filter(|v| idx < v.len()) {
+                                            half::f16::from_f32(fp32[idx]).to_bits().to_le_bytes()
+                                        } else if b_t.dtype == crate::ir::graph::DType::Fp32 {
+                                            let raw = b_raw.context("Constant FP32 Elementwise input_b missing const_data")?;
+                                            let v = f32::from_le_bytes([
+                                                raw[idx * 4],
+                                                raw[idx * 4 + 1],
+                                                raw[idx * 4 + 2],
+                                                raw[idx * 4 + 3],
+                                            ]);
+                                            half::f16::from_f32(v).to_bits().to_le_bytes()
+                                        } else {
+                                            let raw = b_raw.context("Constant INT8 Elementwise input_b missing const_data")?;
+                                            let v = ((raw[idx] as i8 as i32) - ew.b_zp) as f32 * ew.b_scale;
+                                            half::f16::from_f32(v).to_bits().to_le_bytes()
+                                        };
+                                        let off = dst_base + p * 16 + lane * 2;
+                                        nc1[off..off + 2].copy_from_slice(&f16_bytes);
+                                    }
                                 }
                             }
                             op.packed.weights = Some(nc1);
@@ -415,13 +443,19 @@ impl SchedulePass for PackCoefsPass {
                         let hw = h * w;
                         let c1 = c.div_ceil(16);
                         let mut nc1 = vec![0u8; c1 * hw * 16];
-                        for ch in 0..c {
-                            let g = ch / 16;
-                            let lane = ch % 16;
-                            let src_base = ch * hw;
-                            let dst_base = g * hw * 16;
+                        if c == 1 && ew.broadcast == crate::ir::engine::EwBroadcast::PerChannelByPixel {
                             for p in 0..hw {
-                                nc1[dst_base + p * 16 + lane] = b_raw[src_base + p];
+                                nc1[p * 16..p * 16 + 16].fill(b_raw[p]);
+                            }
+                        } else {
+                            for ch in 0..c {
+                                let g = ch / 16;
+                                let lane = ch % 16;
+                                let src_base = ch * hw;
+                                let dst_base = g * hw * 16;
+                                for p in 0..hw {
+                                    nc1[dst_base + p * 16 + lane] = b_raw[src_base + p];
+                                }
                             }
                         }
                         op.packed.weights = Some(nc1);

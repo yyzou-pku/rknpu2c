@@ -1367,11 +1367,33 @@ fn optimize_quant_params_with_meta(
         let Some(&(rmin, rmax)) = ranges.get(out.as_str()) else {
             continue;
         };
+        let in_abs = node
+            .input
+            .first()
+            .and_then(|inp| ranges.get(inp.as_str()))
+            .map(|&(lo, hi)| lo.abs().max(hi.abs()))
+            .unwrap_or(0.0);
+        // When a bounded activation produces all-zero calibration outputs (e.g. strictly negative
+        // inputs into `Relu`), avoid collapsing its range to `[0, 1e-5]` (`out_scale = 1e-7`),
+        // which can push `in_scale * w_scale / out_scale` above CNA's 15-bit `out_cvt_scale`.
+        // Inheriting the input magnitude keeps `0.0` exact at `q = out_zp` with a well-conditioned scale.
+        let zero_floor = if in_abs > 1e-5 { in_abs } else { 1.0 };
         let tightened = match node.op_type() {
-            "Relu" => (rmin.max(0.0), rmax.max(1e-5)),
-            "HardSwish" => (rmin.max(-0.375), rmax.max(1e-5)),
-            "HardSigmoid" | "Softmax" | "Sigmoid" => (rmin.max(0.0), rmax.min(1.0).max(1e-5)),
+            "Relu" => (rmin.max(0.0), if rmax <= 1e-5 { zero_floor } else { rmax }),
+            "HardSwish" => (
+                rmin.max(-0.375),
+                if rmax <= 1e-5 && rmin >= -1e-5 {
+                    zero_floor
+                } else {
+                    rmax.max(1e-5)
+                },
+            ),
+            "HardSigmoid" | "Softmax" | "Sigmoid" => (
+                rmin.max(0.0),
+                if rmax <= 1e-5 { 1.0 } else { rmax.min(1.0) },
+            ),
             "Tanh" => (rmin.max(-1.0), rmax.min(1.0)),
+            _ if rmin.abs() <= 1e-5 && rmax.abs() <= 1e-5 => (0.0, zero_floor),
             _ => continue,
         };
         ranges.insert(out.clone(), tightened);
@@ -4009,5 +4031,31 @@ mod tests {
         assert!((png_bgr[0][0] - ((240.0 - 127.5) / 127.5)).abs() < 1e-4);
         assert!((png_bgr[0][4] - ((127.0 - 127.5) / 127.5)).abs() < 1e-4);
         assert!((png_bgr[0][8] - ((10.0 - 127.5) / 127.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn quant_optimizer_prevents_zero_range_relu_scale_collapse() {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("x".into(), &[1, 16, 4, 4], 1));
+        g.output.push(make_value_info("y".into(), &[1, 16, 4, 4], 1));
+        g.node.push(proto::NodeProto {
+            op_type: Some("Relu".into()),
+            name: Some("relu0".into()),
+            input: vec!["x".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+        let init_map = HashMap::new();
+        let ranges = HashMap::from([
+            ("x".into(), (-5.0f32, -1.0f32)),
+            ("y".into(), (0.0f32, 0.0f32)),
+        ]);
+        let qparams = optimize_quant_params(&g, &init_map, &ranges);
+        let (y_scale, y_zp) = qparams["y"];
+        assert!(
+            y_scale > 1e-3,
+            "zero-range Relu scale collapsed to {y_scale}; expected well-conditioned scale"
+        );
+        assert_eq!(y_zp, -128, "Relu output zero point should represent exact 0.0 at -128");
     }
 }

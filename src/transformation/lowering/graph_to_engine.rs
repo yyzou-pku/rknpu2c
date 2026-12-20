@@ -5,13 +5,36 @@ use crate::ir::engine::{
     CnaCoreDesc, DpuOp, EngineGraph, EngineNode, EngineNodeId, EwBroadcast, EwOpKind, LutSpec,
     MemoryDomain, PpuDesc, SurfaceId, SurfaceLayout, SurfaceTensor, TilePlan, WeightLayout,
 };
-use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole};
+use crate::ir::graph::{ActKind, DType, Graph, GraphOp, QuantParam, TensorId, TensorRole, ValueRange};
 use crate::target::TargetSpec;
 use crate::transformation::analysis::dpu::{infer_broadcast, paired_read};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 
 pub use crate::transformation::analysis::layout::factor_spatial_len;
+
+/// For native FP16 Conv/Deconv + LUT, `PackCoefsPass` encodes `s_in = 16384 / x_max` as an
+/// IEEE-754 `f16` BN multiplier (`max = 65504.0`). Ensure `x_range` has `abs_max >= 0.26`
+/// (`16384 / 0.26 = 63015.4 < 65504.0`) so `s_in` never overflows `f16` to `+Inf`.
+fn clamp_fp16_lut_x_range(x_range: Option<ValueRange>, is_fp16: bool) -> Option<ValueRange> {
+    const MIN_FP16_LUT_XMAX: f32 = 0.26;
+    if !is_fp16 {
+        return x_range;
+    }
+    x_range.map(|r| {
+        if r.abs_max() < MIN_FP16_LUT_XMAX {
+            let lo = if r.min < 0.0 {
+                r.min.min(-MIN_FP16_LUT_XMAX)
+            } else {
+                r.min
+            };
+            let hi = r.max.max(MIN_FP16_LUT_XMAX);
+            ValueRange::new(lo, hi)
+        } else {
+            r
+        }
+    })
+}
 
 fn nchw_to_nhwc_u32(shape: &[usize]) -> [u32; 4] {
     match shape.len() {
@@ -185,10 +208,15 @@ pub fn lower_graph_to_engine(
                 } else {
                     *act
                 };
-                let x_range = graph.tensors[y_tid.0]
-                    .qmeta
-                    .pre_act_range
-                    .or_else(|| graph.tensors[n.inputs[0].0].effective_range());
+                let is_fp16_conv = graph.tensors[n.inputs[0].0].dtype == DType::Fp16
+                    && graph.tensors[y_tid.0].dtype == DType::Fp16;
+                let x_range = clamp_fp16_lut_x_range(
+                    graph.tensors[y_tid.0]
+                        .qmeta
+                        .pre_act_range
+                        .or_else(|| graph.tensors[n.inputs[0].0].effective_range()),
+                    is_fp16_conv,
+                );
                 let y_range = graph.tensors[y_tid.0].effective_range();
                 let conv_lut_id = LutSpec::from_act_with_ranges(final_act, x_range, y_range).map(|spec| {
                     let lid = eg.intern_lut(spec);
@@ -690,10 +718,15 @@ pub fn lower_graph_to_engine(
                 let w_sid = tid_to_sid[&n.inputs[1]];
                 let b_sid = tid_to_sid[&n.inputs[2]];
                 let y_sid = tid_to_sid[&n.outputs[0]];
-                let x_range = graph.tensors[n.outputs[0].0]
-                    .qmeta
-                    .pre_act_range
-                    .or_else(|| graph.tensors[n.inputs[0].0].effective_range());
+                let is_fp16_deconv = graph.tensors[n.inputs[0].0].dtype == DType::Fp16
+                    && graph.tensors[n.outputs[0].0].dtype == DType::Fp16;
+                let x_range = clamp_fp16_lut_x_range(
+                    graph.tensors[n.outputs[0].0]
+                        .qmeta
+                        .pre_act_range
+                        .or_else(|| graph.tensors[n.inputs[0].0].effective_range()),
+                    is_fp16_deconv,
+                );
                 let y_range = graph.tensors[n.outputs[0].0].effective_range();
                 let deconv_lut_id = LutSpec::from_act_with_ranges(*act, x_range, y_range).map(|spec| {
                     let lid = eg.intern_lut(spec);
@@ -1034,5 +1067,25 @@ mod tests {
             "trailing INT8 DWConv must not promote output to Fp16 under fp16_io (hangs RV1126B DPU)"
         );
         Ok(())
+    }
+
+    #[test]
+    fn fp16_lut_clamps_small_x_range_to_avoid_bn_f16_inf() {
+        let clamped = clamp_fp16_lut_x_range(Some(ValueRange::new(0.0, 0.048)), true).unwrap();
+        assert!(clamped.abs_max() >= 0.26);
+        let spec = LutSpec::from_act_with_ranges(
+            ActKind::rsqrt(1e-5),
+            Some(clamped),
+            Some(ValueRange::new(0.0, 100.0)),
+        )
+        .unwrap();
+        let bn_scale = (16384.0 / spec.x_max()) as f32;
+        assert!(
+            half::f16::from_f32(bn_scale).is_finite(),
+            "FP16 LUT BN scale {bn_scale} must fit in finite f16"
+        );
+        // INT8 Conv+LUT must remain untouched.
+        let i8_r = clamp_fp16_lut_x_range(Some(ValueRange::new(0.0, 0.048)), false).unwrap();
+        assert!((i8_r.max - 0.048).abs() < 1e-6);
     }
 }

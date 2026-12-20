@@ -81,6 +81,29 @@ impl GraphPass for VerifyLowerableGraphPass {
                     node.name,
                     w[0]
                 );
+            } else if let GraphOp::ResizeNearest { scale_h, scale_w } = node.op {
+                ensure!(
+                    scale_h == scale_w && matches!(scale_h, 2 | 4 | 8),
+                    "{}: unsupported ResizeNearest scale [{scale_h}, {scale_w}] (expected uniform 2, 4, or 8)",
+                    node.name
+                );
+                let xsh = &graph.tensor(node.inputs[0]).shape;
+                let ysh = &graph.tensor(node.outputs[0]).shape;
+                ensure!(
+                    xsh.len() == 4
+                        && ysh.len() == 4
+                        && xsh[0] == ysh[0]
+                        && xsh[1] == ysh[1]
+                        && xsh[2] * scale_h as usize == ysh[2]
+                        && xsh[3] * scale_w as usize == ysh[3],
+                    "{}: mismatched ResizeNearest shapes {xsh:?} -> {ysh:?} for scale [{scale_h}, {scale_w}]",
+                    node.name
+                );
+            } else if let GraphOp::ResizeBilinear { scale_h, scale_w, coord_mode } = node.op {
+                anyhow::bail!(
+                    "{}: unlowered ResizeBilinear (scale=[{scale_h}, {scale_w}], coord_mode={coord_mode:?})",
+                    node.name
+                );
             }
         }
         Ok(false)
@@ -118,6 +141,38 @@ mod tests {
 
         let mut g_grp = make_conv_graph(48, 12, 4, [1, 1]);
         assert!(VerifyLowerableGraphPass.run(&mut g_grp, &target).is_err());
+    }
+
+    #[test]
+    fn verify_lowerable_graph_rejects_unlowered_bilinear_and_invalid_nearest_resize() {
+        use crate::ir::graph::ResizeCoordMode;
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+
+        let make_rsz = |in_sh: Vec<usize>, out_sh: Vec<usize>, op: GraphOp| -> Graph {
+            let mut g = Graph::default();
+            let x = g.add_tensor("x".into(), in_sh, DType::Int8, QuantParam::None, TensorRole::Input, None);
+            let y = g.add_tensor("y".into(), out_sh, DType::Int8, QuantParam::None, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node("rsz".into(), op, vec![x], vec![y]);
+            g
+        };
+
+        let mut g_ok = make_rsz(vec![1, 8, 4, 4], vec![1, 8, 8, 8], GraphOp::ResizeNearest { scale_h: 2, scale_w: 2 });
+        assert!(VerifyLowerableGraphPass.run(&mut g_ok, &target).is_ok());
+
+        let mut g_bad_scale = make_rsz(vec![1, 8, 4, 4], vec![1, 8, 12, 12], GraphOp::ResizeNearest { scale_h: 3, scale_w: 3 });
+        assert!(VerifyLowerableGraphPass.run(&mut g_bad_scale, &target).is_err());
+
+        let mut g_aniso = make_rsz(vec![1, 8, 4, 4], vec![1, 8, 8, 16], GraphOp::ResizeNearest { scale_h: 2, scale_w: 4 });
+        assert!(VerifyLowerableGraphPass.run(&mut g_aniso, &target).is_err());
+
+        let mut g_unlowered_bilin = make_rsz(
+            vec![1, 8, 4, 4],
+            vec![1, 8, 8, 8],
+            GraphOp::ResizeBilinear { scale_h: 2, scale_w: 2, coord_mode: ResizeCoordMode::HalfPixel },
+        );
+        assert!(VerifyLowerableGraphPass.run(&mut g_unlowered_bilin, &target).is_err());
     }
 }
 

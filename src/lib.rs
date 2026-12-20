@@ -644,4 +644,274 @@ mod tests {
         let manifest = format!("{{\n  \"cases\": [\n{}\n  ]\n}}\n", manifest_entries.join(",\n"));
         std::fs::write(suite_dir.join("manifest.json"), manifest).unwrap();
     }
+
+    #[test]
+    fn compile_e2e_open_lowering_regressions() {
+        use crate::ir::graph::{ActKind, GraphOp};
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let tmp = std::env::temp_dir().join("rknpu2c_test_open_lowering");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. 3-ch input feeding both Conv(3x3 s=1) and Concat(Conv(x), x)
+        {
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+            let x = g.add_tensor("x".into(), vec![1, 3, 16, 16], DType::Int8, q.clone(), TensorRole::Input, None);
+            let w = g.add_weight_i8("w", vec![16, 3, 3, 3], vec![0.02; 16], vec![10u8; 16 * 3 * 9]);
+            let b = g.add_zero_bias("b", 0.05, &vec![0.02; 16]);
+            let c_out = g.add_tensor("c_out".into(), vec![1, 16, 16, 16], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let y = g.add_tensor("y".into(), vec![1, 19, 16, 16], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "conv".into(),
+                GraphOp::Conv { stride: [1, 1], pads: [1, 1, 1, 1], dilation: [1, 1], group: 1, act: ActKind::None },
+                vec![x, w, b],
+                vec![c_out],
+            );
+            g.add_node("concat".into(), GraphOp::Concat { axis: 1 }, vec![c_out, x], vec![y]);
+            compile_graph_to_rknn(&mut g, &target, &tmp.join("concat_rgb.rknn"), false, false)
+                .expect("Concat(Conv(x), x) on 3-ch input should compile cleanly");
+        }
+
+        // 2. Zero-range Relu with collapsed out_scale = 1e-7 (triggers conv_scale > 32767)
+        {
+            let mut g = Graph::default();
+            let q_in = QuantParam::PerTensor { scale: 0.5, zp: 0 };
+            let q_out = QuantParam::PerTensor { scale: 1e-7, zp: -128 };
+            let x = g.add_tensor("x".into(), vec![1, 16, 4, 4], DType::Int8, q_in, TensorRole::Input, None);
+            let w = g.add_weight_i8("w", vec![16, 16, 1, 1], vec![0.02; 16], vec![10u8; 16 * 16]);
+            let b = g.add_zero_bias("b", 0.5, &vec![0.02; 16]);
+            let y = g.add_tensor("y".into(), vec![1, 16, 4, 4], DType::Int8, q_out, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "conv_relu".into(),
+                GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], dilation: [1, 1], group: 1, act: ActKind::Relu },
+                vec![x, w, b],
+                vec![y],
+            );
+            compile_graph_to_rknn(&mut g, &target, &tmp.join("zero_relu.rknn"), false, false)
+                .expect("Collapsed zero-range Relu should compile cleanly");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore]
+    fn emit_open_lowering_silicon_suite() {
+        use crate::ir::graph::{ActKind, GraphOp};
+        let suite_dir = PathBuf::from(
+            std::env::var("OPEN_LOWERING_SUITE_DIR")
+                .unwrap_or_else(|_| "/tmp/open_lowering_suite".into()),
+        );
+        std::fs::create_dir_all(&suite_dir).unwrap();
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let write_f32 = |p: PathBuf, data: &[f32]| {
+            let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(p, bytes).unwrap();
+        };
+        let mut manifest_entries = Vec::new();
+
+        // 1. Prime-dim GlobalAveragePool cases: 47x51, 37x41, 43x1
+        for &(name, c, h, w, in_zp) in &[
+            ("gap_47x51_c16", 16usize, 47usize, 51usize, 0i32),
+            ("gap_37x41_c16", 16, 37, 41, -15),
+            ("gap_43x1_c16", 16, 43, 1, 10),
+        ] {
+            let in_scale = 0.04f32;
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: in_scale, zp: in_zp };
+            let x = g.add_tensor("x".into(), vec![1, c, h, w], DType::Int8, q.clone(), TensorRole::Input, None);
+            let y = g.add_tensor("y".into(), vec![1, c, 1, 1], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node("gap".into(), GraphOp::GlobalAvgPool, vec![x], vec![y]);
+            compile_graph_to_rknn(&mut g, &target, &suite_dir.join(format!("{name}.rknn")), false, false).unwrap();
+
+            let mut in_f32 = vec![0.0f32; c * h * w];
+            let mut out_f32 = vec![0.0f32; c];
+            for ch in 0..c {
+                let mut sum = 0.0f64;
+                for yi in 0..h {
+                    for xi in 0..w {
+                        // Vary per-channel mean + spatial pattern so cosine is meaningful
+                        let qv = (((ch * 13 + yi * 7 + xi * 5) % 100) as i32 - 50 + (ch as i32 - 8) * 4)
+                            .clamp(-120, 120);
+                        let v = (qv - in_zp) as f32 * in_scale;
+                        in_f32[(ch * h + yi) * w + xi] = v;
+                        sum += v as f64;
+                    }
+                }
+                out_f32[ch] = (sum / ((h * w) as f64)) as f32;
+            }
+            write_f32(suite_dir.join(format!("{name}.in.f32")), &in_f32);
+            write_f32(suite_dir.join(format!("{name}.qdq.f32")), &out_f32);
+            write_f32(suite_dir.join(format!("{name}.fp32.f32")), &out_f32);
+            manifest_entries.push(format!(
+                r#"    {{
+      "name": "{name}",
+      "category": "prime_gap",
+      "rknn": "{name}.rknn",
+      "input": "{name}.in.f32",
+      "fp32_golden": "{name}.fp32.f32",
+      "qdq_golden": "{name}.qdq.f32",
+      "in_shape": [1, {c}, {h}, {w}],
+      "out_shape": [1, {c}, 1, 1],
+      "fp16_io": false,
+      "min_cos_qdq": 0.995,
+      "min_cos_fp32": 0.995
+    }}"#
+            ));
+        }
+
+        // 2. 3-channel input Concat(Conv(x), x)
+        {
+            let name = "concat_conv_rgb_3ch";
+            let (ic, oc, h, w) = (3usize, 16usize, 16usize, 16usize);
+            let in_scale = 0.04f32;
+            let wt_scale = 0.02f32;
+            let out_scale = 0.04f32;
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: in_scale, zp: 0 };
+            let mut wt_bytes = vec![0u8; oc * ic * 9];
+            for o in 0..oc {
+                for i in 0..ic {
+                    for k in 0..9 {
+                        let v = (((o * 11 + i * 7 + k * 5) % 41) as i8) - 20;
+                        wt_bytes[(o * ic + i) * 9 + k] = v as u8;
+                    }
+                }
+            }
+            let x = g.add_tensor("x".into(), vec![1, ic, h, w], DType::Int8, q.clone(), TensorRole::Input, None);
+            let w_tid = g.add_weight_i8("w", vec![oc, ic, 3, 3], vec![wt_scale; oc], wt_bytes.clone());
+            let b_tid = g.add_zero_bias("b", in_scale, &vec![wt_scale; oc]);
+            let c_out = g.add_tensor("c_out".into(), vec![1, oc, h, w], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let y = g.add_tensor("y".into(), vec![1, oc + ic, h, w], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "conv".into(),
+                GraphOp::Conv { stride: [1, 1], pads: [1, 1, 1, 1], dilation: [1, 1], group: 1, act: ActKind::None },
+                vec![x, w_tid, b_tid],
+                vec![c_out],
+            );
+            g.add_node("concat".into(), GraphOp::Concat { axis: 1 }, vec![c_out, x], vec![y]);
+            compile_graph_to_rknn(&mut g, &target, &suite_dir.join(format!("{name}.rknn")), false, false).unwrap();
+
+            let mut in_q = vec![0i32; ic * h * w];
+            let mut in_f32 = vec![0.0f32; ic * h * w];
+            for i in 0..ic {
+                for yi in 0..h {
+                    for xi in 0..w {
+                        let qv = (((i * 29 + yi * 11 + xi * 7) % 81) as i32) - 40;
+                        let idx = (i * h + yi) * w + xi;
+                        in_q[idx] = qv;
+                        in_f32[idx] = qv as f32 * in_scale;
+                    }
+                }
+            }
+            let mut out_f32 = vec![0.0f32; (oc + ic) * h * w];
+            for o in 0..oc {
+                for yi in 0..h {
+                    for xi in 0..w {
+                        let mut acc = 0i64;
+                        for i in 0..ic {
+                            for ky in 0..3isize {
+                                for kx in 0..3isize {
+                                    let sy = yi as isize + ky - 1;
+                                    let sx = xi as isize + kx - 1;
+                                    if sy >= 0 && sy < h as isize && sx >= 0 && sx < w as isize {
+                                        let xq = in_q[(i * h + sy as usize) * w + sx as usize];
+                                        let wq = (wt_bytes[(o * ic + i) * 9 + (ky as usize) * 3 + kx as usize] as i8) as i32;
+                                        acc += (xq as i64) * (wq as i64);
+                                    }
+                                }
+                            }
+                        }
+                        let v = (acc as f64 * in_scale as f64 * wt_scale as f64) as f32;
+                        let qv = (v / out_scale).round().clamp(-128.0, 127.0);
+                        out_f32[(o * h + yi) * w + xi] = qv * out_scale;
+                    }
+                }
+            }
+            for i in 0..ic {
+                for yi in 0..h {
+                    for xi in 0..w {
+                        out_f32[((oc + i) * h + yi) * w + xi] = in_f32[(i * h + yi) * w + xi];
+                    }
+                }
+            }
+            write_f32(suite_dir.join(format!("{name}.in.f32")), &in_f32);
+            write_f32(suite_dir.join(format!("{name}.qdq.f32")), &out_f32);
+            write_f32(suite_dir.join(format!("{name}.fp32.f32")), &out_f32);
+            manifest_entries.push(format!(
+                r#"    {{
+      "name": "{name}",
+      "category": "concat_3ch_rgb",
+      "rknn": "{name}.rknn",
+      "input": "{name}.in.f32",
+      "fp32_golden": "{name}.fp32.f32",
+      "qdq_golden": "{name}.qdq.f32",
+      "in_shape": [1, {ic}, {h}, {w}],
+      "out_shape": [1, {}, {h}, {w}],
+      "fp16_io": false,
+      "min_cos_qdq": 0.995,
+      "min_cos_fp32": 0.995
+    }}"#,
+                oc + ic
+            ));
+        }
+
+        // 3. Zero-range Relu (strictly negative Conv output into Relu, both collapsed 1e-7 scale and PTQ-quantized)
+        {
+            let name = "zero_range_relu_collapsed_scale";
+            let (ic, oc, h, w) = (16usize, 16usize, 4usize, 4usize);
+            let in_scale = 0.5f32;
+            let wt_scale = 0.02f32;
+            let out_scale = 1e-7f32;
+            let mut g = Graph::default();
+            let q_in = QuantParam::PerTensor { scale: in_scale, zp: 0 };
+            let q_out = QuantParam::PerTensor { scale: out_scale, zp: -128 };
+            let x = g.add_tensor("x".into(), vec![1, ic, h, w], DType::Int8, q_in, TensorRole::Input, None);
+            // Positive weights + strictly negative input => strictly negative pre-Relu => exact 0.0 output
+            let w_tid = g.add_weight_i8("w", vec![oc, ic, 1, 1], vec![wt_scale; oc], vec![10u8; oc * ic]);
+            let b_tid = g.add_zero_bias("b", in_scale, &vec![wt_scale; oc]);
+            let y = g.add_tensor("y".into(), vec![1, oc, h, w], DType::Int8, q_out, TensorRole::Output, None);
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "conv_relu".into(),
+                GraphOp::Conv { stride: [1, 1], pads: [0, 0, 0, 0], dilation: [1, 1], group: 1, act: ActKind::Relu },
+                vec![x, w_tid, b_tid],
+                vec![y],
+            );
+            compile_graph_to_rknn(&mut g, &target, &suite_dir.join(format!("{name}.rknn")), false, false).unwrap();
+
+            let in_f32: Vec<f32> = (0..ic * h * w).map(|i| -((i % 20 + 5) as f32) * in_scale).collect();
+            let out_f32 = vec![0.0f32; oc * h * w];
+            write_f32(suite_dir.join(format!("{name}.in.f32")), &in_f32);
+            write_f32(suite_dir.join(format!("{name}.qdq.f32")), &out_f32);
+            write_f32(suite_dir.join(format!("{name}.fp32.f32")), &out_f32);
+            manifest_entries.push(format!(
+                r#"    {{
+      "name": "{name}",
+      "category": "zero_range_relu",
+      "rknn": "{name}.rknn",
+      "input": "{name}.in.f32",
+      "fp32_golden": "{name}.fp32.f32",
+      "qdq_golden": "{name}.qdq.f32",
+      "in_shape": [1, {ic}, {h}, {w}],
+      "out_shape": [1, {oc}, {h}, {w}],
+      "fp16_io": false,
+      "min_cos_qdq": 0.995,
+      "min_cos_fp32": 0.995
+    }}"#
+            ));
+        }
+
+        let manifest = format!("{{\n  \"cases\": [\n{}\n  ]\n}}\n", manifest_entries.join(",\n"));
+        std::fs::write(suite_dir.join("manifest.json"), manifest).unwrap();
+    }
 }

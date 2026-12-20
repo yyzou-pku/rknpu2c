@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! RV1126B (RKNPU F3) 64-bit RegCmd hardware command stream emitter.
 
-use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
+use crate::backend::coefs::{align_up, coef_table_bytes, fp16_wt_ic_aligned, scale_table_bytes};
 use crate::backend::compress::DcompMeta;
 use crate::transformation::passes::sync::Wait;
 use crate::backend::task_split::SplitTask;
@@ -19,9 +19,15 @@ use rknpu_pac::f3::{self as pac, RegCmdBuf};
 
 /// Quantize a positive f32 scale into `(cvt_scale, shift)` such that
 /// `scale ≈ cvt_scale / 2^(shift - 1)` with `cvt_scale ∈ [16384, 32767]` and `shift >= 1`.
+/// For `conv_scale >= 32767.0` (where `shift < 1`), saturating at `(32767, 1)` (`out_cvt_shift = 0`)
+/// is bit-exact for INT8 outputs: `acc == 0` maps to exact `out_zp`, while every `|acc| >= 1`
+/// saturates past `[-128, 127]` identically to any larger multiplier.
 #[inline]
 fn quantize_conv_scale(conv_scale: f32) -> anyhow::Result<(u32, u32)> {
     anyhow::ensure!(conv_scale.is_normal() && conv_scale > 0.0, "invalid CNA scale {conv_scale}");
+    if conv_scale >= 32767.0 {
+        return Ok((0x7fff, 1));
+    }
     let scale_bits = conv_scale.to_bits();
     let exp = (scale_bits >> 23) & 0xff;
     let mut shift = 142 - exp as i32;
@@ -32,7 +38,9 @@ fn quantize_conv_scale(conv_scale: f32) -> anyhow::Result<(u32, u32)> {
         cvt_scale = 1 << 14;
         shift -= 1;
     }
-    anyhow::ensure!(shift >= 1, "CNA scale {conv_scale} needs invalid shift {shift}");
+    if shift < 1 {
+        return Ok((0x7fff, 1));
+    }
     Ok((cvt_scale, shift as u32))
 }
 
@@ -474,7 +482,12 @@ fn emit_i8_to_fp16(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, reg
 
 fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
-    let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
+    let (ow, oh) = (io.output_width, io.output_height);
+    let oc = if ew.broadcast == EwBroadcast::PerChannelByPixel && task.input_banks > 0 {
+        task.input_banks
+    } else {
+        io.output_channels
+    };
     let surf_stride = oh * ow;
     let ew_cfg = match ew.op {
         crate::ir::engine::EwOpKind::Mul => 0x010f_4194,
@@ -483,14 +496,14 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
         _ => 0x0002_c0c0,                                // FP16 EW Add
     };
     let (erdma_mode, erdma_stride) = match ew.broadcast {
-        EwBroadcast::PerPixel => (1u32, surf_stride),
+        EwBroadcast::PerPixel | EwBroadcast::PerChannelByPixel => (1u32, surf_stride),
         EwBroadcast::PerChannel => (0u32, 1),
-        EwBroadcast::PerChannelByPixel => (2u32, surf_stride),
     };
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * 2 * surf_stride;
     let b_addr = match ew.broadcast {
         EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset * 2,
-        _ => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * 2 * surf_stride,
+        EwBroadcast::PerChannelByPixel => addrs.input_b_addr + ew.b_ch_offset * 2 * surf_stride,
+        EwBroadcast::PerPixel => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * 2 * surf_stride,
     };
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -568,7 +581,12 @@ fn emit_ew_fp16(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmd
 
 fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
-    let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
+    let (ow, oh) = (io.output_width, io.output_height);
+    let oc = if ew.broadcast == EwBroadcast::PerChannelByPixel && task.input_banks > 0 {
+        task.input_banks
+    } else {
+        io.output_channels
+    };
     let surf_stride = oh * ow;
 
     let (ew_mul, ew_shift, common_scale) = if io.input_scale > ew.b_scale {
@@ -581,14 +599,14 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     let out_ratio = common_scale / ((io.output_scale as f64) * 16384.0);
     let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31)?;
     let (erdma_mode, erdma_stride) = match ew.broadcast {
-        EwBroadcast::PerPixel => (1u32, surf_stride),
+        EwBroadcast::PerPixel | EwBroadcast::PerChannelByPixel => (1u32, surf_stride),
         EwBroadcast::PerChannel => (0u32, 1),
-        EwBroadcast::PerChannelByPixel => (2u32, surf_stride),
     };
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
     let b_addr = match ew.broadcast {
         EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset,
-        _ => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride,
+        EwBroadcast::PerChannelByPixel => addrs.input_b_addr + ew.b_ch_offset * surf_stride,
+        EwBroadcast::PerPixel => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride,
     };
 
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -679,7 +697,12 @@ fn emit_add(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
 fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     // Channel-wise broadcast Mul: A[1, C, H, W] * B[1, C, 1, 1] -> Y[1, C, H, W]
-    let (ow, oh, oc) = (io.output_width, io.output_height, io.output_channels);
+    let (ow, oh) = (io.output_width, io.output_height);
+    let oc = if ew.broadcast == EwBroadcast::PerChannelByPixel && task.input_banks > 0 {
+        task.input_banks
+    } else {
+        io.output_channels
+    };
     let surf_stride = oh * ow;
     let out_ratio = ((io.input_scale as f64) * (ew.b_scale as f64)) / (io.output_scale as f64);
     let (out_mul, out_shift) = quantize_ratio_f64(out_ratio, 31)?;
@@ -736,7 +759,8 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     let a_addr = addrs.input_addr + task.input_offset + ew.a_ch_offset * surf_stride;
     let b_addr = match ew.broadcast {
         EwBroadcast::PerChannel => addrs.input_b_addr + ew.b_ch_offset,
-        _ => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride,
+        EwBroadcast::PerChannelByPixel => addrs.input_b_addr + ew.b_ch_offset * surf_stride,
+        EwBroadcast::PerPixel => addrs.input_b_addr + task.input_offset + ew.b_ch_offset * surf_stride,
     };
     cmd.dpu_rdma().src_base_addr_raw(a_addr);
     cmd.dpu_rdma().brdma_cfg(|w| w.brdma_data_use(0b1101));
@@ -746,9 +770,8 @@ fn emit_mul(io: &TensorIoMeta, ew: &EwDesc, task: &SplitTask, addrs: &RegCmdAddr
     cmd.dpu_rdma().bn_base_addr_raw(0);
     cmd.dpu_rdma().bn_coeff_addr_raw(0);
     let (erdma_mode, erdma_stride) = match ew.broadcast {
-        EwBroadcast::PerPixel => (1u32, surf_stride),
+        EwBroadcast::PerPixel | EwBroadcast::PerChannelByPixel => (1u32, surf_stride),
         EwBroadcast::PerChannel => (0u32, 1),
-        EwBroadcast::PerChannelByPixel => (2u32, surf_stride),
     };
     cmd.dpu_rdma().erdma_cfg(|w| {
         w.erdma_disable(false)
@@ -1402,6 +1425,92 @@ fn emit_atom_transpose(
 
 fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
+    if task.input_banks == 1 {
+        // Idempotent 1-atom (1x1x16) non-unpooling DPU passthrough copy of pixel (0,0) from
+        // input surface 0 to output surface 0, clearing RV1126B DPU unpooling/BS_OW state.
+        let is_fp16 = io.input_dtype == crate::ir::graph::DType::Fp16;
+        let c_m1 = if is_fp16 { 7u32 } else { 15u32 };
+        cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
+        cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
+        cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
+        cmd.dpu().data_format(|w| {
+            if is_fp16 {
+                w.bits31_29(pac::dpu::data_format::DpuPrecision::Fp16)
+                    .bits2_0(pac::dpu::data_format::DpuPrecision::Fp16)
+            } else {
+                w
+            }
+        });
+        cmd.dpu().offset_pend_raw(0);
+        cmd.dpu().dst_base_addr_raw(addrs.output_addr);
+        cmd.dpu().dst_surf_stride_raw(1);
+        cmd.dpu().data_cube_width(|w| w.bits12_0(0));
+        cmd.dpu().data_cube_height_f3(|w| w.bits12_0(0));
+        cmd.dpu().data_cube_notch_addr_raw(0);
+        cmd.dpu().data_cube_channel(|w| w.channel(c_m1));
+        cmd.dpu().wdma_size_0(|w| w.size_c_wdma(c_m1).wdma_burst_len(15));
+        cmd.dpu().wdma_size_1_f3(|w| w.bits28_16(0).bits12_0(0));
+        cmd.dpu().bs_cfg(|w| w);
+        cmd.dpu().bs_alu_cfg_raw(0);
+        cmd.dpu().bs_mul_cfg(|w| w.bs_mul_bypass_ext(true));
+        cmd.dpu().bs_clip_min_raw(i32::MIN as u32);
+        cmd.dpu().bs_clip_max_raw(i32::MAX as u32);
+        cmd.dpu().bs_ow_cfg(|w| w.bs_ow_bypass(true));
+        cmd.dpu().bn_clip_min_raw(i32::MIN as u32);
+        cmd.dpu().bn_clip_max_raw(i32::MAX as u32);
+        cmd.dpu().bn_cfg(|w| w);
+        cmd.dpu().bn_clip2_min_raw(i32::MIN as u32);
+        cmd.dpu().bn_clip2_max_raw(i32::MAX as u32);
+        cmd.dpu().ew_alu_clip_min_raw(i32::MIN as u32);
+        cmd.dpu().ew_alu_clip_max_raw(i32::MAX as u32);
+        cmd.dpu().ew_cfg(|w| w);
+        cmd.dpu().ew_cvt_offset_value_raw(0);
+        cmd.dpu().ew_cvt_scale_value_raw(1);
+        cmd.dpu().ew_clip_min_raw(i32::MIN as u32);
+        cmd.dpu().ew_clip_max_raw(i32::MAX as u32);
+        cmd.dpu().out_clip_min_raw(i32::MIN as u32);
+        cmd.dpu().out_clip_max_raw(i32::MAX as u32);
+        cmd.dpu().out_cvt_offset_raw(0);
+        cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(1));
+        cmd.dpu().out_cvt_shift_raw(0);
+        cmd.dpu().ew_op_value_0_raw(0);
+        cmd.dpu().ew_op_value_1_raw(0);
+        cmd.dpu().f3_ext_cfg0(|w| w);
+        cmd.dpu().f3_ext_cfg1_raw(0);
+        cmd.dpu().f3_ext_cfg2_raw(0);
+        cmd.dpu().f3_ext_cfg3(|w| w);
+        cmd.dpu_rdma().data_cube_width(|w| w.bits12_0(0));
+        cmd.dpu_rdma().data_cube_height(|w| w.bits12_0(0));
+        cmd.dpu_rdma().data_cube_channel(|w| w.channel(c_m1));
+        cmd.dpu_rdma().src_base_addr_raw(addrs.input_addr);
+        cmd.dpu_rdma()
+            .brdma_cfg_raw(0)
+            .bs_base_addr_raw(0)
+            .bs_coeff_addr_raw(0)
+            .nrdma_cfg_raw(0)
+            .bn_base_addr_raw(0)
+            .bn_coeff_addr_raw(0);
+        cmd.dpu_rdma().erdma_cfg(|w| w.erdma_disable(true));
+        cmd.dpu_rdma().ew_base_addr_raw(0);
+        cmd.dpu_rdma().ew_surf_stride_raw(0);
+        cmd.dpu_rdma().feature_mode_cfg(|w| {
+            if is_fp16 {
+                w.in_precision(2).proc_precision(2).feat_rdma_en(true).flying_mode(true)
+            } else {
+                w.feat_rdma_en(true).flying_mode(true)
+            }
+        });
+        cmd.dpu_rdma()
+            .src_dma_cfg_raw(0)
+            .surf_notch_raw(0)
+            .f3_rdma_ext0_raw(0)
+            .f3_rdma_ext1_raw(0)
+            .f3_rdma_ext2_raw(0)
+            .f3_rdma_ext3_raw(0);
+        cmd.global().operation_enable(|w| w.dpu_en(true).dpu_rdma_en(true));
+        cmd.finish()?;
+        return Ok(());
+    }
     let (iw, ih, ow) = (io.input_width, io.input_height, io.output_width);
     anyhow::ensure!(iw != 0 && ow % iw == 0, "non-integral Resize width {iw} -> {ow}");
     let scale = ow / iw;
@@ -1761,7 +1870,11 @@ fn emit_conv_normal(
     {
         // Native FP16 Conv / DWConv (RV1126B F3).
         let ic_feat_fp16 = align_up(io.input_channels as usize, 8) as u32;
-        let ic_wt_fp16 = align_up(io.input_channels as usize, 16) as u32;
+        let ic_wt_fp16 = if dw {
+            align_up(io.input_channels as usize, 16) as u32
+        } else {
+            fp16_wt_ic_aligned(io.input_channels as usize) as u32
+        };
         let oc_pad = align_up(oc as usize, 2) as u32;
         let surf_fp16 = cna_entries_per_slice(inw, ic_feat_fp16 * 2);
         let reuse_fp16 = if wnum > 0 { task.cbuf_reuse_row * surf_fp16 } else { 0 };
@@ -2669,6 +2782,16 @@ mod tests {
             (approx - (scale as f64)).abs() / (scale as f64) < 1e-3,
             "2x scale error: scale={scale}, cvt_scale={cvt_scale:#x}, shift={shift}, approx={approx}"
         );
+    }
+
+    #[test]
+    fn quantize_conv_scale_saturates_huge_scale_instead_of_invalid_shift() {
+        for &s in &[32767.0f32, 32768.0, 50_000.0, 1.0e8] {
+            let (cvt_scale, shift) = quantize_conv_scale(s)
+                .unwrap_or_else(|e| panic!("scale {s} failed: {e:#}"));
+            assert_eq!(cvt_scale, 0x7fff);
+            assert_eq!(shift, 1);
+        }
     }
 
     #[test]
