@@ -2,7 +2,7 @@
 //! RV1126B (RKNPU F3) CBUF banking and row-window task splitter.
 
 use crate::backend::coefs::align_up;
-use crate::transformation::analysis::cbuf::{cna_entries_per_slice, ring_fits};
+use crate::transformation::analysis::cbuf::{cna_entries_per_slice, ring_fits, weight_group_bytes};
 use crate::transformation::analysis::cna::{is_fc_3x3_rgb, is_fc_4x4_rgb};
 use crate::ir::schedule::{
     ConvDesc, ScheduledOpKind, TensorIoMeta,
@@ -114,16 +114,33 @@ pub(crate) fn split_with_data_banks(
             return tasks;
         }
         ScheduledOpKind::SpatialSlice(ss) => {
-            return vec![SplitTask {
-                num: 0,
-                input_width: ss.len,
-                input_height: 1,
-                output_width: ss.len,
-                output_height: 1,
-                input_offset: ss.start * FEATURE_ATOMIC_SIZE,
-                output_offset: 0,
-                ..Default::default()
-            }];
+            if ss.len == 0 || ss.start.checked_add(ss.len).is_none_or(|end| end > ss.src_surf) {
+                return Vec::new();
+            }
+            let bytes = io.output_dtype.byte_width() as u32;
+            let chunk = 8192 / bytes;
+            let Some(start) = ss.start.checked_mul(FEATURE_ATOMIC_SIZE) else {
+                return Vec::new();
+            };
+            let mut tasks = Vec::new();
+            for ch in (0..io.output_channels).step_by(chunk as usize) {
+                let Some(offset) = ch.checked_mul(bytes) else { return Vec::new() };
+                let Some(input_offset) = offset.checked_mul(ss.src_surf).and_then(|v| v.checked_add(start))
+                    else { return Vec::new() };
+                let Some(output_offset) = offset.checked_mul(ss.len) else { return Vec::new() };
+                tasks.push(SplitTask {
+                    num: tasks.len() as u32,
+                    input_width: ss.len,
+                    input_height: 1,
+                    output_width: ss.len,
+                    output_height: 1,
+                    input_offset,
+                    output_offset,
+                    input_banks: chunk.min(io.output_channels - ch),
+                    ..Default::default()
+                });
+            }
+            return tasks;
         }
         ScheduledOpKind::AtomTranspose(at) => {
             // 13-bit channel field caps each task at 512 surfaces (8192 channels).
@@ -227,6 +244,27 @@ pub(crate) fn split_with_data_banks(
                 ];
             }
             return vec![SplitTask::default()];
+        }
+        ScheduledOpKind::Elementwise(ew)
+            if ew.broadcast == crate::ir::engine::EwBroadcast::PerPixel
+                && io.output_channels > 8192 => {
+            // Identical spatial strides allow all three DMA bases to advance
+            // together by an integral number of channel surfaces.
+            let Some(stride) = io.output_height.checked_mul(io.output_width)
+                .and_then(|v| v.checked_mul(io.output_dtype.byte_width() as u32))
+                else { return Vec::new() };
+            let mut tasks = Vec::new();
+            for ch in (0..io.output_channels).step_by(8192) {
+                let Some(offset) = ch.checked_mul(stride) else { return Vec::new() };
+                tasks.push(SplitTask {
+                    num: tasks.len() as u32,
+                    input_offset: offset,
+                    output_offset: offset,
+                    input_banks: (io.output_channels - ch).min(8192),
+                    ..Default::default()
+                });
+            }
+            return tasks;
         }
         ScheduledOpKind::LutInit { .. }
         | ScheduledOpKind::Elementwise(_)
@@ -355,7 +393,7 @@ pub(crate) fn split_with_data_banks(
         else if is_fp16_conv { oc_pad * 2 } else { oc_pad }) else {
         return Vec::new();
     };
-    let grp_bytes = if conv.depthwise { u64::from(wt_bytes) } else { u64::from(kernel_bytes) * 32 };
+    let grp_bytes = weight_group_bytes(io, conv);
     let wt_entries = wt_bytes.div_ceil(CBUF_ENTRY_SIZE);
     let (avail_in_banks, avail_wt_banks) = if target.soc == SocKind::Rv1126b {
         // Choose data_banks in 4..=6 (wt_banks = 8 - data_banks >= 2; RV1126B F3 CNA weight
@@ -546,7 +584,10 @@ pub(crate) fn split_with_data_banks(
 
             let mut new_lo = in_lo.max(staged_end);
             let mut staged = if in_hi >= new_lo { in_hi - new_lo + 1 } else { 0 };
-            if kh <= 1 || (cbuf_rows + staged) * eps > usable_entries {
+            // A zero staged_rows field encodes a full input window. If
+            // every row is already resident, reload from the window base
+            // rather than appending a full window after the prior tile.
+            if kh <= 1 || staged == 0 || (cbuf_rows + staged) * eps > usable_entries {
                 cbuf_base = in_lo;
                 cbuf_rows = 0;
                 new_lo = in_lo;

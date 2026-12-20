@@ -2,22 +2,40 @@
 //! Verify placement of immutable payloads and scratch bindings.
 use crate::ir::schedule::*;
 use crate::target::TargetSpec;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use anyhow::{ensure, Context, Result};
 pub struct VerifyArenaPass;
 impl SchedulePass for VerifyArenaPass {
     fn name(&self) -> &'static str {
         "VerifyArena"
     }
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
+    fn preserves_dependencies(&self) -> bool {
+        true
+    }
+
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         let end = u64::from(prog.scratch_offset) + u64::from(prog.internal_size);
         ensure!(end <= u64::from(u32::MAX), "arena exceeds F3 address range");
+        let has_lut = prog
+            .ops
+            .iter()
+            .any(|op| matches!(op.kind, ScheduledOpKind::LutInit { .. }));
+        let reserved = if has_lut { ALIGN_ARENA as u64 } else { 0 };
+        ensure!(
+            u64::from(prog.internal_size) >= reserved,
+            "missing LUT DMA scratch"
+        );
         for &bid in prog.tensor_buf.iter().flatten() {
             let buf = &prog.scratch_bufs[bid];
             let start = buf.arena_off.context("missing arena placement")?;
             ensure!(
                 start >= prog.scratch_offset
-                    && u64::from(start) + buf.size as u64 <= end,
+                    && u64::from(start) + buf.size as u64 <= end - reserved,
                 "buffer {bid} outside scratch"
             );
         }
@@ -73,7 +91,16 @@ impl SchedulePass for VerifyCommandLayoutPass {
     fn name(&self) -> &'static str {
         "VerifyCommandLayout"
     }
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _: &TargetSpec) -> Result<()> {
+    fn preserves_dependencies(&self) -> bool {
+        true
+    }
+
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         let total_tasks = prog.task_packed.len();
         let steps = prog.emit_task_schedule();
         ensure!(

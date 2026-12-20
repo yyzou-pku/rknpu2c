@@ -3,14 +3,23 @@
 use crate::ir::schedule::*;
 use crate::target::TargetSpec;
 use crate::transformation::analysis::cna::fetch_bytes;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use anyhow::{ensure, Context, Result};
 pub struct VerifyWeightsPass;
 impl SchedulePass for VerifyWeightsPass {
     fn name(&self) -> &'static str {
         "VerifyWeights"
     }
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
+    fn preserves_dependencies(&self) -> bool {
+        true
+    }
+
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         for (i, op) in prog.ops.iter().enumerate() {
             let ScheduledOpKind::Conv(c) = &op.kind else {
                 continue;

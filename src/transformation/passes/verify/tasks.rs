@@ -4,12 +4,12 @@ use crate::backend::task_split::SplitTask;
 use crate::ir::graph::DType;
 use crate::ir::schedule::*;
 use crate::target::TargetSpec;
-use crate::transformation::analysis::cbuf::ring_fits;
+use crate::transformation::analysis::cbuf::{ring_fits, weight_group_bytes};
 use crate::transformation::analysis::cna::{
     is_fc_3x3_rgb, is_fc_4x4_rgb, is_fp16_single_channel_stem,
 };
 use crate::transformation::analysis::dpu::paired_read;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use anyhow::{ensure, Context, Result};
 fn conv_window(io: &TensorIoMeta, c: &ConvDesc, t: &SplitTask) -> Result<()> {
     ensure!(
@@ -70,11 +70,7 @@ fn conv_window(io: &TensorIoMeta, c: &ConvDesc, t: &SplitTask) -> Result<()> {
         );
         (t.input_banks, t.weights_banks)
     };
-    let ic = u64::from(io.input_channels).next_multiple_of(16);
-    let group = ic
-        * u64::from(c.weights_height)
-        * u64::from(c.weights_width)
-        * if c.depthwise { 2 } else { 32 };
+    let group = weight_group_bytes(io, c);
     ensure!(
         ring_fits(group, c.depthwise, wb),
         "CNA weight group {group} bytes exceeds {wb}-bank ring"
@@ -147,7 +143,16 @@ impl SchedulePass for VerifyTasksPass {
     fn name(&self) -> &'static str {
         "VerifyTasks"
     }
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
+    fn preserves_dependencies(&self) -> bool {
+        true
+    }
+
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         for (i, op) in prog.ops.iter().enumerate() {
             verify_op(prog, op)
                 .with_context(|| format!("F3 schedule op #{i} output s{}", op.io.output_index))?;

@@ -721,6 +721,60 @@ fn build_unit_op_cases() -> Vec<(String, proto::ModelProto, Vec<usize>, bool)> {
         cases.push(("op_fp16_io_1ch".into(), make_model(g), vec![1, 1, 64, 64], true));
     }
 
+    // Shared input is read-only in both engines. The subsequent Add must
+    // wait for both writes, including the final PPU strip.
+    {
+        let mut g = proto::GraphProto::default();
+        let shape = vec![1, 16, 16, 16];
+        g.input.push(make_value_info("x".into(), &shape, 1));
+        g.output.push(make_value_info("y".into(), &shape, 1));
+        add_conv(&mut g, &mut rng, "branch", "x", "left", 16, 16, 1, 1, 0, 1);
+        g.node.push(proto::NodeProto {
+            name: Some("pool".into()),
+            op_type: Some("MaxPool".into()),
+            input: vec!["x".into()],
+            output: vec!["right".into()],
+            attribute: vec![
+                attr_ints("kernel_shape", &[3, 3]),
+                attr_ints("strides", &[1, 1]),
+                attr_ints("pads", &[1, 1, 1, 1]),
+            ],
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            name: Some("join".into()),
+            op_type: Some("Add".into()),
+            input: vec!["left".into(), "right".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        });
+        cases.push(("op_parallel_read_join".into(), make_model(g), shape, false));
+    }
+
+    // Force scratch recycling across a DPU -> PPU -> DPU chain. At 144x144,
+    // the four surfaces exceed the allocator's 1 MiB reuse threshold.
+    {
+        let mut g = proto::GraphProto::default();
+        let shape = vec![1, 16, 144, 144];
+        g.input.push(make_value_info("x".into(), &shape, 1));
+        g.output.push(make_value_info("y".into(), &shape, 1));
+        add_conv(&mut g, &mut rng, "producer", "x", "tmp", 16, 16, 1, 1, 0, 1);
+        g.node.push(proto::NodeProto {
+            name: Some("reader".into()),
+            op_type: Some("MaxPool".into()),
+            input: vec!["tmp".into()],
+            output: vec!["pooled".into()],
+            attribute: vec![
+                attr_ints("kernel_shape", &[3, 3]),
+                attr_ints("strides", &[1, 1]),
+                attr_ints("pads", &[1, 1, 1, 1]),
+            ],
+            ..Default::default()
+        });
+        add_conv(&mut g, &mut rng, "reuse", "pooled", "y", 16, 16, 1, 1, 0, 1);
+        cases.push(("op_cross_engine_reuse".into(), make_model(g), shape, false));
+    }
+
     cases
 }
 

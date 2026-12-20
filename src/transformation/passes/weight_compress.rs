@@ -8,7 +8,7 @@
 use crate::backend::compress::compress_weights_f3;
 use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram};
 use crate::target::{SocKind, TargetSpec};
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use anyhow::Result;
 
 pub struct WeightCompressPass;
@@ -18,7 +18,12 @@ impl SchedulePass for WeightCompressPass {
         "WeightCompress"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, target: &TargetSpec) -> Result<()> {
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         if !matches!(target.soc, SocKind::Rv1126b) {
             return Ok(());
         }

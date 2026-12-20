@@ -13,16 +13,18 @@ use std::path::{Path, PathBuf};
 
 use crate::ir::graph::Graph;
 use crate::ir::schedule::ScheduledProgram;
-use crate::transformation::passes::arena_layout::ArenaLayoutPass;
+use crate::transformation::analysis::dependency::DependencyGraph;
+use crate::transformation::passes::arena_layout::{ArenaLayoutPass, ScratchLayoutPass};
+use crate::transformation::passes::sync::{PlanSyncPass, Wait};
 use crate::transformation::passes::buffer_alloc::BufferAliasPass;
 use crate::transformation::passes::canonicalize::{
     register_canonicalize_passes, register_post_fusion_passes,
 };
 use crate::transformation::passes::cna_views::ResolveCnaViewsPass;
 use crate::transformation::passes::verify::{
-    VerifyArenaPass, VerifyCommandBindingsPass,
-    VerifyCommandLayoutPass, VerifyEnginePass, VerifyGraphInputsPass,
-    VerifyLowerableGraphPass, VerifyTasksPass, VerifyWeightsPass,
+    VerifyArenaPass, VerifyCommandBindingsPass, VerifyCommandChainPass, VerifyCommandFencesPass,
+    VerifyCommandLayoutPass, VerifyEnginePass, VerifyGraphInputsPass, VerifyDependenciesPass,
+    VerifyLowerableGraphPass, VerifyScheduleResourcesPass, VerifyTasksPass, VerifyWeightsPass,
 };
 use crate::transformation::passes::fusion::ActivationFusionPass;
 use crate::transformation::passes::layout::LayoutPropagationPass;
@@ -89,7 +91,7 @@ pub fn compile_graph_to_rknn(
     )
 }
 
-/// Run the full 3-tier pass pipeline (`Graph IR` -> `Engine IR` -> `Schedule IR` -> `emit_rknn_v1004`).
+/// Run the Graph, Engine, Schedule and command passes and export RKNN v1004.
 pub fn compile_graph(
     graph: &mut Graph,
     target: &TargetSpec,
@@ -135,20 +137,40 @@ pub fn compile_graph(
     spm.add(VerifyTasksPass);
     spm.add(NbufWrbPass);
     spm.add(VerifyTasksPass);
+    spm.add(VerifyScheduleResourcesPass);
     if opts.compress_weight {
         spm.add(WeightCompressPass);
         spm.add(VerifyWeightsPass);
     }
+    spm.add(ScratchLayoutPass);
+    spm.add(PlanSyncPass);
     spm.add(ArenaLayoutPass { fp16_io: opts.fp16_io });
     spm.add(VerifyCommandLayoutPass);
     spm.add(VerifyArenaPass);
-    spm.run(&mut sched, target, opts.dump_ir)?;
+    spm.add(VerifyDependenciesPass);
+    let analyses = spm.run(&mut sched, target, opts.dump_ir)?;
+    let (deps, plan) = analyses.into_commands(sched.scratch_offset)?;
 
     if let Some(path) = opts.perfetto.as_deref() {
         backend::profile::write_perfetto(&sched, target, out_rknn, path)?;
     }
 
-    let encoded = encode_and_check(&sched, target, opts.fp16_io, opts.dump_ir)?;
+    // Encode and verify the final command stream.
+    if opts.dump_ir {
+        deps.dump();
+        for (i, wait) in plan.waits.iter().enumerate() {
+            if *wait != Wait::None {
+                eprintln!("launch {}: PC_SYNC ({wait:?})", i + 1);
+            }
+        }
+    }
+    let encoded = backend::emit::encode_commands(&sched, target, opts.fp16_io, &plan)?;
+    let mut cpm = CommandPassManager::default();
+    cpm.add(VerifyCommandChainPass);
+    cpm.add(VerifyCommandFencesPass::new(deps));
+    cpm.add(VerifyCommandBindingsPass);
+    cpm.run(&sched, &encoded, opts.dump_ir)?;
+
     backend::emit::serialize_rknn(
         &sched,
         &encoded,
@@ -157,21 +179,7 @@ pub fn compile_graph(
         opts.fp16_io,
         opts.emit_profile_meta,
         opts.profile_meta_out.as_deref(),
-    )?;
-    Ok(())
-}
-
-fn encode_and_check(
-    prog: &ScheduledProgram<'_>,
-    target: &TargetSpec,
-    fp16_io: bool,
-    dump_ir: bool,
-) -> Result<backend::emit::EncodedCommands> {
-    let encoded = backend::emit::encode_commands(prog, target, fp16_io)?;
-    let mut passes = CommandPassManager::default();
-    passes.add(VerifyCommandBindingsPass);
-    passes.run(prog, &encoded, dump_ir)?;
-    Ok(encoded)
+    )
 }
 
 /// Encode and export an already scheduled program.
@@ -183,7 +191,16 @@ pub fn emit_rknn_v1004(
     emit_profile_meta: bool,
     profile_meta_out: Option<&Path>,
 ) -> Result<()> {
-    let encoded = encode_and_check(prog, target, fp16_io, false)?;
+    // External callers provide final placements without pipeline analysis results.
+    let graph = DependencyGraph::build(prog)?.bind(prog)?;
+    let plan = PlanSyncPass::plan(&graph);
+    let encoded = backend::emit::encode_commands(prog, target, fp16_io, &plan)?;
+    let mut cpm = CommandPassManager::default();
+    cpm.add(VerifyCommandChainPass);
+    cpm.add(VerifyCommandFencesPass::new(graph));
+    cpm.add(VerifyCommandBindingsPass);
+    cpm.run(prog, &encoded, false)?;
+
     backend::emit::serialize_rknn(
         prog, &encoded, target, out_rknn, fp16_io, emit_profile_meta, profile_meta_out,
     )

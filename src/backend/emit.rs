@@ -31,6 +31,7 @@ pub(crate) fn encode_commands(
     prog: &ScheduledProgram<'_>,
     target: &TargetSpec,
     fp16_io: bool,
+    plan: &crate::transformation::passes::sync::SyncPlan,
 ) -> Result<EncodedCommands> {
     if !matches!(target.soc, SocKind::Rv1126b) {
         bail!(
@@ -40,13 +41,14 @@ pub(crate) fn encode_commands(
     }
 
     let total_tasks = prog.task_packed.len();
+    let steps = prog.emit_task_schedule();
     let num_ops = prog.ops.len();
     let mut regcmd_buf = vec![0u8; prog.regcmd_size as usize];
     let task_size = align_up(total_tasks * 40, ALIGN_ARENA);
     let mut tasks_buf = vec![0u8; task_size];
 
     let mut g = 0usize;
-    let mut prev_was_resize = false;
+    anyhow::ensure!(plan.waits.len() == total_tasks && steps.len() == total_tasks, "launch count differs from the command reservation");
     let mut op_metas: Vec<RknnOpMeta> = Vec::with_capacity(num_ops);
     let mut op_i = 0usize;
     while op_i < num_ops {
@@ -181,39 +183,16 @@ pub(crate) fn encode_commands(
             out_tensor,
         });
 
-        let base_tasks: Vec<(usize, usize)> = if let Some(j) = strip_partner {
-            let mut v = Vec::with_capacity(op.tasks.len() * 2);
-            for k in 0..op.tasks.len() {
-                v.push((op_i, k));
-                v.push((j, k));
-            }
-            v
-        } else {
-            (0..op.tasks.len()).map(|k| (op_i, k)).collect()
-        };
-        let mut step_tasks: Vec<((usize, usize), Option<(usize, usize)>)> =
-            base_tasks.into_iter().map(|t| (t, None)).collect();
-        if let Some(mp_i) = ppu_partner {
-            let mp_n = prog.ops[mp_i].tasks.len();
-            let g_n = step_tasks.len();
-            for mp_k in 0..mp_n {
-                let slot = (mp_k * g_n) / mp_n;
-                step_tasks[slot].1 = Some((mp_i, mp_k));
-            }
-        }
-
-        for ((cur_op_i, task_k), coissue) in step_tasks {
+        for &((cur_op_i, task_k), coissue) in &steps[g..g + meta_task_count as usize] {
             let cur_op = &prog.ops[cur_op_i];
             let task = &cur_op.tasks[task_k];
-            let is_resize = matches!(cur_op.kind, ScheduledOpKind::Resize);
             let ctx = EmitCtx {
                 luts: &prog.eng.luts,
                 fp16_io,
                 is_last_op: cur_op_i + 1 == num_ops,
-                sync_before: prev_was_resize && !is_resize,
+                wait: plan.waits[g],
             };
 
-            prev_was_resize = is_resize;
             let input_b_addr = match &cur_op.kind {
                 ScheduledOpKind::Elementwise(ew) => {
                     if ew.input_b_is_const {
@@ -245,7 +224,10 @@ pub(crate) fn encode_commands(
                 bias_addr: cur_op.packed.bias_arena_off,
                 dcomp: cur_op.packed.dcomp,
             };
-            let task_addrs = if let ScheduledOpKind::Concat(c) = &cur_op.kind {
+            let task_addrs = if matches!(cur_op.kind, ScheduledOpKind::LutInit { .. }) {
+                let addr = prog.scratch_offset + (prog.internal_size - ALIGN_ARENA as u32);
+                RegCmdAddrs { input_addr: addr, output_addr: addr, ..addrs }
+            } else if let ScheduledOpKind::Concat(c) = &cur_op.kind {
                 RegCmdAddrs {
                     input_addr: prog.tensor_addr(c.inputs[task.num as usize]),
                     ..addrs
@@ -298,7 +280,7 @@ pub(crate) fn encode_commands(
                     luts: &prog.eng.luts,
                     fp16_io,
                     is_last_op: false,
-                    sync_before: false,
+                    wait: crate::transformation::passes::sync::Wait::None,
                 };
                 let mut mp_regs =
                     emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &mp_addrs, &mp_ctx)
@@ -348,6 +330,7 @@ pub(crate) fn encode_commands(
                     pac::pack_word(pac::TARGET_PC, pac::pc::base_address::ADDR, next_addr);
                 regs[e + 1] =
                     pac::pack_word(pac::TARGET_PC, pac::pc::register_amounts::ADDR, next_amt);
+                // Mandatory F3 launch framing. This word never replaces an early wait.
                 regs[e + 2] = pac::pack_word(pac::TARGET_PC_SYNC, 0, 0);
                 regs[e + 3] = pac::pack_word(
                     pac::TARGET_GLOBAL,

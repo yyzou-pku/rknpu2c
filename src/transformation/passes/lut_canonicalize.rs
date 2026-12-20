@@ -4,8 +4,7 @@
 //!   consumers of the same `LutId` (minimizing expensive mid-graph `LutInit` SRAM reloads).
 //! - Eliminates redundant `LutInit` nodes when the hardware DPU EW LUT SRAM already holds
 //!   the requested `LutId`.
-//! - Sets `sync_prev` on surviving `LutInit` nodes whenever any prior DPU task exists
-//!   (non-ping-ponged 0x4100/0x4104 SRAM requires PC_SYNC before mid-graph reloads).
+//! - Leaves synchronization to the final launch schedule.
 
 use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EngineNodeId, LutId, SurfaceId, TilePlan};
 use crate::transformation::passes::EnginePass;
@@ -188,7 +187,6 @@ impl EnginePass for LutCanonicalizePass {
             let scheduled = lut_affinity_schedule(compute);
             let mut rebuilt = Vec::with_capacity(scheduled.len() + 16);
             let mut active_lut: Option<LutId> = None;
-            let mut seen_prior_dpu = false;
             for mut node in scheduled {
                 if let Some(lid) = node_lut_id(&node) {
                     if active_lut != Some(lid) {
@@ -199,7 +197,7 @@ impl EnginePass for LutCanonicalizePass {
                             cna_core: None,
                             dpu: Some(DpuOp::LutInit {
                                 lut_id: lid,
-                                sync_prev: seen_prior_dpu,
+                                sync_prev: false,
                             }),
                             ppu: None,
                             inputs: vec![scratch_sid],
@@ -207,11 +205,7 @@ impl EnginePass for LutCanonicalizePass {
                             tile_plan: TilePlan::Full,
                         });
                         active_lut = Some(lid);
-                        seen_prior_dpu = true;
                     }
-                }
-                if node.dpu.is_some() {
-                    seen_prior_dpu = true;
                 }
                 node.id = EngineNodeId(rebuilt.len());
                 rebuilt.push(node);
@@ -221,31 +215,15 @@ impl EnginePass for LutCanonicalizePass {
         }
 
         let mut active_lut: Option<LutId> = None;
-        let mut seen_prior_dpu = false;
-        let mut sync_changed = false;
-
-        let removed = eng.retain_nodes(|node| {
-            match node.dpu.as_mut() {
-                Some(DpuOp::LutInit { lut_id, sync_prev }) => {
-                    if active_lut == Some(*lut_id) {
-                        return false;
-                    }
-                    if *sync_prev != seen_prior_dpu {
-                        *sync_prev = seen_prior_dpu;
-                        sync_changed = true;
-                    }
-                    active_lut = Some(*lut_id);
-                    seen_prior_dpu = true;
+        Ok(eng.retain_nodes(|node| {
+            if let Some(DpuOp::LutInit { lut_id, .. }) = &node.dpu {
+                if active_lut == Some(*lut_id) {
+                    return false;
                 }
-                Some(_) => {
-                    seen_prior_dpu = true;
-                }
-                None => {}
+                active_lut = Some(*lut_id);
             }
             true
-        });
-
-        Ok(removed || sync_changed)
+        }))
     }
 }
 
@@ -262,7 +240,7 @@ mod tests {
             cna_core: None,
             dpu: Some(DpuOp::LutInit {
                 lut_id,
-                sync_prev: true,
+                sync_prev: false,
             }),
             ppu: None,
             inputs: vec![],
@@ -289,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn eliminates_redundant_lut_and_sets_sync_prev() {
+    fn eliminates_redundant_lut_without_planning_waits() {
         let mut eng = EngineGraph::default();
         let lut_a = eng.intern_lut(LutSpec::from_act(ActKind::Silu).unwrap());
         let lut_b = eng.intern_lut(LutSpec::from_act(ActKind::Gelu).unwrap());
@@ -298,7 +276,7 @@ mod tests {
             make_conv_node(1, ActKind::Silu, lut_a),
             make_lut_node(2, lut_a), // redundant!
             make_conv_node(3, ActKind::Silu, lut_a),
-            make_lut_node(4, lut_b), // switch -> needs sync_prev = true
+            make_lut_node(4, lut_b),
             make_conv_node(5, ActKind::Gelu, lut_b),
         ];
 
@@ -312,7 +290,7 @@ mod tests {
         ));
         assert!(matches!(
             eng.nodes[3].dpu,
-            Some(DpuOp::LutInit { lut_id, sync_prev: true }) if lut_id == lut_b
+            Some(DpuOp::LutInit { lut_id, sync_prev: false }) if lut_id == lut_b
         ));
     }
 }

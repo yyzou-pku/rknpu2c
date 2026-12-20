@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! CBUF row footprints, bank requirements and weight ring capacity.
 
-use crate::ir::schedule::{ConvDesc, ScheduledOp};
+use super::cna::fetch_bytes;
+use crate::ir::schedule::{ConvDesc, ScheduledOp, TensorIoMeta};
 
 pub const FEATURE_ATOMIC_SIZE: u32 = 16;
 pub const CBUF_ENTRY_SIZE: u32 = 128;
@@ -43,25 +44,22 @@ pub(crate) fn ring_fits(group: u64, depthwise: bool, banks: u32) -> bool {
     banks >= 2 && group > 0 && group <= u64::from(banks - 1) * u64::from(BYTES_PER_BANK) / copies
 }
 
+/// A regular weight group holds up to 32 INT8 or 16 FP16 kernels.
+/// A short final group only transfers the kernels in the packed payload.
+pub(crate) fn weight_group_bytes(io: &TensorIoMeta, c: &ConvDesc) -> u64 {
+    let payload = fetch_bytes(io, c);
+    if c.depthwise {
+        return payload;
+    }
+    let kernel = u64::from(io.input_channels).next_multiple_of(16)
+        * u64::from(c.weights_height)
+        * u64::from(c.weights_width);
+    payload.min(kernel * 32)
+}
+
 pub(crate) fn conv_wt_banks(op: &ScheduledOp, c: &ConvDesc) -> Option<u32> {
-    let ic = op.io.input_channels.checked_next_multiple_of(16)?;
-    let oc = op.io.output_channels.checked_next_multiple_of(2)?;
-    let wt_bytes = if c.depthwise {
-        ic.checked_mul(c.weights_height)?
-            .checked_mul(c.weights_width)?
-            .checked_mul(2)?
-    } else {
-        ic.checked_mul(oc)?
-            .checked_mul(c.weights_height)?
-            .checked_mul(c.weights_width)?
-    };
-    // RV1126B CNA weight ring buffer requires 1 extra wrap-around headroom bank
-    // (wt_bytes <= (wt_banks - 1) * 64 KiB) and at least MIN_WT_BANKS (2).
-    let group = if c.depthwise {
-        u64::from(wt_bytes)
-    } else {
-        u64::from(ic) * u64::from(c.weights_height) * u64::from(c.weights_width) * 32
-    };
+    let wt_bytes = u32::try_from(fetch_bytes(&op.io, c)).ok()?;
+    let group = weight_group_bytes(&op.io, c);
     (MIN_WT_BANKS..=TOTAL_NBUF_BANKS - 2).find(|&banks| {
         wt_bytes <= (banks - 1) * BYTES_PER_BANK && ring_fits(group, c.depthwise, banks)
     })

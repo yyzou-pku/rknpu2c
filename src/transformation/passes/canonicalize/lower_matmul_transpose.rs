@@ -3,10 +3,58 @@
 //! - `LowerMatMulPattern` (`Ops(&["MatMul"])`): optional `Transpose` + 16-ch `DynamicConv1x1` + balanced `Add` tree.
 //! - `LowerTransposePattern` (`Ops(&["Transpose"])`): 4x4 stride-4 `BlockTranspose4x4` + DPU `AtomTranspose`.
 
-use crate::ir::graph::{GraphOp, NodeId, QuantParam};
+use crate::ir::graph::{GraphOp, NodeId, QuantParam, TensorId};
 use crate::target::TargetSpec;
 use crate::transformation::passes::pattern::{MatchScope, PatternRewriter, RewritePattern};
 use anyhow::Result;
+
+/// Zero-extend the physical spatial pitch. A transpose can turn the tail
+/// into input channels of a later dot product, so it must be neutral.
+/// Materialize zero with a bounded slice and same-scale subtraction.
+fn extend_spatial(
+    rewriter: &mut PatternRewriter<'_>,
+    name: &str,
+    input: TensorId,
+    channels: usize,
+    pixels: usize,
+    pitch: usize,
+) -> TensorId {
+    if pixels == pitch {
+        return input;
+    }
+    let output = rewriter.graph.add_intermediate_like(
+        format!("{name}_padded"), input, vec![1, channels, pitch],
+    );
+    let mut parts = vec![input];
+    let mut remaining = pitch - pixels;
+    while remaining > 0 {
+        let len = remaining.min(pixels);
+        let segment = format!("{name}_tail_{}", parts.len());
+        let shape = vec![1, channels, len];
+        let source = if len == pixels {
+            input
+        } else {
+            let prefix = rewriter.graph.add_intermediate_like(
+                format!("{segment}_prefix"), input, shape.clone(),
+            );
+            rewriter.emit(
+                format!("{segment}_copy"),
+                GraphOp::SpatialSlice { start: 0, len: len as u32 },
+                vec![input],
+                vec![prefix],
+            );
+            prefix
+        };
+        let zero = rewriter.graph.add_intermediate_like(
+            format!("{segment}_zero"), input, shape,
+        );
+        rewriter.emit(segment, GraphOp::Sub, vec![source, source], vec![zero]);
+        parts.extend(std::iter::repeat_n(zero, remaining / len));
+        remaining %= len;
+    }
+    rewriter.emit(format!("{name}_sppad"), GraphOp::Concat { axis: 2 }, parts, vec![output]);
+    output
+}
 
 pub struct LowerMatMulPattern;
 
@@ -62,6 +110,12 @@ impl RewritePattern for LowerMatMulPattern {
             xt
         };
 
+        anyhow::ensure!(k_dim > 0 && m_dim > 0, "empty dynamic matrix");
+        // CNA fetches output kernels in pairs. Each dynamic weight surface
+        // needs its own even pitch, including the last surface in the buffer.
+        let w_tid = extend_spatial(
+            rewriter, &format!("{}_weights", n.name), w_tid, k_dim, m_dim, m_dim.next_multiple_of(2),
+        );
         let groups = k_dim.div_ceil(16).max(1);
         let (y_sc, y_zp) = rewriter.graph.tensor_scale_zp(y_tid);
         let leaf_div = if groups >= 4 { (groups as f32).sqrt().min(4.0) } else { 1.0 };
@@ -166,18 +220,11 @@ impl RewritePattern for LowerTransposePattern {
             let b_blocks = s_dim.div_ceil(16) as u32;
             let n_c1 = c_dim.div_ceil(16);
             let req_align = if n_c1 >= 2 { 16usize } else { 4usize };
-            let (src_tid, single_h_rows) = if s_dim % req_align == 0 {
-                (x_tid, (s_dim / 4) as u32)
-            } else {
-                let padded_s = s_dim.div_ceil(req_align) * req_align;
-                let padded_tid = rewriter.graph.add_intermediate_like(
-                    format!("{}_tr_padded", n.name),
-                    x_tid,
-                    vec![1, c_dim, padded_s],
-                );
-                rewriter.emit(format!("{}_tr_sppad", n.name), GraphOp::Concat { axis: 2 }, vec![x_tid], vec![padded_tid]);
-                (padded_tid, (padded_s / 4) as u32)
-            };
+            let padded_s = s_dim.next_multiple_of(req_align);
+            let src_tid = extend_spatial(
+                rewriter, &format!("{}_tr", n.name), x_tid, c_dim, s_dim, padded_s,
+            );
+            let single_h_rows = (padded_s / 4) as u32;
 
             let ws = 1.0f32 / 127.0f32;
             let mut w_data = vec![0u8; 256 * 16 * 16];
@@ -264,5 +311,60 @@ impl RewritePattern for LowerTransposePattern {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::{DType, Graph, TensorRole};
+    use crate::transformation::lowering::lower_graph_to_engine;
+    use crate::transformation::passes::{pattern::PatternRewritePass, GraphPass};
+
+    #[test]
+    fn odd_matrix_has_complete_zero_tails_and_pair_aligned_weight_surfaces() -> Result<()> {
+        let mut graph = Graph::default();
+        let mut tensor = |name: &str, shape, role| {
+            graph.add_tensor(
+                name.into(), shape, DType::Int8,
+                QuantParam::PerTensor { scale: 0.1, zp: 0 }, role, None,
+            )
+        };
+        let a = tensor("a", vec![1, 15, 41], TensorRole::Input);
+        let b = tensor("b", vec![1, 41, 8], TensorRole::Input);
+        let y = tensor("y", vec![1, 15, 8], TensorRole::Output);
+        graph.inputs = vec![a, b];
+        graph.outputs = vec![y];
+        graph.add_node(
+            "mm".into(),
+            GraphOp::MatMul { trans_a: false, trans_b: false, scale_mul: 1.0 },
+            vec![a, b], vec![y],
+        );
+        graph.rebuild_use_def();
+        let target = TargetSpec::rv1126b();
+        PatternRewritePass::new(
+            "test", vec![Box::new(LowerMatMulPattern), Box::new(LowerTransposePattern)],
+        ).run(&mut graph, &target)?;
+        let mut tails = Vec::new();
+        for node in graph.live_nodes() {
+            if let GraphOp::Concat { axis: 2 } = node.op {
+                let len = |t: &TensorId| graph.tensors[t.0].shape[2];
+                assert_eq!(node.inputs.iter().map(len).sum::<usize>(), len(&node.outputs[0]));
+                for part in &node.inputs[1..] {
+                    let producer = graph.live_nodes().find(|n| n.outputs.contains(part)).unwrap();
+                    assert!(matches!(producer.op, GraphOp::Sub));
+                    assert_eq!(producer.inputs[0], producer.inputs[1]);
+                    tails.push(len(part));
+                }
+            }
+        }
+        tails.sort_unstable();
+        assert_eq!(tails, [1, 3]);
+        let engine = lower_graph_to_engine(&graph, &target, false)?;
+        let offsets: Vec<_> = engine.nodes.iter()
+            .filter_map(|n| n.cna_core.as_ref()?.dynamic_weight.map(|(_, offset, _)| offset))
+            .collect();
+        assert_eq!(offsets, [0, 256, 512]);
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@ use crate::ir::schedule::{
     ScheduledOp, ScheduledOpKind, ScheduledProgram,
 };
 use crate::target::TargetSpec;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use crate::transformation::passes::{
     cna_views::ResolveCnaViewsPass, verify::VerifyTasksPass,
     buffer_alloc::BufferAliasPass, nbuf_wrb::NbufWrbPass, task_split::TaskSplitPass,
@@ -33,7 +33,8 @@ pub fn estimate_engine(
     plan: Plan,
 ) -> Result<Estimate> {
     let mut p = ScheduledProgram::from_engine(eng, graph)?;
-    ResolveCnaViewsPass.run(&mut p, target)?;
+    let mut analyses = ScheduleAnalysisManager::default();
+    ResolveCnaViewsPass.run(&mut p, target, &mut analyses)?;
     // Estimation bypasses emission. Query the emitter for supported types.
     for op in &p.ops {
         super::regcmd::validate_op_dtypes_f3(&op.io, &op.kind)?;
@@ -41,8 +42,8 @@ pub fn estimate_engine(
     BufferAliasPass {
         fp16_io: plan.fp16_io,
     }
-    .run(&mut p, target)?;
-    TaskSplitPass.run(&mut p, target)?;
+    .run(&mut p, target, &mut analyses)?;
+    TaskSplitPass.run(&mut p, target, &mut analyses)?;
     if let Some((index, banks)) = plan.partition {
         ensure!(
             index < p.ops.len() && (4..=6).contains(&banks),
@@ -59,10 +60,10 @@ pub fn estimate_engine(
             "infeasible F3 partition"
         );
     }
-    VerifyTasksPass.run(&mut p, target)?;
+    VerifyTasksPass.run(&mut p, target, &mut analyses)?;
     if plan.nbuf {
-        NbufWrbPass.run(&mut p, target)?;
-        VerifyTasksPass.run(&mut p, target)?;
+        NbufWrbPass.run(&mut p, target, &mut analyses)?;
+        VerifyTasksPass.run(&mut p, target, &mut analyses)?;
     }
     Ok(estimate_schedule_for_target(&p, target))
 }

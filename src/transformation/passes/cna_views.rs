@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Resolve CNA reads before packing or planning. Allocation padding is not
 //! part of the input channel count. Explicit subviews take precedence.
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram};
 use crate::target::TargetSpec;
 use anyhow::Result;
@@ -13,7 +13,12 @@ impl SchedulePass for ResolveCnaViewsPass {
         "ResolveCnaViews"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _: &TargetSpec) -> Result<()> {
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         // At the lowering boundary the two programs still have the same order.
         anyhow::ensure!(
             prog.ops.len() == prog.eng.nodes.len(),

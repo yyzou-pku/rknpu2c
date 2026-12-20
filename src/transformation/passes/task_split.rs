@@ -3,7 +3,7 @@
 
 use crate::backend::task_split::split_tasks_f3;
 use crate::ir::schedule::ScheduledProgram;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use crate::target::TargetSpec;
 use anyhow::Result;
 
@@ -14,7 +14,12 @@ impl SchedulePass for TaskSplitPass {
         "TaskSplit"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, target: &TargetSpec) -> Result<()> {
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         for op in &mut prog.ops {
             if op.is_concat_aliased() {
                 continue;

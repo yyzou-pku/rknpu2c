@@ -11,7 +11,7 @@ use crate::ir::schedule::{
     tensor_scale_zp, ConvDesc, ScheduledOpKind, ScheduledProgram, TensorIoMeta,
 };
 use crate::transformation::analysis::cna::{is_tight_rgb_conv, is_fp16_single_channel_stem};
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use crate::target::TargetSpec;
 use anyhow::{Context, Result};
 
@@ -83,7 +83,12 @@ impl SchedulePass for PackCoefsPass {
         "PackCoefs"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         for (idx, op) in prog.ops.iter_mut().enumerate() {
             match &mut op.kind {
                 ScheduledOpKind::Conv(conv) => {

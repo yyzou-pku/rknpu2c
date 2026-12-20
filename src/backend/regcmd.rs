@@ -3,6 +3,7 @@
 
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
 use crate::backend::compress::DcompMeta;
+use crate::transformation::passes::sync::Wait;
 use crate::backend::task_split::SplitTask;
 use crate::ir::engine::{EwBroadcast, LutSpec};
 use crate::ir::graph::ActKind;
@@ -65,10 +66,8 @@ pub struct EmitCtx<'a> {
     pub luts: &'a [LutSpec],
     pub fp16_io: bool,
     pub is_last_op: bool,
-    /// Emit a leading `TARGET_PC_SYNC` before programming this task's registers
-    /// (used when exiting a `Resize` unpooling sequence so non-ping-ponged DPU
-    /// registers `0x4050/0x5044/0x5048` are not overwritten mid-flight).
-    pub sync_before: bool,
+    /// Placement selected by the schedule synchronization pass.
+    pub wait: Wait,
 }
 
 fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
@@ -116,7 +115,7 @@ fn emit_dpu_lut_f2(spec: &LutSpec, cmd: &mut RegCmdBuf<'_>) {
         .lut_oflow_y1_23(|w| w.bits31_16(of_v).bits15_0(of_v));
 }
 
-fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
+fn emit_lut_init(spec: &LutSpec, wait: Wait, addrs: &RegCmdAddrs, regs: &mut Vec<u64>) -> anyhow::Result<()> {
     let mut cmd = RegCmdBuf::new(regs);
     let scratch_addr = addrs.output_addr;
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -166,7 +165,7 @@ fn emit_lut_init(spec: &LutSpec, sync_prev: bool, addrs: &RegCmdAddrs, regs: &mu
     cmd.dpu().f3_ext_cfg3(|w| w);
     // LUT config & SRAM registers (0x4100..0x4194) are single-buffered (not ping-ponged);
     // sync the previous task BEFORE touching any 0x41xx register.
-    if sync_prev {
+    if wait == Wait::BeforeLut {
         cmd.pc_sync();
     }
     cmd.dpu().lut_access_cfg_raw(0);
@@ -1391,11 +1390,6 @@ fn emit_resize(io: &TensorIoMeta, task: &SplitTask, addrs: &RegCmdAddrs, regs: &
     anyhow::ensure!(notch <= u64::from(u16::MAX), "DPU notch {notch} exceeds 16 bits");
     let notch = notch as u32;
     let dup_map_hi = if scale == 8 { 0x2u32 } else { 0x0u32 };
-    if task.num == 0 {
-        // Sync previous DPU task before programming Resize unpooling registers
-        // (0x4050 / 0x5044 / 0x5048) to prevent ping-pong prefetch race with Conv+SiLU.
-        cmd.pc_sync();
-    }
     cmd.dpu().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu_rdma().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
     cmd.dpu().feature_mode_cfg(|w| w.output_mode(2).bit0(true));
@@ -1593,8 +1587,6 @@ fn emit_conv_normal(
         }
     };
 
-    let conv_scale = (io.input_scale * conv.weights_scale) / io.output_scale;
-    let (cvt_scale, shift) = quantize_conv_scale(conv_scale)?;
     let out_offset = if io.output_signed { io.output_zp } else { io.output_zp - 0x80 };
 
     cmd.cna().s_pointer(|w| w.pointer_pp_en(true).executer_pp_en(true).pointer_pp_mode(true));
@@ -2393,16 +2385,7 @@ fn emit_conv_normal(
             cmd.dpu().out_cvt_scale(|w| w.bits15_0(omul));
             cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(osh as u32));
         } else if out_fp16 {
-            let fp_ratio = if io.output_dtype == crate::ir::graph::DType::Fp16 {
-                (io.input_scale as f64) * (conv.weights_scale as f64)
-            } else {
-                let int_sh_base = shift - 1;
-                if int_sh_base < 64 {
-                    ((cvt_scale as f64) / ((1u64 << int_sh_base) as f64)) * (io.output_scale as f64)
-                } else {
-                    (io.input_scale as f64) * (conv.weights_scale as f64)
-                }
-            };
+            let fp_ratio = (io.input_scale as f64) * (conv.weights_scale as f64);
             let (fmul, tot_sh) = quantize_ratio_f64(fp_ratio, 40)?;
             let fp_sh = tot_sh.min(25);
             let int_sh = tot_sh - fp_sh;
@@ -2410,6 +2393,10 @@ fn emit_conv_normal(
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
             cmd.dpu().out_cvt_shift(|w| w.minus_exp(fp_sh as u32).out_cvt_shift(int_sh as u32));
         } else {
+            // Only integer requantization consumes an output quantization scale.
+            let (cvt_scale, shift) = quantize_conv_scale(
+                (io.input_scale * conv.weights_scale) / io.output_scale,
+            )?;
             cmd.dpu().out_cvt_offset_raw(out_offset as u32);
             cmd.dpu().out_cvt_scale(|w| w.bit16(ew_add.is_some()).bits15_0(cvt_scale));
             cmd.dpu().out_cvt_shift(|w| w.out_cvt_shift(shift - 1));
@@ -2592,16 +2579,24 @@ pub fn emit_regcmd_f3(
     addrs: &RegCmdAddrs,
     ctx: &EmitCtx<'_>,
 ) -> anyhow::Result<Vec<u64>> {
+    // Apply the channel window to both RDMA and WDMA configuration.
+    let window;
+    let io = if matches!(kind, ScheduledOpKind::Elementwise(ew) if ew.broadcast == EwBroadcast::PerPixel)
+        && io.output_channels > 8192 {
+        anyhow::ensure!((1..=8192).contains(&task.input_banks), "missing elementwise channel window");
+        window = TensorIoMeta { output_channels: task.input_banks, ..*io };
+        &window
+    } else { io };
     validate_op_dtypes_f3(io, kind)?;
     let mut regs = Vec::with_capacity(140);
-    if ctx.sync_before {
+    if ctx.wait == Wait::BeforeConfig {
         let mut cmd = RegCmdBuf::new(&mut regs);
         cmd.pc_sync();
         cmd.finish()?;
     }
     match kind {
-        ScheduledOpKind::LutInit { lut_id, sync_prev } => {
-            emit_lut_init(&ctx.luts[lut_id.0], *sync_prev, addrs, &mut regs)
+        ScheduledOpKind::LutInit { lut_id, .. } => {
+            emit_lut_init(&ctx.luts[lut_id.0], ctx.wait, addrs, &mut regs)
         }
         ScheduledOpKind::Fp16ToI8 { quantize } => {
             emit_fp16_to_i8(io, *quantize, task, addrs, &mut regs)
@@ -2799,7 +2794,7 @@ mod tests {
             bias_addr: 0x0050_0000,
             dcomp: None,
         };
-        let ctx = EmitCtx { luts: &[], fp16_io: false, is_last_op: false, sync_before: false };
+        let ctx = EmitCtx { luts: &[], fp16_io: false, is_last_op: false, wait: Wait::None };
         let base_task = SplitTask {
             num: 0,
             input_banks: 4,
@@ -2864,6 +2859,12 @@ mod tests {
         let err = emit_regcmd_f3(&io, &conv, &task, &addrs, &ctx).unwrap_err();
         let field = err.downcast_ref::<rknpu_pac::FieldError>().unwrap();
         assert_eq!((field.field, field.value), ("CNA.PAD_CON0.pad_right", 64));
+
+        task.pad_right = 0;
+        let mut invalid = io;
+        invalid.output_scale = 0.0;
+        let err = emit_regcmd_f3(&invalid, &conv, &task, &addrs, &ctx).unwrap_err();
+        assert!(err.to_string().contains("invalid CNA scale"));
     }
 
     #[test]
@@ -2949,6 +2950,9 @@ mod tests {
 
         // 5. FP16 Conv
         let mut fp16_io = i8_io;
+        // QuantParam::None maps to zero scales. Native FP16 must not requantize.
+        fp16_io.input_scale = 0.0;
+        fp16_io.output_scale = 0.0;
         fp16_io.input_dtype = DType::Fp16;
         fp16_io.output_dtype = DType::Fp16;
         fp16_io.input_layout = SurfaceLayout::Nc1hwc2 { c2: 8 };
@@ -3012,14 +3016,14 @@ mod tests {
             oflow_val: 32767,
         };
         let luts = [lut];
-        let lut_ctx = EmitCtx { luts: &luts, fp16_io: false, is_last_op: false, sync_before: false };
+        let lut_ctx = EmitCtx { luts: &luts, fp16_io: false, is_last_op: false, wait: Wait::None };
 
         let w_lut_init = emit_regcmd_f3(
             &i8_io,
             &ScheduledOpKind::LutInit { lut_id: LutId(0), sync_prev: true },
             &base_task,
             &addrs,
-            &lut_ctx,
+            &EmitCtx { wait: Wait::BeforeLut, ..lut_ctx },
         ).unwrap();
         let mut f2i_io = i8_io;
         f2i_io.input_dtype = DType::Fp16;
@@ -3099,7 +3103,7 @@ mod tests {
         let mut rsz_io = i8_io;
         rsz_io.output_width = 64;
         rsz_io.output_height = 32;
-        let w_resize = emit_regcmd_f3(&rsz_io, &ScheduledOpKind::Resize, &base_task, &addrs, &ctx).unwrap();
+        let w_resize = emit_regcmd_f3(&rsz_io, &ScheduledOpKind::Resize, &base_task, &addrs, &EmitCtx { wait: Wait::BeforeConfig, ..ctx }).unwrap();
 
         // Conv+Add+LUT (INT8)
         let w_conv_add_lut = emit_regcmd_f3(

@@ -197,7 +197,7 @@ pub fn lower_graph_to_engine(
                         cna_core: None,
                         dpu: Some(DpuOp::LutInit {
                             lut_id: lid,
-                            sync_prev: true,
+                            sync_prev: false,
                         }),
                         ppu: None,
                         inputs: vec![y_sid],
@@ -695,7 +695,7 @@ pub fn lower_graph_to_engine(
                         cna_core: None,
                         dpu: Some(DpuOp::LutInit {
                             lut_id: lid,
-                            sync_prev: true,
+                            sync_prev: false,
                         }),
                         ppu: None,
                         inputs: vec![y_sid],
@@ -774,29 +774,32 @@ pub fn lower_graph_to_engine(
                 let out_dims = eg.surfaces[y_sid.0].dims_nhwc;
                 let valid_c = in_dims[3].saturating_sub(*in_ch_offset).clamp(1, 16);
                 let eid = EngineNodeId(eg.nodes.len());
-                        let wt_elem_bytes = if eg.surfaces[w_sid.0].dtype == DType::Fp16 {
-                            2u32
-                        } else {
-                            1u32
-                        };
-                        let dyn_wt_off = (*wt_ch_offset) * wt_elem_bytes * (*oc as u32);
-                        eg.nodes.push(EngineNode {
-                            id: eid,
-                            name: n.name.clone(),
-                            cna_core: Some(CnaCoreDesc {
-                                weight_surface: w_sid,
-                                bias_surface: w_sid,
-                                weight_layout: WeightLayout::CbufPointwise,
-                                stride: [1, 1],
-                                pads: [0, 0, 0, 0],
-                                is_deconv: false,
-                                depthwise: false,
-                                pointwise: true,
-                                in_ch_offset: *in_ch_offset,
-                                in_byte_offset: 0,
-                                in_view_override: Some([out_dims[1], out_dims[2], valid_c]),
-                                dynamic_weight: Some((w_sid, dyn_wt_off, *scale_mul)),
-                            }),
+                let weights = eg.surface(w_sid);
+                let pitch = u64::from(weights.dims_nhwc[1]) * u64::from(weights.dims_nhwc[2]);
+                anyhow::ensure!(
+                    pitch == (*oc as u64).next_multiple_of(2),
+                    "{}: invalid dynamic weight pitch {pitch} for {oc} kernels", n.name
+                );
+                let dyn_wt_off = u32::try_from(
+                    u64::from(*wt_ch_offset) * pitch * weights.dtype.byte_width() as u64,
+                )?;
+                eg.nodes.push(EngineNode {
+                    id: eid,
+                    name: n.name.clone(),
+                    cna_core: Some(CnaCoreDesc {
+                        weight_surface: w_sid,
+                        bias_surface: w_sid,
+                        weight_layout: WeightLayout::CbufPointwise,
+                        stride: [1, 1],
+                        pads: [0, 0, 0, 0],
+                        is_deconv: false,
+                        depthwise: false,
+                        pointwise: true,
+                        in_ch_offset: *in_ch_offset,
+                        in_byte_offset: 0,
+                        in_view_override: Some([out_dims[1], out_dims[2], valid_c]),
+                        dynamic_weight: Some((w_sid, dyn_wt_off, *scale_mul)),
+                    }),
                     dpu: Some(DpuOp::ConvPost {
                         act: ActKind::None,
                         lut_id: None,

@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
+use crate::transformation::analysis::access;
 use crate::transformation::analysis::cbuf::{conv_wt_banks, feature_banks_64b, FEATURE_ATOMIC_SIZE, TOTAL_NBUF_BANKS};
-use crate::transformation::analysis::wrb::is_eligible_wrb_conv;
+use crate::transformation::analysis::wrb::{is_eligible_wrb_conv, wrb_compatible};
 use crate::ir::engine::SurfaceLayout;
 use crate::ir::graph::{DType, TensorId};
 use crate::transformation::analysis::cna::is_tight_rgb_conv;
@@ -24,7 +25,7 @@ use crate::ir::schedule::{
     ScheduledOpKind, ScheduledProgram, WrbInSpec, WrbOutSpec,
 };
 use crate::target::{SocKind, TargetSpec};
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 
 pub struct NbufWrbPass;
 
@@ -56,7 +57,12 @@ impl SchedulePass for NbufWrbPass {
         "NbufWrb"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, target: &TargetSpec) -> Result<()> {
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         if target.soc != SocKind::Rv1126b || prog.ops.len() < 2 {
             return Ok(());
         }
@@ -64,46 +70,8 @@ impl SchedulePass for NbufWrbPass {
         // Count how many scheduled ops read each tensor surface.
         let mut read_count: HashMap<usize, usize> = HashMap::new();
         for op in &prog.ops {
-            match &op.kind {
-                ScheduledOpKind::LutInit { .. } => continue,
-                ScheduledOpKind::Concat(c) => {
-                    for &inp in &c.inputs {
-                        *read_count.entry(inp).or_insert(0) += 1;
-                    }
-                }
-                ScheduledOpKind::SpatialConcat(sc) => {
-                    for &inp in &sc.inputs {
-                        *read_count.entry(inp).or_insert(0) += 1;
-                    }
-                }
-                ScheduledOpKind::AtomTranspose(at) => {
-                    for &inp in &at.inputs {
-                        *read_count.entry(inp).or_insert(0) += 1;
-                    }
-                }
-                ScheduledOpKind::SpatialScatter2D(sc) => {
-                    for &inp in &sc.inputs {
-                        *read_count.entry(inp).or_insert(0) += 1;
-                    }
-                }
-                ScheduledOpKind::Elementwise(ew) => {
-                    *read_count.entry(op.io.input_index).or_insert(0) += 1;
-                    if !ew.input_b_is_const {
-                        *read_count.entry(ew.input_b_index).or_insert(0) += 1;
-                    }
-                }
-                ScheduledOpKind::Conv(c) => {
-                    *read_count.entry(op.io.input_index).or_insert(0) += 1;
-                    if let Some((ew_idx, _, _)) = c.ew_add {
-                        *read_count.entry(ew_idx).or_insert(0) += 1;
-                    }
-                    if let Some((dw_idx, _)) = c.dynamic_weight {
-                        *read_count.entry(dw_idx).or_insert(0) += 1;
-                    }
-                }
-                _ => {
-                    *read_count.entry(op.io.input_index).or_insert(0) += 1;
-                }
+            for input in access::reads(op) {
+                *read_count.entry(input).or_insert(0) += 1;
             }
         }
 
@@ -151,8 +119,7 @@ impl SchedulePass for NbufWrbPass {
             let Some(cons_c) = is_eligible_wrb_conv(&prog.ops[next_i]) else {
                 continue;
             };
-            // Guard against Conv+LUT (e.g. GELU/SiLU) -> DWConv WRB hangs on RV1126B.
-            if prod_c.lut_id.is_some() && cons_c.depthwise {
+            if !wrb_compatible(&prog.ops[i], &prog.ops[next_i]) {
                 continue;
             }
             let Some(prod_wt_banks) = conv_wt_banks(&prog.ops[i], prod_c) else {
@@ -303,7 +270,8 @@ impl SchedulePass for NbufWrbPass {
                 };
             // Guard: don't clobber different LUTs between Prod and Cons.
             let lut_conflict = prod_lut.is_some() && cons_lut.is_some() && prod_lut != cons_lut;
-            if !prod_ok || !cons_ok || lut_conflict {
+            if !prod_ok || !cons_ok || lut_conflict
+                || !wrb_compatible(&prog.ops[i], &prog.ops[j]) {
                 i += 1;
                 continue;
             }
@@ -466,12 +434,7 @@ impl SchedulePass for NbufWrbPass {
                 && matches!(prog.ops[idx].kind, ScheduledOpKind::Conv(_))
                 && matches!(prog.ops[next_after].kind, ScheduledOpKind::MaxPool(_))
             {
-                let mp_in = prog.ops[next_after].io.input_index;
-                let mp_out = prog.ops[next_after].io.output_index;
-                let dep_on_conv = mp_in == prog.ops[idx].io.output_index
-                    || strip_j.is_some_and(|j| mp_in == prog.ops[j].io.output_index)
-                    || mp_out == prog.ops[idx].io.input_index
-                    || strip_j.is_some_and(|j| mp_out == prog.ops[j].io.input_index);
+                let independent = (idx..next_after).all(|k| access::independent(prog, k, next_after));
                 let conv_tasks = prog.ops[idx].tasks.len()
                     + strip_j.map_or(0, |j| prog.ops[j].tasks.len());
                 let mp_tasks = prog.ops[next_after].tasks.len();
@@ -482,7 +445,7 @@ impl SchedulePass for NbufWrbPass {
                 let has_trailing_task = prog.ops[next_after + 1..]
                     .iter()
                     .any(|o| !o.tasks.is_empty());
-                if !dep_on_conv && has_trailing_task && mp_tasks > 0 && conv_tasks >= mp_tasks {
+                if independent && has_trailing_task && mp_tasks > 0 && conv_tasks >= mp_tasks {
                     // Re-tile MaxPool along HEIGHT (keeping full `hw_max_ow` width bursts to
                     // preserve DDR burst efficiency) so `mp_tasks` closely matches `conv_tasks`
                     // and each PPU task finishes within its partner Conv task's window.

@@ -9,7 +9,7 @@ use crate::ir::schedule::{
     calc_raw_output_size, ScheduledOpKind, ScheduledProgram, ScratchBuf,
 };
 use crate::transformation::analysis::layout::nc1hwc2_bytes;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use crate::target::TargetSpec;
 use anyhow::Result;
 
@@ -22,7 +22,12 @@ impl SchedulePass for BufferAliasPass {
         "BufferAlias"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _target: &TargetSpec,
+        _: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
         let mut create_tensor = |idx: usize, size: usize| {
             if let Some(id) = prog.tensor_buf[idx] {
                 prog.scratch_bufs[id].size = prog.scratch_bufs[id].size.max(size);

@@ -2,12 +2,15 @@
 use super::*;
 use crate::backend::task_split::{split_tasks_f3, SplitTask};
 use crate::ir::{
-    engine::{EngineGraph, SurfaceLayout},
+    engine::{EngineGraph, EwBroadcast, LutId, SurfaceLayout},
     graph::{ActKind, DType, Graph},
     schedule::*,
 };
 use crate::target::TargetSpec;
-use crate::transformation::passes::SchedulePass;
+use crate::transformation::analysis::dependency::DependencyGraph;
+use crate::transformation::passes::arena_layout::{ArenaLayoutPass, ScratchLayoutPass};
+use crate::transformation::passes::sync::{PlanSyncPass, Wait};
+use crate::transformation::passes::{CommandPassManager, SchedulePass, SchedulePassManager};
 fn conv() -> ConvDesc {
     ConvDesc {
         is_deconv: false,
@@ -126,6 +129,78 @@ fn task(a: usize, b: usize, kind: ScheduledOpKind) -> ScheduledOp {
 }
 
 #[test]
+fn coissue_checks_auxiliary_reads_aliases_and_final_irq() {
+    let (e, g) = (EngineGraph::default(), Graph::default());
+    let mut p = program(&e, &g);
+    let mut c = conv();
+    c.dynamic_weight = Some((4, 0));
+    p.ops.push(task(0, 1, ScheduledOpKind::Conv(c)));
+    p.ops.push(task(
+        0,
+        2,
+        ScheduledOpKind::MaxPool(PoolDesc {
+            kw: 1,
+            kh: 1,
+            stride_y: 1,
+            stride_x: 1,
+            pad_left: 0,
+            pad_right: 0,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_val: 0,
+        }),
+    ));
+    p.ops[0].ppu_coissue_partner = Some(1);
+    assert!(VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+    p.ops.push(task(2, 3, ScheduledOpKind::Resize));
+    VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .unwrap();
+    p.tensor_buf[2] = Some(4);
+    assert!(VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+    p.tensor_buf[2] = Some(2);
+    p.scratch_bufs[2].arena_off = Some(16384 - 1);
+    assert!(VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+}
+
+#[test]
+fn no_reuse_without_owner_or_lut_load() {
+    let (e, g) = (EngineGraph::default(), Graph::default());
+    let mut p = program(&e, &g);
+    let mut c = conv();
+    c.lut_id = Some(LutId(0));
+    p.ops.push(task(0, 1, ScheduledOpKind::Conv(c)));
+    assert!(VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+    p.ops[0].kind = ScheduledOpKind::Conv(conv());
+    p.ops[0].tasks[0].num = 1;
+    assert!(VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+    p.ops[0].tasks[0].num = 0;
+    VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .unwrap();
+    let mut c = conv();
+    c.wrb_in = Some(WrbInSpec {
+        start_bank: 0,
+        bank_num: 1,
+        wt_start_bank: 6,
+    });
+    p.ops.push(task(1, 2, ScheduledOpKind::Conv(c)));
+    assert!(VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+}
+
+#[test]
 fn concat_tail_is_checked_against_allocation() {
     let (e, g) = (EngineGraph::default(), Graph::default());
     let mut p = program(&e, &g);
@@ -147,11 +222,127 @@ fn concat_tail_is_checked_against_allocation() {
     op.tasks = split_tasks_f3(&op.io, &op.kind, &TargetSpec::rv1126b());
     p.ops.push(op);
     p.scratch_bufs[3].size = 160 * 64;
-    assert!(VerifyTasksPass.run(&mut p, &TargetSpec::rv1126b()).is_err());
+    assert!(VerifyTasksPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
     p.scratch_bufs[3].size = 192 * 64;
-    VerifyTasksPass.run(&mut p, &TargetSpec::rv1126b()).unwrap();
+    VerifyTasksPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .unwrap();
     p.tensor_offsets[3] = 1;
-    assert!(VerifyTasksPass.run(&mut p, &TargetSpec::rv1126b()).is_err());
+    assert!(VerifyTasksPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
+}
+
+#[test]
+fn alias_keeps_the_original_writer_alive_until_the_read_completes() {
+    use crate::ir::engine::{EwOpKind, SurfaceId};
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(SurfaceId(0));
+    e.outputs.push(SurfaceId(4));
+    let mut p = program(&e, &g);
+    p.ops.push(task(0, 1, ScheduledOpKind::Resize));
+    let mut alias = task(
+        1,
+        2,
+        ScheduledOpKind::Elementwise(EwDesc {
+            op: EwOpKind::Max,
+            input_b_index: 1,
+            b_scale: 1.,
+            b_zp: 0,
+            broadcast: EwBroadcast::PerPixel,
+            a_ch_offset: 8,
+            b_ch_offset: 8,
+            input_b_is_const: false,
+            aliased: true,
+        }),
+    );
+    alias.io.output_channels = 8;
+    alias.tasks.clear();
+    p.ops.push(alias);
+    p.tensor_buf[2] = Some(1);
+    p.tensor_offsets[2] = 1024;
+    p.ops.push(task(0, 3, ScheduledOpKind::Resize));
+    p.ops.push(task(2, 4, ScheduledOpKind::Resize));
+    DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+    let base = p.scratch_bufs[1].arena_off.unwrap();
+    p.scratch_bufs[3].arena_off = Some(base + 2047);
+    assert!(DependencyGraph::build(&p).unwrap().bind(&p).is_err());
+    p.scratch_bufs[3].arena_off = Some(base + 2048);
+    DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+    // A separate write to the caller's input remains forbidden after its last use.
+    p.scratch_bufs[4].arena_off = Some(0);
+    assert!(DependencyGraph::build(&p).unwrap().bind(&p).is_err());
+}
+
+#[test]
+fn coissued_read_and_write_need_a_completion_boundary() {
+    use crate::ir::engine::SurfaceId;
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(SurfaceId(0));
+    let mut p = program(&e, &g);
+    p.ops.push(task(0, 1, ScheduledOpKind::Resize));
+    p.ops.push(task(1, 2, ScheduledOpKind::Conv(conv())));
+    p.ops.push(task(
+        0,
+        3,
+        ScheduledOpKind::MaxPool(PoolDesc {
+            kw: 1,
+            kh: 1,
+            stride_y: 1,
+            stride_x: 1,
+            pad_left: 0,
+            pad_right: 0,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_val: 0,
+        }),
+    ));
+    p.ops.push(task(2, 4, ScheduledOpKind::Resize));
+    p.scratch_bufs[3].arena_off = p.scratch_bufs[1].arena_off;
+    DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+    p.ops[1].ppu_coissue_partner = Some(2);
+    assert!(DependencyGraph::build(&p).unwrap().bind(&p).is_err());
+    p.scratch_bufs[3].arena_off = Some(3 * 16384);
+    DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+}
+
+#[test]
+fn lut_reload_requires_a_fence_and_matching_consumer() {
+    use crate::ir::engine::LutSpec;
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(crate::ir::engine::SurfaceId(0));
+    let id = e.intern_lut(LutSpec::from_act(ActKind::Silu).unwrap());
+    let mut p = program(&e, &g);
+    p.ops.push(task(0, 1, ScheduledOpKind::Conv(conv())));
+    p.ops.push(task(
+        2,
+        2,
+        ScheduledOpKind::LutInit {
+            lut_id: id,
+            sync_prev: false,
+        },
+    ));
+    let mut c = conv();
+    c.lut_id = Some(id);
+    p.ops.push(task(1, 2, ScheduledOpKind::Conv(c)));
+    let graph = crate::transformation::analysis::dependency::DependencyGraph::build(&p)
+        .unwrap()
+        .bind(&p)
+        .unwrap();
+    assert_eq!(
+        PlanSyncPass::plan(&graph).waits,
+        [Wait::None, Wait::BeforeLut, Wait::None]
+    );
+    assert!(graph.verify(2, false, false, &mut 0).is_err());
+    p.ops[1].kind = ScheduledOpKind::LutInit {
+        lut_id: id,
+        sync_prev: true,
+    };
+    VerifyScheduleResourcesPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .unwrap();
 }
 
 #[test]
@@ -166,13 +357,21 @@ fn shared_immutable_weights_must_be_exact_duplicates() {
         op.packed.weights = Some(vec![7; 128]);
         p.ops.push(op);
     }
-    VerifyArenaPass.run(&mut p, &TargetSpec::rv1126b()).unwrap();
+    VerifyArenaPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .unwrap();
     p.ops[1].packed.weight_arena_off = 64;
-    assert!(VerifyArenaPass.run(&mut p, &TargetSpec::rv1126b()).is_err());
+    assert!(VerifyArenaPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
     p.ops[1].packed.weight_arena_off = 128;
-    VerifyArenaPass.run(&mut p, &TargetSpec::rv1126b()).unwrap();
+    VerifyArenaPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .unwrap();
     p.ops[1].packed.weight_arena_off = 129;
-    assert!(VerifyArenaPass.run(&mut p, &TargetSpec::rv1126b()).is_err());
+    assert!(VerifyArenaPass
+        .run(&mut p, &TargetSpec::rv1126b(), &mut Default::default())
+        .is_err());
 }
 
 #[test]
@@ -207,4 +406,426 @@ fn register_limits_are_deferred_until_emission() {
     let mut passes = EnginePassManager::new();
     passes.add(VerifyEnginePass);
     passes.run(&mut engine, &target, false).unwrap();
+}
+
+#[test]
+fn linked_commands_report_the_failing_pass() {
+    use crate::backend::emit::EncodedCommands;
+    use rknpu_pac::f3 as pac;
+
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(crate::ir::engine::SurfaceId(0));
+    let mut p = program(&e, &g);
+    p.ops.push(task(0, 1, ScheduledOpKind::Resize));
+    p.task_offs = vec![0];
+    p.task_packed = vec![6];
+
+    let mut encoded = EncodedCommands::default();
+    encoded.tasks.resize(40, 0);
+    let mask = pac::global::operation_enable::W::reset()
+        .dpu_en(true)
+        .raw()
+        .unwrap();
+    encoded.tasks[8..12].copy_from_slice(&mask.to_le_bytes());
+    encoded.tasks[12..16].copy_from_slice(&0x300u32.to_le_bytes());
+    encoded.tasks[24..28].copy_from_slice(&2u32.to_le_bytes());
+    encoded.registers = [
+        pac::pack_word(pac::TARGET_PC_SYNC, 8, 1),
+        pac::pack_word(pac::TARGET_PC, pac::pc::base_address::ADDR, 0),
+        pac::pack_word(pac::TARGET_PC, pac::pc::register_amounts::ADDR, 0),
+        pac::pack_word(pac::TARGET_PC_SYNC, 0, 0),
+        pac::pack_word(
+            pac::TARGET_GLOBAL,
+            pac::global::operation_enable::ADDR,
+            mask,
+        ),
+        0,
+    ]
+    .into_iter()
+    .flat_map(u64::to_le_bytes)
+    .collect();
+
+    let mut passes = CommandPassManager::default();
+    passes.add(VerifyCommandChainPass);
+    passes.add(VerifyCommandFencesPass::new(
+        DependencyGraph::build(&p).unwrap().bind(&p).unwrap(),
+    ));
+    passes.run(&p, &encoded, false).unwrap();
+    encoded.tasks[12] = 1;
+    let err = passes.run(&p, &encoded, false).unwrap_err();
+    assert!(err.to_string().contains("CommandPass::VerifyCommandChain"));
+    encoded.tasks[12] = 0;
+    encoded.registers[..8].fill(0);
+    let err = passes.run(&p, &encoded, false).unwrap_err();
+    assert!(err.to_string().contains("CommandPass::VerifyCommandFences"));
+}
+
+fn pool() -> ScheduledOpKind {
+    ScheduledOpKind::MaxPool(PoolDesc {
+        kw: 1,
+        kh: 1,
+        stride_y: 1,
+        stride_x: 1,
+        pad_left: 0,
+        pad_right: 0,
+        pad_top: 0,
+        pad_bottom: 0,
+        pad_val: 0,
+    })
+}
+
+fn pointwise(x: usize) -> ScheduledOpKind {
+    ScheduledOpKind::Elementwise(EwDesc {
+        op: crate::ir::engine::EwOpKind::Max,
+        input_b_index: x,
+        b_scale: 1.,
+        b_zp: 0,
+        broadcast: EwBroadcast::PerPixel,
+        a_ch_offset: 0,
+        b_ch_offset: 0,
+        input_b_is_const: false,
+        aliased: false,
+    })
+}
+
+#[test]
+fn reuse_waits_for_the_last_reader_and_decoded_dma_must_match() {
+    use rknpu_pac::f3 as pac;
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(crate::ir::engine::SurfaceId(0));
+    let mut p = program(&e, &g);
+    p.ops = vec![
+        task(0, 1, pointwise(0)),
+        task(1, 2, pool()),
+        task(0, 3, pointwise(0)),
+    ];
+    let plan = |p: &ScheduledProgram<'_>| {
+        PlanSyncPass::plan(&DependencyGraph::build(p).unwrap().bind(p).unwrap()).waits
+    };
+    let base = p.scratch_bufs[1].arena_off.unwrap();
+    p.scratch_bufs[3].arena_off = Some(base + 2048);
+    assert_eq!(plan(&p), [Wait::None, Wait::BeforeConfig, Wait::None]);
+    p.scratch_bufs[3].arena_off = Some(base + 2047);
+    assert_eq!(
+        plan(&p),
+        [Wait::None, Wait::BeforeConfig, Wait::BeforeConfig]
+    );
+    p.ops[2].kind = pool();
+    assert_eq!(plan(&p), [Wait::None, Wait::BeforeConfig, Wait::None]);
+    p.ops[2].kind = pointwise(0);
+    for buf in &mut p.scratch_bufs {
+        buf.arena_off = None;
+        buf.size = 512 * 1024;
+    }
+    let target = TargetSpec::rv1126b();
+    let mut spm = SchedulePassManager::new();
+    spm.add(ScratchLayoutPass);
+    spm.add(PlanSyncPass);
+    spm.add(ArenaLayoutPass { fp16_io: false });
+    spm.add(VerifyCommandLayoutPass);
+    spm.add(VerifyArenaPass);
+    spm.add(VerifyDependenciesPass);
+    let analyses = spm.run(&mut p, &target, false).unwrap();
+    let (graph, plan) = analyses.into_commands(p.scratch_offset).unwrap();
+    assert_eq!(p.tensor_addr(1), p.tensor_addr(3));
+    let mut encoded = crate::backend::emit::encode_commands(&p, &target, false, &plan).unwrap();
+    let mut checks = CommandPassManager::default();
+    checks.add(VerifyCommandChainPass);
+    checks.add(VerifyCommandFencesPass::new(graph));
+    checks.add(VerifyCommandBindingsPass);
+    checks.run(&p, &encoded, false).unwrap();
+    let mut passes = CommandPassManager::default();
+    passes.add(VerifyCommandChainPass);
+    passes.add(VerifyCommandFencesPass::new(
+        DependencyGraph::build(&p).unwrap().bind(&p).unwrap(),
+    ));
+    passes.add(VerifyCommandBindingsPass);
+    let off = p.task_offs[2] as usize;
+    let sync = pac::pack_word(pac::TARGET_PC_SYNC, 8, 1).to_le_bytes();
+    assert_eq!(encoded.registers[off..off + 8], sync);
+    encoded.registers[off..off + 8].fill(0);
+    let err = passes.run(&p, &encoded, false).unwrap_err();
+    assert!(format!("{err:#}").contains("War"), "{err:#}");
+    encoded.registers[off..off + 8].copy_from_slice(&sync);
+    let dst = encoded.registers[off..]
+        .chunks_exact_mut(8)
+        .find(|w| {
+            let (t, r, _) = pac::unpack_word(u64::from_le_bytes(w[..].try_into().unwrap()));
+            t == pac::TARGET_DPU && r == pac::dpu::dst_base_addr::ADDR
+        })
+        .unwrap();
+    dst.copy_from_slice(
+        &pac::pack_word(
+            pac::TARGET_DPU,
+            pac::dpu::dst_base_addr::ADDR,
+            p.tensor_addr(0),
+        )
+        .to_le_bytes(),
+    );
+    let err = passes.run(&p, &encoded, false).unwrap_err();
+    assert!(format!("{err:#}").contains("DMA binding"), "{err:#}");
+}
+
+#[test]
+fn one_wait_covers_prior_writes_but_not_a_later_producer() {
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(crate::ir::engine::SurfaceId(0));
+    let mut p = program(&e, &g);
+    p.ops = vec![
+        task(0, 1, pool()),
+        task(1, 2, pointwise(1)),
+        task(1, 3, pointwise(1)),
+        task(3, 4, pool()),
+    ];
+    let graph = DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+    assert_eq!(
+        PlanSyncPass::plan(&graph).waits,
+        [
+            Wait::None,
+            Wait::BeforeConfig,
+            Wait::None,
+            Wait::BeforeConfig
+        ]
+    );
+    let mut drained = 0;
+    graph.verify(2, true, false, &mut drained).unwrap();
+    graph.verify(3, false, false, &mut drained).unwrap();
+    assert!(graph.verify(4, false, false, &mut drained).is_err());
+}
+
+#[test]
+fn a_partial_overwrite_preserves_the_other_writer_ranges() {
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(crate::ir::engine::SurfaceId(0));
+    let mut p = program(&e, &g);
+    p.ops = vec![
+        task(0, 1, pool()),
+        task(0, 2, pool()),
+        task(0, 3, pointwise(0)),
+    ];
+    // Leave a gap after the pinned graph input.
+    p.scratch_bufs[1].arena_off = Some(32768);
+    // Replace the middle 1024 bytes, then touch both surviving fragments.
+    p.ops[1].io.output_channels = 8;
+    let base = p.scratch_bufs[1].arena_off.unwrap();
+    p.scratch_bufs[2].arena_off = Some(base + 512);
+    for address in [base - 2047, base + 2047] {
+        p.scratch_bufs[3].arena_off = Some(address);
+        let graph = DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+        assert_eq!(
+            PlanSyncPass::plan(&graph).waits,
+            [Wait::None, Wait::None, Wait::BeforeConfig]
+        );
+        let err = graph.verify(3, false, false, &mut 0).unwrap_err();
+        assert!(err.to_string().contains("Waw s1"), "{err:#}");
+    }
+}
+
+#[test]
+fn unpool_exit_and_lut_reload_share_one_early_wait() {
+    use crate::ir::engine::{LutSpec, SurfaceId};
+    use rknpu_pac::f3 as pac;
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(SurfaceId(0));
+    let id = e.intern_lut(LutSpec::from_act(ActKind::Silu).unwrap());
+    let mut p = program(&e, &g);
+    let mut resize = task(0, 1, ScheduledOpKind::Resize);
+    resize.io.output_width *= 2;
+    resize.io.output_height *= 2;
+    p.ops = vec![
+        resize,
+        task(
+            2,
+            2,
+            ScheduledOpKind::LutInit {
+                lut_id: id,
+                sync_prev: true,
+            },
+        ),
+    ];
+    for buf in &mut p.scratch_bufs {
+        buf.arena_off = None;
+    }
+    let target = TargetSpec::rv1126b();
+    let mut spm = SchedulePassManager::new();
+    spm.add(ScratchLayoutPass);
+    spm.add(PlanSyncPass);
+    spm.add(ArenaLayoutPass { fp16_io: false });
+    spm.add(VerifyCommandLayoutPass);
+    spm.add(VerifyArenaPass);
+    spm.add(VerifyDependenciesPass);
+    let analyses = spm.run(&mut p, &target, false).unwrap();
+    let (graph, plan) = analyses.into_commands(p.scratch_offset).unwrap();
+    assert_eq!(plan.waits, [Wait::BeforeConfig, Wait::BeforeConfig]);
+    let encoded = crate::backend::emit::encode_commands(&p, &target, false, &plan).unwrap();
+    let mut checks = CommandPassManager::default();
+    checks.add(VerifyCommandChainPass);
+    checks.add(VerifyCommandFencesPass::new(graph));
+    checks.add(VerifyCommandBindingsPass);
+    checks.run(&p, &encoded, false).unwrap();
+    let wait = pac::pack_word(pac::TARGET_PC_SYNC, 8, 1).to_le_bytes();
+    for (&off, &count) in p.task_offs.iter().zip(&p.task_packed) {
+        let start = off as usize;
+        let words = &encoded.registers[start..start + count as usize * 8];
+        assert_eq!(words[..8], wait);
+        assert_eq!(words.chunks_exact(8).filter(|w| *w == wait).count(), 1);
+    }
+}
+
+#[test]
+fn first_lut_load_ignores_legacy_sync_hint() {
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    let id = e.intern_lut(crate::ir::engine::LutSpec::from_act(ActKind::Silu).unwrap());
+    let mut p = program(&e, &g);
+    p.ops.push(task(
+        0,
+        0,
+        ScheduledOpKind::LutInit {
+            lut_id: id,
+            sync_prev: true,
+        },
+    ));
+    let graph = DependencyGraph::build(&p).unwrap().bind(&p).unwrap();
+    assert_eq!(PlanSyncPass::plan(&graph).waits, [Wait::None]);
+}
+
+#[test]
+fn fully_reused_bottom_window_reloads_at_the_input_base() {
+    let mut x = io();
+    x.input_width = 56;
+    x.output_width = 56;
+    x.input_height = 56;
+    x.output_height = 56;
+    x.input_channels = 144;
+    x.output_channels = 144;
+    let mut c = conv();
+    c.depthwise = true;
+    c.weights_width = 3;
+    c.weights_height = 3;
+    c.pads = [1; 4];
+    let tasks = split_tasks_f3(&x, &ScheduledOpKind::Conv(c), &TargetSpec::rv1126b());
+    let t = tasks.last().unwrap();
+    assert_eq!(t.input_height, 2);
+    assert_eq!(t.staged_rows, t.input_height);
+    assert_eq!(t.input_offset, 54 * 56 * 16);
+    assert_eq!(t.cbuf_input_row_start, 0);
+    assert_eq!(t.cbuf_reuse_row, 0);
+}
+
+#[test]
+fn partial_kernel_group_uses_the_packed_pair_count() {
+    use crate::transformation::analysis::cbuf::{ring_fits, weight_group_bytes};
+    let mut x = io();
+    x.input_dtype = DType::Int8;
+    x.output_dtype = DType::Int8;
+    x.input_channels = 1024;
+    let mut c = conv();
+    c.weights_width = 3;
+    c.weights_height = 3;
+    for (oc, kernels, fits) in [
+        (15, 16, true),
+        (16, 16, true),
+        (21, 22, false),
+        (33, 32, false),
+    ] {
+        x.output_channels = oc;
+        let group = weight_group_bytes(&x, &c);
+        assert_eq!(group, kernels * 1024 * 9);
+        assert_eq!(ring_fits(group, false, 4), fits);
+    }
+}
+
+#[test]
+fn spatial_slice_chunks_use_independent_source_and_destination_pitches() {
+    let mut x = io();
+    x.input_channels = 8193;
+    x.output_channels = 8193;
+    let kind = ScheduledOpKind::SpatialSlice(SpatialSliceDesc {
+        start: 3,
+        len: 4,
+        src_surf: 64,
+    });
+    let tasks = split_tasks_f3(&x, &kind, &TargetSpec::rv1126b());
+    assert_eq!(tasks.len(), 3);
+    for (i, tile) in tasks.iter().enumerate() {
+        assert_eq!(tile.input_offset, i as u32 * 8192 * 64 + 3 * 16);
+        assert_eq!(tile.output_offset, i as u32 * 8192 * 4);
+    }
+    assert_eq!(tasks[2].input_banks, 1);
+    let invalid = ScheduledOpKind::SpatialSlice(SpatialSliceDesc {
+        start: 61,
+        len: 4,
+        src_surf: 64,
+    });
+    assert!(split_tasks_f3(&x, &invalid, &TargetSpec::rv1126b()).is_empty());
+}
+
+#[test]
+fn per_pixel_tasks_advance_both_operands_and_output_by_whole_surfaces() {
+    let kind = ScheduledOpKind::Elementwise(EwDesc {
+        op: crate::ir::engine::EwOpKind::Sub,
+        input_b_index: 1,
+        b_scale: 1.0,
+        b_zp: 0,
+        broadcast: EwBroadcast::PerPixel,
+        a_ch_offset: 0,
+        b_ch_offset: 0,
+        input_b_is_const: false,
+        aliased: false,
+    });
+    let mut x = io();
+    x.input_channels = 18710;
+    x.output_channels = x.input_channels;
+    for dtype in [DType::Int8, DType::Fp16] {
+        x.input_dtype = dtype;
+        x.output_dtype = dtype;
+        let tasks = split_tasks_f3(&x, &kind, &TargetSpec::rv1126b());
+        let stride = x.output_width * x.output_height * dtype.byte_width() as u32;
+        assert_eq!(tasks.len(), 3);
+        for (i, task) in tasks.iter().enumerate() {
+            assert_eq!(task.input_offset, i as u32 * 8192 * stride);
+            assert_eq!(task.output_offset, task.input_offset);
+            assert_eq!(task.input_banks, [8192, 8192, 2326][i]);
+        }
+    }
+}
+
+#[test]
+fn schedule_pipeline_reports_missing_prerequisites() {
+    let (e, g) = (EngineGraph::default(), Graph::default());
+    let mut p = program(&e, &g);
+    let target = TargetSpec::rv1126b();
+    let mut spm = SchedulePassManager::new();
+    spm.add(PlanSyncPass);
+    let err = spm.run(&mut p, &target, false).err().unwrap();
+    assert!(format!("{err:#}").contains("run ScratchLayout first"));
+
+    let mut spm = SchedulePassManager::new();
+    spm.add(ScratchLayoutPass);
+    spm.add(ArenaLayoutPass { fp16_io: false });
+    let err = spm.run(&mut p, &target, false).err().unwrap();
+    assert!(format!("{err:#}").contains("run PlanSync first"));
+}
+
+#[test]
+fn resplitting_invalidates_dependencies_and_sync_together() {
+    use crate::transformation::passes::task_split::TaskSplitPass;
+    let (mut e, g) = (EngineGraph::default(), Graph::default());
+    e.inputs.push(crate::ir::engine::SurfaceId(0));
+    let mut p = program(&e, &g);
+    p.ops.push(task(0, 1, pointwise(0)));
+    let target = TargetSpec::rv1126b();
+    let mut spm = SchedulePassManager::new();
+    spm.add(ScratchLayoutPass);
+    spm.add(PlanSyncPass);
+    spm.add(TaskSplitPass);
+    let analyses = spm.run(&mut p, &target, false).unwrap();
+    assert!(analyses.dependencies().is_err());
+    assert!(analyses.sync().is_err());
+
+    spm.add(ScratchLayoutPass);
+    spm.add(PlanSyncPass);
+    let analyses = spm.run(&mut p, &target, false).unwrap();
+    assert!(analyses.dependencies().is_ok());
+    assert_eq!(analyses.sync().unwrap().waits, [Wait::None]);
 }

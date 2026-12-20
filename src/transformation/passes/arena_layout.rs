@@ -1,15 +1,148 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Mid-end pass: contiguous 4-arena DDR layout (RegCmd, Misc, Weights, Scratch)
-//! with linear-scan best-fit liveness reuse for Scratch buffers > 16 MB.
+//! with dependency-aware scratch reuse.
 
 use crate::backend::coefs::{align_up, coef_table_bytes, scale_table_bytes};
 use crate::backend::regcmd::{emit_regcmd_f3, EmitCtx, RegCmdAddrs};
 use crate::ir::schedule::{ScheduledOpKind, ScheduledProgram, ALIGN_ARENA};
-use crate::transformation::passes::SchedulePass;
 use crate::target::TargetSpec;
+use crate::transformation::analysis::dependency::DependencyGraph;
+use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use anyhow::{Context, Result};
 
-pub struct ArenaLayoutPass {
+use super::sync::Wait;
+
+pub(crate) struct ScratchLayoutPass;
+
+impl SchedulePass for ScratchLayoutPass {
+    fn name(&self) -> &'static str {
+        "ScratchLayout"
+    }
+
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _: &TargetSpec,
+        analyses: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
+        // Place relative to zero first. Reuse edges determine command lengths,
+        // which in turn determine the absolute scratch base.
+        let graph = DependencyGraph::build(prog)?;
+        let num_surfaces = prog.tensor_buf.len();
+        let mut raw_scr_total: usize = 0;
+        {
+            let mut seen = vec![false; prog.scratch_bufs.len()];
+            for idx in 0..num_surfaces {
+                if let Some(buf_id) = prog.tensor_buf[idx] {
+                    if !seen[buf_id] {
+                        seen[buf_id] = true;
+                        raw_scr_total += align_up(prog.scratch_bufs[buf_id].size, ALIGN_ARENA);
+                    }
+                }
+            }
+        }
+
+        prog.internal_size = if raw_scr_total <= 1024 * 1024 {
+            let mut scr_cursor: u32 = 0;
+            for idx in 0..num_surfaces {
+                if let Some(buf_id) = prog.tensor_buf[idx] {
+                    if prog.scratch_bufs[buf_id].arena_off.is_none() {
+                        prog.scratch_bufs[buf_id].arena_off = Some(scr_cursor);
+                        scr_cursor += align_up(prog.scratch_bufs[buf_id].size, ALIGN_ARENA) as u32;
+                    }
+                }
+            }
+            align_up(scr_cursor as usize, ALIGN_ARENA) as u32
+        } else {
+            let n_bufs = prog.scratch_bufs.len();
+            let (first_use, last_use) = graph.allocation_intervals(n_bufs);
+            let active_bufs: Vec<usize> = (0..n_bufs)
+                .filter(|&bid| first_use[bid] != usize::MAX)
+                .collect();
+
+            // Evaluate both Greedy-by-Size (TFLite/TVM style, minimizes fragmentation) and
+            // Greedy-by-Birth-Time, and pick whichever yields the lower peak scratch arena.
+            let pack = |order: &[usize]| -> (Vec<(usize, u32)>, u32) {
+                let mut placed: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(order.len());
+                let mut offsets: Vec<(usize, u32)> = Vec::with_capacity(order.len());
+                let mut peak: u32 = 0;
+                for &bid in order {
+                    let start_t = first_use[bid];
+                    let end_t = last_use[bid];
+                    let sz = align_up(prog.scratch_bufs[bid].size, ALIGN_ARENA) as u32;
+                    let mut busy: Vec<(u32, u32)> = placed
+                        .iter()
+                        .filter(|&&(_, _, fu, lu)| fu <= end_t && lu >= start_t)
+                        .map(|&(off, s, _, _)| (off, off + s))
+                        .collect();
+                    busy.sort_by_key(|&(s, _)| s);
+                    let mut cand: u32 = 0;
+                    for (bs, be) in busy {
+                        if cand + sz <= bs {
+                            break;
+                        }
+                        if be > cand {
+                            cand = be;
+                        }
+                    }
+                    offsets.push((bid, cand));
+                    placed.push((cand, sz, start_t, end_t));
+                    peak = peak.max(cand + sz);
+                }
+                (offsets, peak)
+            };
+
+            let mut by_size = active_bufs.clone();
+            by_size.sort_by(|&a, &b| {
+                prog.scratch_bufs[b]
+                    .size
+                    .cmp(&prog.scratch_bufs[a].size)
+                    .then_with(|| first_use[a].cmp(&first_use[b]))
+            });
+            let mut by_birth = active_bufs;
+            by_birth.sort_by(|&a, &b| {
+                first_use[a]
+                    .cmp(&first_use[b])
+                    .then_with(|| prog.scratch_bufs[b].size.cmp(&prog.scratch_bufs[a].size))
+            });
+
+            let (offs_sz, peak_sz) = pack(&by_size);
+            let (offs_bt, peak_bt) = pack(&by_birth);
+            let (best_offs, peak) = if peak_sz <= peak_bt {
+                (offs_sz, peak_sz)
+            } else {
+                (offs_bt, peak_bt)
+            };
+            for (bid, cand) in best_offs {
+                prog.scratch_bufs[bid].arena_off = Some(cand);
+            }
+            align_up(peak as usize, ALIGN_ARENA) as u32
+        };
+
+        // LutInit runs a dummy one-atom RDMA/WDMA transaction. Its logical
+        // output may be WRB-only or still live during a hoisted load.
+        if prog
+            .ops
+            .iter()
+            .any(|op| matches!(op.kind, ScheduledOpKind::LutInit { .. }))
+        {
+            prog.internal_size = prog
+                .internal_size
+                .checked_add(ALIGN_ARENA as u32)
+                .ok_or_else(|| anyhow::anyhow!("LUT scratch overflow"))?;
+        }
+        // WRB-only surfaces have no DDR transaction but still need a binding.
+        for buf in &mut prog.scratch_bufs {
+            if buf.arena_off.is_none() {
+                buf.arena_off = Some(0);
+            }
+        }
+        analyses.set_dependencies(graph.bind(prog)?);
+        Ok(())
+    }
+}
+
+pub(crate) struct ArenaLayoutPass {
     pub fp16_io: bool,
 }
 
@@ -18,9 +151,18 @@ impl SchedulePass for ArenaLayoutPass {
         "ArenaLayout"
     }
 
-    fn run(&self, prog: &mut ScheduledProgram<'_>, _target: &TargetSpec) -> Result<()> {
-        let num_ops = prog.ops.len();
+    fn preserves_dependencies(&self) -> bool {
+        true
+    }
 
+    fn run(
+        &self,
+        prog: &mut ScheduledProgram<'_>,
+        _: &TargetSpec,
+        analyses: &mut ScheduleAnalysisManager,
+    ) -> Result<()> {
+        let plan = analyses.sync()?;
+        let num_ops = prog.ops.len();
         // 1. Measure per-task packed RegCmd lengths & offsets
         let mut total_u64: u32 = 0;
         let dummy_addrs = RegCmdAddrs {
@@ -31,22 +173,18 @@ impl SchedulePass for ArenaLayoutPass {
             bias_addr: 0,
             dcomp: None,
         };
-        let mut prev_was_resize = false;
-        for ((op_i, task_k), coissue) in prog.emit_task_schedule() {
+        for (step, ((op_i, task_k), coissue)) in prog.emit_task_schedule().into_iter().enumerate() {
             let op = &prog.ops[op_i];
             let task = &op.tasks[task_k];
-            let is_resize = matches!(op.kind, ScheduledOpKind::Resize);
             let ctx = EmitCtx {
                 luts: &prog.eng.luts,
                 fp16_io: self.fp16_io,
                 is_last_op: op_i + 1 == num_ops,
-                sync_before: prev_was_resize && !is_resize,
+                wait: plan.waits[step],
             };
-            prev_was_resize = is_resize;
-            let mut raw_u64 =
-                emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx)
-                    .with_context(|| format!("RegCmd op {op_i}, tile {task_k}"))?
-                    .len() as u32;
+            let mut raw_u64 = emit_regcmd_f3(&op.io, &op.kind, task, &dummy_addrs, &ctx)
+                .with_context(|| format!("RegCmd op {op_i}, tile {task_k}"))?
+                .len() as u32;
             if let Some((mp_i, mp_k)) = coissue {
                 let mp_op = &prog.ops[mp_i];
                 let mp_task = &mp_op.tasks[mp_k];
@@ -54,12 +192,11 @@ impl SchedulePass for ArenaLayoutPass {
                     luts: &prog.eng.luts,
                     fp16_io: self.fp16_io,
                     is_last_op: false,
-                    sync_before: false,
+                    wait: Wait::None,
                 };
-                let mp_u64 =
-                    emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &dummy_addrs, &mp_ctx)
-                        .with_context(|| format!("RegCmd op {mp_i}, tile {mp_k}"))?
-                        .len() as u32;
+                let mp_u64 = emit_regcmd_f3(&mp_op.io, &mp_op.kind, mp_task, &dummy_addrs, &mp_ctx)
+                    .with_context(|| format!("RegCmd op {mp_i}, tile {mp_k}"))?
+                    .len() as u32;
                 // Co-issued PPU drops its own GLOBAL_OP_EN (combined into primary's)
                 raw_u64 += mp_u64.saturating_sub(1);
             }
@@ -142,164 +279,15 @@ impl SchedulePass for ArenaLayoutPass {
         prog.weight_size = align_up(wt_cursor as usize, ALIGN_ARENA) as u32;
         prog.scratch_offset = prog.regcmd_size + prog.misc_size + prog.weight_size;
 
-        // 4. Scratch arena (linear-scan best-fit liveness reuse when raw > 16 MB)
-        let num_surfaces = prog.eng.surfaces.len();
-        let mut raw_scr_total: usize = 0;
-        {
-            let mut seen = vec![false; prog.scratch_bufs.len()];
-            for idx in 0..num_surfaces {
-                if let Some(buf_id) = prog.tensor_buf[idx] {
-                    if !seen[buf_id] {
-                        seen[buf_id] = true;
-                        raw_scr_total += align_up(prog.scratch_bufs[buf_id].size, ALIGN_ARENA);
-                    }
-                }
+        for buf in &mut prog.scratch_bufs {
+            if let Some(off) = buf.arena_off {
+                buf.arena_off = Some(
+                    prog.scratch_offset
+                        .checked_add(off)
+                        .context("scratch address overflow")?,
+                );
             }
         }
-
-        prog.internal_size = if raw_scr_total <= 1024 * 1024 {
-            let mut scr_cursor: u32 = 0;
-            for idx in 0..num_surfaces {
-                if let Some(buf_id) = prog.tensor_buf[idx] {
-                    if prog.scratch_bufs[buf_id].arena_off.is_none() {
-                        prog.scratch_bufs[buf_id].arena_off =
-                            Some(prog.scratch_offset + scr_cursor);
-                        scr_cursor +=
-                            align_up(prog.scratch_bufs[buf_id].size, ALIGN_ARENA) as u32;
-                    }
-                }
-            }
-            align_up(scr_cursor as usize, ALIGN_ARENA) as u32
-        } else {
-            let n_bufs = prog.scratch_bufs.len();
-            let mut first_use = vec![usize::MAX; n_bufs];
-            let mut last_use = vec![0usize; n_bufs];
-            let mut mark = |tidx: usize, step: usize| {
-                if let Some(bid) = prog.tensor_buf[tidx] {
-                    first_use[bid] = first_use[bid].min(step);
-                    last_use[bid] = last_use[bid].max(step);
-                }
-            };
-            let end_step = prog.ops.len() + 1;
-            // Pin graph inputs for the entire execution lifetime so intermediate ops
-            // never overwrite the caller's input buffer across repeated inferences.
-            for &inp in &prog.eng.inputs {
-                mark(inp.0, 0);
-                mark(inp.0, end_step);
-            }
-            for (op_i, op) in prog.ops.iter().enumerate() {
-                match &op.kind {
-                    ScheduledOpKind::LutInit { .. } => continue,
-                    ScheduledOpKind::Concat(c) => {
-                        for &ci in &c.inputs {
-                            mark(ci, op_i);
-                        }
-                    }
-                    ScheduledOpKind::SpatialConcat(sc) => {
-                        for &ci in &sc.inputs {
-                            mark(ci, op_i);
-                        }
-                    }
-                    ScheduledOpKind::AtomTranspose(at) => {
-                        for &ci in &at.inputs {
-                            mark(ci, op_i);
-                        }
-                    }
-                    ScheduledOpKind::SpatialScatter2D(sc) => {
-                        for &ci in &sc.inputs {
-                            mark(ci, op_i);
-                        }
-                    }
-                    ScheduledOpKind::Elementwise(ew) => {
-                        mark(op.io.input_index, op_i);
-                        if !ew.input_b_is_const {
-                            mark(ew.input_b_index, op_i);
-                        }
-                    }
-                    ScheduledOpKind::Conv(c) => {
-                        mark(op.io.input_index, op_i);
-                        if let Some((wt_idx, _)) = c.dynamic_weight {
-                            mark(wt_idx, op_i);
-                        }
-                        if let Some((b_idx, _, _)) = c.ew_add {
-                            mark(b_idx, op_i);
-                        }
-                    }
-                    _ => mark(op.io.input_index, op_i),
-                }
-                mark(op.io.output_index, op_i);
-                if let Some(mp_i) = op.ppu_coissue_partner {
-                    mark(prog.ops[mp_i].io.input_index, op_i);
-                    mark(prog.ops[mp_i].io.output_index, op_i);
-                }
-            }
-            for &out in &prog.eng.outputs {
-                mark(out.0, end_step);
-            }
-
-            let active_bufs: Vec<usize> = (0..n_bufs)
-                .filter(|&bid| first_use[bid] != usize::MAX)
-                .collect();
-
-            // Evaluate both Greedy-by-Size (TFLite/TVM style, minimizes fragmentation) and
-            // Greedy-by-Birth-Time, and pick whichever yields the lower peak scratch arena.
-            let pack = |order: &[usize]| -> (Vec<(usize, u32)>, u32) {
-                let mut placed: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(order.len());
-                let mut offsets: Vec<(usize, u32)> = Vec::with_capacity(order.len());
-                let mut peak: u32 = 0;
-                for &bid in order {
-                    let start_t = first_use[bid];
-                    let end_t = last_use[bid];
-                    let sz = align_up(prog.scratch_bufs[bid].size, ALIGN_ARENA) as u32;
-                    let mut busy: Vec<(u32, u32)> = placed
-                        .iter()
-                        .filter(|&&(_, _, fu, lu)| fu <= end_t && lu >= start_t)
-                        .map(|&(off, s, _, _)| (off, off + s))
-                        .collect();
-                    busy.sort_by_key(|&(s, _)| s);
-                    let mut cand: u32 = 0;
-                    for (bs, be) in busy {
-                        if cand + sz <= bs {
-                            break;
-                        }
-                        if be > cand {
-                            cand = be;
-                        }
-                    }
-                    offsets.push((bid, cand));
-                    placed.push((cand, sz, start_t, end_t));
-                    peak = peak.max(cand + sz);
-                }
-                (offsets, peak)
-            };
-
-            let mut by_size = active_bufs.clone();
-            by_size.sort_by(|&a, &b| {
-                prog.scratch_bufs[b]
-                    .size
-                    .cmp(&prog.scratch_bufs[a].size)
-                    .then_with(|| first_use[a].cmp(&first_use[b]))
-            });
-            let mut by_birth = active_bufs;
-            by_birth.sort_by(|&a, &b| {
-                first_use[a]
-                    .cmp(&first_use[b])
-                    .then_with(|| prog.scratch_bufs[b].size.cmp(&prog.scratch_bufs[a].size))
-            });
-
-            let (offs_sz, peak_sz) = pack(&by_size);
-            let (offs_bt, peak_bt) = pack(&by_birth);
-            let (best_offs, peak) = if peak_sz <= peak_bt {
-                (offs_sz, peak_sz)
-            } else {
-                (offs_bt, peak_bt)
-            };
-            for (bid, cand) in best_offs {
-                prog.scratch_bufs[bid].arena_off = Some(prog.scratch_offset + cand);
-            }
-            align_up(peak as usize, ALIGN_ARENA) as u32
-        };
-
         Ok(())
     }
 }
