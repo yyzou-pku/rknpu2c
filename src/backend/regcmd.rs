@@ -2238,8 +2238,7 @@ fn emit_conv_normal(
                 .wrb_limit_entry(|w| w.bank_num(wo.bank_num).end_bank(end_bank));
         }
 
-        let out_fp16 = (ctx.fp16_io && ctx.is_last_op)
-            || io.output_dtype == crate::ir::graph::DType::Fp16;
+        let out_fp16 = io.output_dtype == crate::ir::graph::DType::Fp16;
         cmd.dpu().feature_mode_cfg(|w| {
             w.tp_en(true)
                 .conv_mode(dw as u32)
@@ -2340,9 +2339,9 @@ fn emit_conv_normal(
                 }
             };
             let (fmul, tot_sh) = quantize_ratio_f64(fp_ratio, 40);
-            let fp_sh = tot_sh.min(14);
+            let fp_sh = tot_sh.min(25);
             let int_sh = tot_sh - fp_sh;
-            cmd.dpu().out_cvt_offset_raw(0);
+            cmd.dpu().out_cvt_offset_raw(1); // F3 I8->FP16 requires 1 so exact zero converts to 0.0 instead of +Inf/NaN
             cmd.dpu().out_cvt_scale(|w| w.bit16(true).bits15_0(fmul));
             cmd.dpu().out_cvt_shift_raw((((fp_sh as u32) & 0xff) << 12) | ((int_sh as u32) & 0xfff));
         } else {
@@ -2474,6 +2473,7 @@ pub fn validate_op_dtypes_f3(io: &TensorIoMeta, kind: &ScheduledOpKind) -> anyho
                 && !conv.is_deconv
                 && conv.dynamic_weight.is_none()
                 && conv.ew_add.is_none()
+                && io.output_channels <= 16
             {
                 Ok(())
             } else if in_dt == DType::Fp16 && out_dt == DType::Fp16 {

@@ -55,6 +55,25 @@ impl<'a> ImportCtx<'a> {
             }
         }
 
+        // Propagate known shapes bidirectionally across QuantizeLinear / DequantizeLinear
+        // chains so QDQ models without optional `graph.value_info` still preserve graph I/O shapes.
+        for _ in 0..2 {
+            for n in &og.node {
+                if matches!(n.op_type(), "QuantizeLinear" | "DequantizeLinear")
+                    && !n.input.is_empty()
+                    && !n.output.is_empty()
+                {
+                    let inp = n.input[0].as_str();
+                    let out = n.output[0].as_str();
+                    if let Some(sh) = shapes.get(inp).cloned() {
+                        shapes.entry(out).or_insert(sh);
+                    } else if let Some(sh) = shapes.get(out).cloned() {
+                        shapes.entry(inp).or_insert(sh);
+                    }
+                }
+            }
+        }
+
         Self {
             og,
             inits,
@@ -286,6 +305,16 @@ impl<'a> ImportCtx<'a> {
             TensorRole::Constant,
             Some(bytes),
         )
+    }
+
+    pub fn has_known_shape(&self, raw: &str) -> bool {
+        let cname = self.canonical_act(raw);
+        self.shapes.contains_key(cname.as_str()) || self.shapes.contains_key(raw)
+    }
+
+    pub fn set_inferred_shape(&mut self, tid: TensorId, raw: &'a str, shape: Vec<usize>) {
+        self.graph.tensors[tid.0].shape = shape.clone();
+        self.shapes.insert(raw, shape);
     }
 
     /// Resolve a standard unary node's `(input[0], output[0])` activation pair.

@@ -384,8 +384,17 @@ impl GraphPass for MixedPrecisionPass {
                 {
                     let in_t = node.inputs.first().map(|t| &graph.tensors[t.0]);
                     let in_c = in_t.and_then(|t| t.shape.get(1).copied()).unwrap_or(0);
-                    let is_stem_input =
-                        in_c <= 8 && in_t.is_some_and(|t| t.role == TensorRole::Input);
+                    let out_c = node
+                        .outputs
+                        .first()
+                        .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
+                        .unwrap_or(0);
+                    // RV1126B F3 direct Int8->FP16 Conv DPU path is only valid for oc <= 16
+                    // (1 INT8 CORE group); larger oc falls back to Int8 Conv + I8ToFp16.
+                    let is_stem_input = in_c <= 8
+                        && out_c > 0
+                        && out_c <= 16
+                        && in_t.is_some_and(|t| t.role == TensorRole::Input);
                     let static_wt = node
                         .inputs
                         .get(1)

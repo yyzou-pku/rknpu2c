@@ -532,7 +532,14 @@ impl SchedulePass for NbufWrbPass {
                 let conv_tasks = prog.ops[idx].tasks.len()
                     + strip_j.map_or(0, |j| prog.ops[j].tasks.len());
                 let mp_tasks = prog.ops[next_after].tasks.len();
-                if !dep_on_conv && mp_tasks > 0 && conv_tasks >= mp_tasks {
+                // RKNPU 0.9.8 sets PC_INTERRUPT_MASK from the final task's `int_mask`. A
+                // combined DPU+PPU mask (0x0f00) on the final task fails with
+                // `invalid irq status: 0x100, require mask: 0xf00` when DPU and PPU finish
+                // on different cycles, so only co-issue when a trailing task follows.
+                let has_trailing_task = prog.ops[next_after + 1..]
+                    .iter()
+                    .any(|o| !o.tasks.is_empty());
+                if !dep_on_conv && has_trailing_task && mp_tasks > 0 && conv_tasks >= mp_tasks {
                     // Re-tile MaxPool along HEIGHT (keeping full `hw_max_ow` width bursts to
                     // preserve DDR burst efficiency) so `mp_tasks` closely matches `conv_tasks`
                     // and each PPU task finishes within its partner Conv task's window.

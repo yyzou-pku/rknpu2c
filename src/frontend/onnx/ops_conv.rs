@@ -38,9 +38,10 @@ fn resolve_auto_pad(
 }
 
 impl<'a> ImportCtx<'a> {
-    pub(super) fn emit_conv_op(&mut self, n: &proto::NodeProto, node_name: String) -> Result<bool> {
+    pub(super) fn emit_conv_op(&mut self, n: &'a proto::NodeProto, node_name: String) -> Result<bool> {
         match n.op_type() {
             "Conv" => {
+                let had_out_shape = self.has_known_shape(&n.output[0]);
                 let (x, y) = self.unary_io(n)?;
                 let w = self.get_quant_const(&n.input[1], true)?;
                 let oc = self.graph.tensors[w.0].shape[0];
@@ -70,6 +71,30 @@ impl<'a> ImportCtx<'a> {
                 };
                 let kh = self.graph.tensors[w.0].shape[2];
                 let kw = self.graph.tensors[w.0].shape[3];
+                if !had_out_shape && self.graph.tensors[x.0].shape.len() == 4 {
+                    let xsh = self.graph.tensors[x.0].shape.clone();
+                    let sy = strides_2d[0].max(1) as usize;
+                    let sx = strides_2d[1].max(1) as usize;
+                    let dy = dil_2d[0].max(1) as usize;
+                    let dx = dil_2d[1].max(1) as usize;
+                    let ap = attr_str(n, "auto_pad");
+                    let (oh, ow) = if matches!(ap, Some("SAME_UPPER" | "SAME_LOWER")) {
+                        (xsh[2].div_ceil(sy), xsh[3].div_ceil(sx))
+                    } else {
+                        let eff_kh = (kh - 1) * dy + 1;
+                        let eff_kw = (kw - 1) * dx + 1;
+                        let oh = (xsh[2] + pads_raw[0] as usize + pads_raw[2] as usize)
+                            .saturating_sub(eff_kh)
+                            / sy
+                            + 1;
+                        let ow = (xsh[3] + pads_raw[1] as usize + pads_raw[3] as usize)
+                            .saturating_sub(eff_kw)
+                            / sx
+                            + 1;
+                        (oh, ow)
+                    };
+                    self.set_inferred_shape(y, &n.output[0], vec![xsh[0], oc, oh, ow]);
+                }
                 let pads = resolve_auto_pad(
                     n,
                     &self.graph.tensors[x.0].shape,
@@ -231,7 +256,13 @@ impl<'a> ImportCtx<'a> {
                     .add_node(node_name, GraphOp::Gemm { trans_b }, vec![x, w, b], vec![y]);
             }
             "GlobalAveragePool" => {
+                let had_out_shape = self.has_known_shape(&n.output[0]);
                 let (x, y) = self.unary_io(n)?;
+                if !had_out_shape && self.graph.tensors[x.0].shape.len() == 4 {
+                    let xsh = &self.graph.tensors[x.0].shape;
+                    let inferred = vec![xsh[0], xsh[1], 1, 1];
+                    self.set_inferred_shape(y, &n.output[0], inferred);
+                }
                 self.graph
                     .add_node(node_name, GraphOp::GlobalAvgPool, vec![x], vec![y]);
             }
@@ -299,6 +330,7 @@ impl<'a> ImportCtx<'a> {
                 );
             }
             "ConvTranspose" => {
+                let had_out_shape = self.has_known_shape(&n.output[0]);
                 let (x, y) = self.unary_io(n)?;
                 let w = self.get_quant_const(&n.input[1], true)?;
                 let oc = self.graph.tensors[w.0].shape[1];
@@ -306,7 +338,22 @@ impl<'a> ImportCtx<'a> {
                 let grp = attr_int(n, "group", 1) as u32;
                 let strides = attr_ints(n, "strides", &[1, 1]);
                 let dil = attr_ints(n, "dilations", &[1, 1]);
-                let wsh = &self.graph.tensors[w.0].shape;
+                let out_pad = attr_ints(n, "output_padding", &[0, 0]);
+                let pads_raw = attr_ints(n, "pads", &[0, 0, 0, 0]);
+                let wsh = self.graph.tensors[w.0].shape.clone();
+                if !had_out_shape && self.graph.tensors[x.0].shape.len() == 4 {
+                    let xsh = &self.graph.tensors[x.0].shape;
+                    let sy = strides[0].max(1) as usize;
+                    let sx = strides[1].max(1) as usize;
+                    let dy = dil[0].max(1) as usize;
+                    let dx = dil[1].max(1) as usize;
+                    let oh = ((xsh[2] - 1) * sy + (wsh[2] - 1) * dy + 1 + out_pad[0] as usize)
+                        .saturating_sub(pads_raw[0] as usize + pads_raw[2] as usize);
+                    let ow = ((xsh[3] - 1) * sx + (wsh[3] - 1) * dx + 1 + out_pad[1] as usize)
+                        .saturating_sub(pads_raw[1] as usize + pads_raw[3] as usize);
+                    let inferred = vec![xsh[0], oc * grp as usize, oh, ow];
+                    self.set_inferred_shape(y, &n.output[0], inferred);
+                }
                 let pads = resolve_auto_pad(
                     n,
                     &self.graph.tensors[x.0].shape,
@@ -314,7 +361,7 @@ impl<'a> ImportCtx<'a> {
                     [wsh[2] as i64, wsh[3] as i64],
                     [strides[0], strides[1]],
                     [dil[0], dil[1]],
-                    attr_ints(n, "pads", &[0, 0, 0, 0]),
+                    pads_raw,
                 );
                 self.graph.add_node(
                     node_name,
@@ -330,10 +377,20 @@ impl<'a> ImportCtx<'a> {
                 );
             }
             "AveragePool" => {
+                let had_out_shape = self.has_known_shape(&n.output[0]);
                 let (x, y) = self.unary_io(n)?;
                 let k = attr_ints(n, "kernel_shape", &[1, 1]);
                 let s = attr_ints(n, "strides", &[1, 1]);
                 let p = attr_ints(n, "pads", &[0, 0, 0, 0]);
+                if !had_out_shape && self.graph.tensors[x.0].shape.len() == 4 {
+                    let xsh = &self.graph.tensors[x.0].shape;
+                    let sy = s[0].max(1) as usize;
+                    let sx = s[1].max(1) as usize;
+                    let oh = (xsh[2] + p[0] as usize + p[2] as usize).saturating_sub(k[0] as usize) / sy + 1;
+                    let ow = (xsh[3] + p[1] as usize + p[3] as usize).saturating_sub(k[1] as usize) / sx + 1;
+                    let inferred = vec![xsh[0], xsh[1], oh, ow];
+                    self.set_inferred_shape(y, &n.output[0], inferred);
+                }
                 self.graph.add_node(
                     node_name,
                     GraphOp::AvgPool {
@@ -346,9 +403,32 @@ impl<'a> ImportCtx<'a> {
                 );
             }
             "MaxPool" => {
+                let had_out_shape = self.has_known_shape(&n.output[0]);
                 let (x, y) = self.unary_io(n)?;
                 let k = attr_ints(n, "kernel_shape", &[1, 1]);
                 let s = attr_ints(n, "strides", &[1, 1]);
+                let pads_raw = attr_ints(n, "pads", &[0, 0, 0, 0]);
+                if !had_out_shape && self.graph.tensors[x.0].shape.len() == 4 {
+                    let xsh = &self.graph.tensors[x.0].shape;
+                    let sy = s[0].max(1) as usize;
+                    let sx = s[1].max(1) as usize;
+                    let ap = attr_str(n, "auto_pad");
+                    let (oh, ow) = if matches!(ap, Some("SAME_UPPER" | "SAME_LOWER")) {
+                        (xsh[2].div_ceil(sy), xsh[3].div_ceil(sx))
+                    } else {
+                        let oh = (xsh[2] + pads_raw[0] as usize + pads_raw[2] as usize)
+                            .saturating_sub(k[0] as usize)
+                            / sy
+                            + 1;
+                        let ow = (xsh[3] + pads_raw[1] as usize + pads_raw[3] as usize)
+                            .saturating_sub(k[1] as usize)
+                            / sx
+                            + 1;
+                        (oh, ow)
+                    };
+                    let inferred = vec![xsh[0], xsh[1], oh, ow];
+                    self.set_inferred_shape(y, &n.output[0], inferred);
+                }
                 let pads = resolve_auto_pad(
                     n,
                     &self.graph.tensors[x.0].shape,
@@ -356,7 +436,7 @@ impl<'a> ImportCtx<'a> {
                     [k[0], k[1]],
                     [s[0], s[1]],
                     [1, 1],
-                    attr_ints(n, "pads", &[0, 0, 0, 0]),
+                    pads_raw,
                 );
                 self.graph.add_node(
                     node_name,
