@@ -15,27 +15,27 @@ Use this workflow to profile any model compiled by `rknpu2c` on an RV1126B board
 > [!IMPORTANT]
 > **Context-window discipline**: NEVER read raw `*.bw.csv` (10k–400k rows) or Perfetto `*.json` traces directly into context. Always start with `tools/profile_analyze.py --llm-summary` (~80–120 lines), and only inspect individual suspicious spans with `--span <idx> --bin-us <N>`.
 
-## Step 1 — Compile with Hardware-Timestamp Instrumentation (Host)
+## Step 1 — Compile with Zero-Instrumentation Metadata Sidecar (Host)
 
-Compile the model with `--profile safe` (default: skips NBUF reuse & non-RAW DPU boundaries, ~0.1–0.3% overhead) or `--profile full` (every task boundary, ~0.5% overhead):
+Compile the model with `--profile` (the `.rknn` binary is 100% unmodified; this only emits `<out.rknn>.profile.json` with per-operator task ranges, MACs, dtype, and theoretical traffic):
 
 ```bash
-./target/release/rknpu2c <model.onnx> <out.rknn> --soc rv1126b --profile safe [quant/shape flags...]
-# Produces: <out.rknn> and <out.rknn>.profile.json
+./target/release/rknpu2c <model.onnx> <out.rknn> --soc rv1126b --profile [quant/shape flags...]
+# Produces: unmodified <out.rknn> and <out.rknn>.profile.json
 ```
 
 ## Step 2 — Capture Single-Submit Trace + 1 us DDR Bandwidth (Board)
 
-Upload `<out.rknn>` and `<out.rknn>.profile.json` to the RV1126B board (never use `/tmp`; use a subdirectory under `/userdata/`), then run `npu-verify` with the unified `--profile` flag:
+Upload `<out.rknn>` and `<out.rknn>.profile.json` to the RV1126B board (never use `/tmp`; use a subdirectory under `/userdata/` or `/root/`), then run `npu-verify` with `--profile`:
 
 ```bash
-./npu-verify run <out.rknn> --input <input.f32|ramp> --warmup 2 --iters 10 --profile trace.csv
+./npu-verify run <out.rknn> --input <input.f32|ramp> --warmup 2 --iters 10 --fix-freq --profile trace.csv
 ```
 
-What `--profile trace.csv` does automatically:
-- Loads `<out.rknn>.profile.json`.
-- Uses `/dev/rknpu-profiler` (0% CPU 24 MHz Timer1 + cyclic `rk-dma`, ~0.88 us cadence) if loaded, otherwise falls back to userspace 1 us `CNTVCT_EL0`.
-- Captures clock-synchronized 1 us NPU AXI traffic counters (`0x2200_2234` `FeatWr`, `0x2200_2238` `FeatRd`, `0x2200_223c` `WtRd`; 16 B/unit) on the exact same 24 MHz clock (`TIMER1_CUR0` or `CNTVCT_EL0`) and writes `trace.bw.csv` for the median-latency iteration.
+What `--profile trace.csv` does automatically (zero kernel module, zero RegCmd instrumentation):
+- Auto-loads `<out.rknn>.profile.json` if present (or synthesizes spans from the RKNN op table on any unmodified `.rknn`).
+- Samples `PC_TASK_STATUS` (`0x2200_0048`) and AXI traffic counters (`0x2200_2234` `FeatWr`, `0x2200_2238` `FeatRd`, `0x2200_223c` `WtRd`; 16 B/unit) read-only via `/dev/mem` at ~1 us cadence on `CNTVCT_EL0` (24 MHz), holding `22000000.npu` runtime PM active during capture.
+- Writes exact per-operator `trace.csv` (covering every task including `reuse`/`nbuf_wrb`/`dpu_noraw`) and clock-synchronized `trace.bw.csv` for the median-latency iteration.
 
 Pull `trace.csv` and `trace.bw.csv` back to the host (under `local/`).
 

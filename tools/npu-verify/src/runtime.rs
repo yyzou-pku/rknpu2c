@@ -80,10 +80,6 @@ impl Runtime {
         self.load_with_options(bytes, false)
     }
 
-    pub fn load_uncached(&self, bytes: &[u8]) -> Result<LoadedModel> {
-        self.load_with_options(bytes, true)
-    }
-
     fn load_with_options(&self, bytes: &[u8], uncached_model: bool) -> Result<LoadedModel> {
         let model = Model::parse(bytes)?;
         let metadata = model.metadata()?;
@@ -209,33 +205,6 @@ impl LoadedModel {
     }
     pub fn task_count(&self) -> u32 {
         self.task_count
-    }
-
-    pub fn model_dmabuf_raw_fd(&self) -> std::os::fd::RawFd {
-        self.model.dmabuf_raw_fd()
-    }
-
-    pub fn model_cpu_mut_ptr(&self) -> *mut u8 {
-        self.model.cpu_mut_ptr()
-    }
-
-    pub fn model_read_u32_volatile(&self, offset: usize) -> u32 {
-        self.model.read_u32_volatile(offset)
-    }
-
-    pub fn model_write_bytes(&mut self, offset: usize, bytes: &[u8]) {
-        let mut w = self.model.write_range(offset..offset + bytes.len());
-        w.slices()[0].copy_from_slice(bytes);
-    }
-
-    pub fn model_fill_bytes(&mut self, offset: usize, len: usize, val: u8) {
-        let mut w = self.model.write_range(offset..offset + len);
-        w.slices()[0].fill(val);
-    }
-
-    pub fn model_read_range(&self, range: std::ops::Range<usize>) -> Vec<u8> {
-        let r = self.model.read_range(range);
-        r.slices()[0].to_vec()
     }
 
     pub fn inputs(&self) -> &[TensorBinding] {

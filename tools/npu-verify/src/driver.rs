@@ -187,19 +187,6 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn dmabuf_raw_fd(&self) -> RawFd {
-        self.memory.as_raw_fd()
-    }
-
-    pub fn cpu_mut_ptr(&self) -> *mut u8 {
-        self.memory.as_mut_ptr()
-    }
-
-    pub fn read_u32_volatile(&self, offset: usize) -> u32 {
-        assert!(offset + 4 <= self.memory.len());
-        unsafe { self.memory.as_mut_ptr().add(offset).cast::<u32>().read_volatile() }
-    }
-
     pub fn dma_address(&self) -> u64 {
         self.dma_address
     }

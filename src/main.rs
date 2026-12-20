@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
-use rknpu2c::{compile_graph_to_rknn_mixed, ProfileMode};
+use rknpu2c::compile_graph_to_rknn_mixed;
 use rknpu2c::frontend::onnx::load_onnx_to_graph_with_diag;
 use rknpu2c::frontend::quantize::CalibMethod;
 use rknpu2c::target::TargetSpec;
@@ -104,9 +104,13 @@ struct Cli {
     #[arg(long)]
     compress_weight: bool,
 
-    /// Emit hardware-timestamp profiling markers into the RKNN model (none, full, safe)
-    #[arg(long, value_enum, default_value_t = ProfileMode::None)]
-    profile: ProfileMode,
+    /// Emit zero-instrumentation profiling metadata JSON (<output>.profile.json) alongside the unmodified RKNN model
+    #[arg(long)]
+    profile: bool,
+
+    /// Predict at this NPU frequency in MHz and emit a profile sidecar. Does not change board clocks.
+    #[arg(long)]
+    npu_mhz: Option<std::num::NonZeroU16>,
 
     /// Optional path for the profiling sidecar JSON (defaults to <output>.profile.json)
     #[arg(long)]
@@ -127,7 +131,10 @@ fn parse_norm3(s: &str, flag: &str) -> Result<[f32; 3]> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let target = TargetSpec::from_name(&cli.soc)?;
+    let mut target = TargetSpec::from_name(&cli.soc)?;
+    if let Some(mhz) = cli.npu_mhz {
+        target.npu_mhz = mhz;
+    }
 
     let in_shape: Option<Vec<usize>> = cli
         .input_shape
@@ -195,7 +202,7 @@ fn main() -> Result<()> {
         cli.auto_hybrid,
         cli.hybrid_ratio,
         cli.compress_weight,
-        cli.profile,
+        cli.profile || cli.npu_mhz.is_some(),
         cli.profile_meta.as_deref(),
     )?;
     Ok(())

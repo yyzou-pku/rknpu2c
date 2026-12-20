@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Runtime hardware-timestamp marker profiler for `npu-verify`.
+//! Zero-instrumentation runtime profiler for RV1126B (`npu-verify --profile`).
 //!
-//! Reads the compiler-emitted `<model>.profile.json`, drives the DDR timestamp
-//! slot via `/dev/rknpu-profiler` (0% CPU 24 MHz Timer1 + cyclic `rk-dma`), or
-//! automatically falls back to a userspace 1 us throttled `CNTVCT_EL0` writer
-//! thread when no kernel module is loaded, and exports per-iteration span
-//! timings to CSV.
+//! Samples `PC_TASK_STATUS` (`0x2200_0048`) and AXI traffic counters
+//! (`0x2200_2234` FeatWr, `0x2200_2238` FeatRd, `0x2200_223c` WtRd) read-only
+//! via `/dev/mem` at ~1 us cadence using `CNTVCT_EL0` (24 MHz).
+//!
+//! Safety invariants verified on RV1126B silicon:
+//! - ONLY `0x0xxx` (PC) and `0x2234..0x223c` (TOP AXI) are read; downstream
+//!   sub-engine blocks (`0x1xxx`, `0x3xxx..0x7xxx`) and unmapped `0x24xx` are
+//!   NEVER touched.
+//! - `22000000.npu` runtime PM is held `on` (`runtime_status == active`) while
+//!   sampling and restored on drop, preventing bus hangs on a suspended NPU.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,38 +26,21 @@ use nix::fcntl::{open, OFlag};
 use nix::sys::stat::Mode;
 use serde::Deserialize;
 
-use crate::runtime::LoadedModel;
+use crate::runtime::{LoadedModel, OpSlice};
 
-const PROFILER_IOC_MAGIC: u8 = b'T';
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct ProfilerStart {
-    dmabuf_fd: i32,
-    offset: u32,
-    timer_hz: u32,
-    flags: u32,
-}
-
-nix::ioctl_readwrite!(ioctl_profiler_start, PROFILER_IOC_MAGIC, 0x01, ProfilerStart);
-nix::ioctl_none!(ioctl_profiler_stop, PROFILER_IOC_MAGIC, 0x02);
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ProfileSpanJson {
     pub span_idx: usize,
-    pub marker_idx: usize,
     pub task_start: usize,
     pub task_end: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ProfileMetaJson {
     pub schema_version: u32,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub mode: String,
-    pub marker_count: usize,
-    pub slot_src_offset: u32,
-    pub slot_dst_offset: u32,
-    pub slot_dst_stride: u32,
     pub spans: Vec<ProfileSpanJson>,
 }
 
@@ -63,23 +51,53 @@ impl ProfileMetaJson {
         let meta: Self = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse profile metadata {}", path.display()))?;
         ensure!(
-            meta.schema_version == 1,
+            meta.schema_version == 1 || meta.schema_version == 2,
             "unsupported profile metadata schema_version {}",
             meta.schema_version
         );
-        ensure!(
-            meta.marker_count == meta.spans.len() && meta.marker_count > 0,
-            "invalid marker_count ({}) / spans ({})",
-            meta.marker_count,
-            meta.spans.len()
-        );
+        ensure!(!meta.spans.is_empty(), "profile metadata has 0 spans");
         Ok(meta)
+    }
+
+    /// Synthesize default spans directly from the `.rknn` model's operator table
+    /// (or 1 span per task when no op table is present), enabling zero-sidecar
+    /// profiling on any RV1126B `.rknn` model.
+    pub fn from_model_ops(ops: &[OpSlice], total_tasks: usize) -> Self {
+        let mut spans = Vec::new();
+        for op in ops {
+            if op.task_count == 0 {
+                continue;
+            }
+            let start = op.task_start as usize;
+            let end = (start + op.task_count as usize).saturating_sub(1);
+            if start < total_tasks {
+                spans.push(ProfileSpanJson {
+                    span_idx: spans.len(),
+                    task_start: start,
+                    task_end: end.min(total_tasks.saturating_sub(1)),
+                });
+            }
+        }
+        if spans.is_empty() {
+            for t in 0..total_tasks {
+                spans.push(ProfileSpanJson {
+                    span_idx: t,
+                    task_start: t,
+                    task_end: t,
+                });
+            }
+        }
+        Self {
+            schema_version: 2,
+            mode: "pc_status".to_owned(),
+            spans,
+        }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn read_cntvct_and_freq() -> (u64, u32) {
+pub fn read_cntvct_and_freq() -> (u64, u32) {
     let cnt: u64;
     let frq: u64;
     unsafe {
@@ -91,7 +109,7 @@ fn read_cntvct_and_freq() -> (u64, u32) {
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn read_cntvct_and_freq() -> (u64, u32) {
+pub fn read_cntvct_and_freq() -> (u64, u32) {
     let mut ts = nix::libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -103,139 +121,76 @@ fn read_cntvct_and_freq() -> (u64, u32) {
     (ns / 41, 24_000_000)
 }
 
-pub enum FeederBackend {
-    HwDma {
-        fd: OwnedFd,
-        dev_path: &'static str,
-    },
-    UserspaceCntvct {
-        stop: Arc<AtomicBool>,
-        handle: Option<JoinHandle<()>>,
-    },
-}
-
-pub struct ClockFeeder {
-    backend: FeederBackend,
-    timer_hz: u32,
-}
-
-impl ClockFeeder {
-    pub fn start(dmabuf_fd: RawFd, slot_ptr_addr: usize, slot_offset: u32) -> Result<Self> {
-        for dev_path in ["/dev/rknpu-profiler", "/dev/f3-timer-dma"] {
-            if let Ok(fd) = open(dev_path, OFlag::O_RDWR, Mode::empty()) {
-                let mut req = ProfilerStart {
-                    dmabuf_fd,
-                    offset: slot_offset,
-                    timer_hz: 0,
-                    flags: 0,
-                };
-                unsafe { ioctl_profiler_start(fd.as_raw_fd(), &mut req) }
-                    .with_context(|| format!("RKNPU_PROFILER_IOC_START failed on {dev_path}"))?;
-                return Ok(Self {
-                    backend: FeederBackend::HwDma { fd, dev_path },
-                    timer_hz: req.timer_hz,
-                });
-            }
-        }
-
-        // Fallback: userspace 1 us throttled CNTVCT_EL0 writer thread (0 kernel deps).
-        let (_, hz) = read_cntvct_and_freq();
-        let timer_hz = if hz > 0 { hz } else { 24_000_000 };
-        let step_ticks = (timer_hz / 1_000_000).max(1) as u64;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let handle = thread::spawn(move || {
-            let ptr = slot_ptr_addr as *mut u32;
-            let (mut last, _) = read_cntvct_and_freq();
-            unsafe {
-                ptr.write_volatile(!(last as u32));
-            }
-            while !stop_bg.load(Ordering::Relaxed) {
-                let (now, _) = read_cntvct_and_freq();
-                if now.wrapping_sub(last) >= step_ticks {
-                    last = now;
-                    // Store inverted value to match Timer1 count-down convention (`ticks_up = !raw`).
-                    unsafe {
-                        ptr.write_volatile(!(now as u32));
-                    }
-                }
-            }
-        });
-        // Wait briefly for the writer thread to publish the first timestamp.
-        thread::sleep(std::time::Duration::from_micros(50));
-        Ok(Self {
-            backend: FeederBackend::UserspaceCntvct {
-                stop,
-                handle: Some(handle),
-            },
-            timer_hz,
-        })
-    }
-
-    pub fn timer_hz(&self) -> u32 {
-        self.timer_hz
-    }
-
-    pub fn is_hw_dma(&self) -> bool {
-        matches!(self.backend, FeederBackend::HwDma { .. })
-    }
-
-    pub fn backend_name(&self) -> &'static str {
-        match &self.backend {
-            FeederBackend::HwDma { dev_path, .. } => dev_path,
-            FeederBackend::UserspaceCntvct { .. } => "userspace-cntvct-1us",
-        }
-    }
-}
-
-impl Drop for ClockFeeder {
-    fn drop(&mut self) {
-        match &mut self.backend {
-            FeederBackend::HwDma { fd, .. } => {
-                let _ = unsafe { ioctl_profiler_stop(fd.as_raw_fd()) };
-            }
-            FeederBackend::UserspaceCntvct { stop, handle } => {
-                stop.store(true, Ordering::Relaxed);
-                if let Some(h) = handle.take() {
-                    let _ = h.join();
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn ticks_up(raw: u32) -> u32 {
-    !raw
-}
-
-pub fn init_marker_guard(loaded: &mut LoadedModel, meta: &ProfileMetaJson) {
-    let mut guard = [0u8; 64];
-    for (i, b) in guard.iter_mut().enumerate() {
-        *b = ((i * 19 + 39) & 0xff) as u8;
-    }
-    loaded.model_write_bytes(meta.slot_src_offset as usize, &guard);
-}
-
-pub fn prepare_marker_dst(loaded: &mut LoadedModel, meta: &ProfileMetaJson) {
-    let dst_off = meta.slot_dst_offset as usize;
-    let dst_len = meta.marker_count * meta.slot_dst_stride as usize;
-    loaded.model_fill_bytes(dst_off, dst_len, 0xa5);
-}
-
-const NPU_BW_PAGE_PHYS: nix::libc::off_t = 0x2200_2000;
-const NPU_BW_WR_OFF: usize = 0x234 / 4;
-const NPU_BW_RD_OFF: usize = 0x238 / 4;
-const NPU_BW_WT_OFF: usize = 0x23c / 4;
+const NPU_MMIO_BASE_PHYS: nix::libc::off_t = 0x2200_0000;
+/// Map only `0x2200_0000..0x2200_2fff` (12 KiB): covers `0x0048` and `0x2234..0x223c`,
+/// stopping strictly before `0x3000` (sub-engine banks). NEVER read `0x1xxx` or `0x24xx`.
+const NPU_MMIO_MAP_LEN: usize = 0x3000;
+const NPU_PC_TASK_STATUS_OFF: usize = 0x0048 / 4;
+const NPU_BW_WR_OFF: usize = 0x2234 / 4;
+const NPU_BW_RD_OFF: usize = 0x2238 / 4;
+const NPU_BW_WT_OFF: usize = 0x223c / 4;
 const NPU_BW_BYTES_PER_UNIT: f64 = 16.0;
 
-const TIMER1_PAGE_PHYS: nix::libc::off_t = 0x20c1_0000;
-const TIMER1_CUR0_OFF: usize = 0x08 / 4;
-const PAGE_SIZE: usize = 0x1000;
+const NPU_PM_CONTROL_PATH: &str = "/sys/devices/platform/22000000.npu/power/control";
+const NPU_PM_STATUS_PATH: &str = "/sys/devices/platform/22000000.npu/power/runtime_status";
+
+/// RAII guard that keeps `22000000.npu` runtime PM active while `/dev/mem`
+/// MMIO sampling is enabled, restoring the previous control mode on drop.
+struct NpuPmWakeGuard {
+    prev_control: Option<String>,
+}
+
+impl NpuPmWakeGuard {
+    fn acquire() -> Result<Self> {
+        let prev = std::fs::read_to_string(NPU_PM_CONTROL_PATH)
+            .ok()
+            .map(|s| s.trim().to_owned());
+        let mut prev_control = None;
+        if let Some(ref p) = prev {
+            if p != "on" {
+                std::fs::write(NPU_PM_CONTROL_PATH, "on")
+                    .with_context(|| format!("failed to write 'on' to {NPU_PM_CONTROL_PATH}"))?;
+                prev_control = Some(p.clone());
+            }
+        }
+        // Verify the NPU power domain is active before touching MMIO.
+        if let Ok(st) = std::fs::read_to_string(NPU_PM_STATUS_PATH) {
+            if st.trim() != "active" {
+                // Wait briefly for runtime resume to settle.
+                for _ in 0..50 {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                    if std::fs::read_to_string(NPU_PM_STATUS_PATH)
+                        .map(|s| s.trim() == "active")
+                        .unwrap_or(false)
+                    {
+                        return Ok(Self { prev_control });
+                    }
+                }
+                if let Some(ref p) = prev_control {
+                    let _ = std::fs::write(NPU_PM_CONTROL_PATH, p);
+                }
+                bail!(
+                    "22000000.npu runtime_status is '{}' (must be 'active' before MMIO read)",
+                    st.trim()
+                );
+            }
+        }
+        Ok(Self { prev_control })
+    }
+}
+
+impl Drop for NpuPmWakeGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.prev_control {
+            let _ = std::fs::write(NPU_PM_CONTROL_PATH, prev);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
-pub struct BwRawSample {
+pub struct PcBwRawSample {
     pub t_ticks: u32,
+    pub pc_status: u32,
     pub wr: u32,
     pub rd: u32,
     pub wt: u32,
@@ -251,31 +206,19 @@ pub struct BwSummary {
     pub total_wt_mb: f64,
 }
 
-/// Lock-free 1 us read-only `/dev/mem` sampler for RV1126B NPU AXI traffic counters
-/// (`0x2200_2234` dt_wr, `0x2200_2238` dt_rd, `0x2200_223c` wt_rd), clocked directly
-/// from the same 24 MHz source as operator markers (`TIMER1_CUR0` or `CNTVCT_EL0`).
-pub struct BwSampler {
-    active: Arc<AtomicBool>,
-    started: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    buf: Arc<Mutex<Vec<BwRawSample>>>,
-    handle: Option<JoinHandle<()>>,
-    clock_name: &'static str,
-}
-
-struct MmapPage {
+struct MmapRegion {
     ptr: *mut nix::libc::c_void,
+    len: usize,
 }
 
-unsafe impl Send for MmapPage {}
+unsafe impl Send for MmapRegion {}
 
-impl MmapPage {
-    fn map_ro(fd: RawFd, phys: nix::libc::off_t) -> Result<Self> {
+impl MmapRegion {
+    fn map_ro(fd: RawFd, phys: nix::libc::off_t, len: usize) -> Result<Self> {
         let ptr = unsafe {
             nix::libc::mmap(
                 ptr::null_mut(),
-                PAGE_SIZE,
+                len,
                 nix::libc::PROT_READ,
                 nix::libc::MAP_SHARED,
                 fd,
@@ -284,12 +227,13 @@ impl MmapPage {
         };
         if ptr == nix::libc::MAP_FAILED {
             bail!(
-                "mmap(0x{:x}) failed: {}",
+                "mmap(0x{:x}, 0x{:x}) failed: {}",
                 phys,
+                len,
                 std::io::Error::last_os_error()
             );
         }
-        Ok(Self { ptr })
+        Ok(Self { ptr, len })
     }
 
     #[inline]
@@ -298,10 +242,10 @@ impl MmapPage {
     }
 }
 
-impl Drop for MmapPage {
+impl Drop for MmapRegion {
     fn drop(&mut self) {
         unsafe {
-            let _ = nix::libc::munmap(self.ptr, PAGE_SIZE);
+            let _ = nix::libc::munmap(self.ptr, self.len);
         }
     }
 }
@@ -317,22 +261,35 @@ fn pin_to_last_cpu() {
     }
 }
 
-impl BwSampler {
-    pub fn start(use_timer1: bool, timer_hz: u32, step_us: u32) -> Result<Self> {
+/// Lock-free ~1 us read-only `/dev/mem` sampler for RV1126B `PC_TASK_STATUS`
+/// (`0x2200_0048`) and AXI traffic counters (`0x2200_2234/38/3c`), clocked on
+/// `CNTVCT_EL0` (24 MHz).
+pub struct PcBwSampler {
+    active: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    buf: Arc<Mutex<Vec<PcBwRawSample>>>,
+    handle: Option<JoinHandle<()>>,
+    timer_hz: u32,
+    _pm_guard: NpuPmWakeGuard,
+}
+
+impl PcBwSampler {
+    pub fn start(step_us: u32) -> Result<Self> {
+        let pm_guard = NpuPmWakeGuard::acquire()?;
         let fd = open(
             "/dev/mem",
             OFlag::O_RDONLY | OFlag::O_SYNC,
             Mode::empty(),
         )
-        .context("open /dev/mem read-only for NPU bandwidth counters")?;
-        let bw_page = MmapPage::map_ro(fd.as_raw_fd(), NPU_BW_PAGE_PHYS)?;
-        let timer_page = if use_timer1 {
-            Some(MmapPage::map_ro(fd.as_raw_fd(), TIMER1_PAGE_PHYS)?)
-        } else {
-            None
-        };
-        // fd can be closed once mappings are established.
+        .context("open /dev/mem read-only for NPU PC_TASK_STATUS + AXI bandwidth counters")?;
+        let mmio = MmapRegion::map_ro(fd.as_raw_fd(), NPU_MMIO_BASE_PHYS, NPU_MMIO_MAP_LEN)?;
         drop(fd);
+
+        let (_, hz) = read_cntvct_and_freq();
+        let timer_hz = if hz > 0 { hz } else { 24_000_000 };
+        let step_ticks = ((timer_hz as u64) * (step_us.max(1) as u64) / 1_000_000).max(1) as u32;
 
         let active = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
@@ -345,21 +302,12 @@ impl BwSampler {
         let ready_bg = ready.clone();
         let stop_bg = stop.clone();
         let buf_bg = buf.clone();
-        let step_ticks = ((timer_hz as u64) * (step_us.max(1) as u64) / 1_000_000).max(1) as u32;
 
         let handle = thread::spawn(move || {
             pin_to_last_cpu();
-            let bw_base = bw_page.as_u32_ptr();
-            let t1_base = timer_page.as_ref().map(|p| p.as_u32_ptr());
-            let read_ticks = || -> u32 {
-                if let Some(t1) = t1_base {
-                    ticks_up(unsafe { t1.add(TIMER1_CUR0_OFF).read_volatile() })
-                } else {
-                    read_cntvct_and_freq().0 as u32
-                }
-            };
+            let base = mmio.as_u32_ptr();
+            let mut local: Vec<PcBwRawSample> = Vec::with_capacity(65536);
 
-            let mut local: Vec<BwRawSample> = Vec::with_capacity(65536);
             while !stop_bg.load(Ordering::Relaxed) {
                 if !active_bg.load(Ordering::Acquire) {
                     thread::sleep(std::time::Duration::from_micros(50));
@@ -367,18 +315,20 @@ impl BwSampler {
                 }
                 local.clear();
                 started_bg.store(true, Ordering::Release);
-                let mut next_t = read_ticks();
+                let mut next_t = read_cntvct_and_freq().0 as u32;
                 while active_bg.load(Ordering::Relaxed) {
-                    let now = read_ticks();
+                    let now = read_cntvct_and_freq().0 as u32;
                     if (now.wrapping_sub(next_t) as i32) < 0 {
                         continue;
                     }
                     next_t = now.wrapping_add(step_ticks);
-                    let wr = unsafe { bw_base.add(NPU_BW_WR_OFF).read_volatile() };
-                    let rd = unsafe { bw_base.add(NPU_BW_RD_OFF).read_volatile() };
-                    let wt = unsafe { bw_base.add(NPU_BW_WT_OFF).read_volatile() };
-                    local.push(BwRawSample {
+                    let pc_status = unsafe { base.add(NPU_PC_TASK_STATUS_OFF).read_volatile() };
+                    let wr = unsafe { base.add(NPU_BW_WR_OFF).read_volatile() };
+                    let rd = unsafe { base.add(NPU_BW_RD_OFF).read_volatile() };
+                    let wt = unsafe { base.add(NPU_BW_WT_OFF).read_volatile() };
+                    local.push(PcBwRawSample {
                         t_ticks: now,
+                        pc_status,
                         wr,
                         rd,
                         wt,
@@ -389,8 +339,7 @@ impl BwSampler {
                 }
                 ready_bg.store(true, Ordering::Release);
             }
-            drop(timer_page);
-            drop(bw_page);
+            drop(mmio);
         });
 
         Ok(Self {
@@ -400,12 +349,13 @@ impl BwSampler {
             stop,
             buf,
             handle: Some(handle),
-            clock_name: if use_timer1 { "timer1-cur0" } else { "cntvct-el0" },
+            timer_hz,
+            _pm_guard: pm_guard,
         })
     }
 
-    pub fn clock_name(&self) -> &'static str {
-        self.clock_name
+    pub fn timer_hz(&self) -> u32 {
+        self.timer_hz
     }
 
     pub fn begin_capture(&self) {
@@ -417,7 +367,7 @@ impl BwSampler {
         }
     }
 
-    pub fn end_capture(&self) -> Vec<BwRawSample> {
+    pub fn end_capture(&self) -> Vec<PcBwRawSample> {
         self.active.store(false, Ordering::Release);
         while !self.ready.load(Ordering::Acquire) {
             std::hint::spin_loop();
@@ -431,13 +381,14 @@ impl BwSampler {
     }
 }
 
-impl Drop for BwSampler {
+impl Drop for PcBwSampler {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        // `_pm_guard` drops after the sampler thread exits and unmaps MMIO.
     }
 }
 
@@ -463,64 +414,125 @@ pub struct RunSample {
     pub iter: usize,
     pub hw_us: f64,
     pub t0_ticks: u32,
-    pub marker_us: Vec<f64>,
-    pub bw_raw: Vec<BwRawSample>,
+    pub task_start_us: Vec<f64>,
+    pub task_end_us: Vec<f64>,
+    pub raw: Vec<PcBwRawSample>,
+}
+
+/// Extract per-task `[start_us, end_us]` from a `PC_TASK_STATUS` trace.
+///
+/// On RV1126B, `0x2200_0048` exposes:
+/// - `lo = pc & 0xfff`: fetched task counter (`1..N-1`, wrapping to `0` on the last task)
+/// - `hi = (pc >> 16) & 0xfff`: currently executing 0-based task index (`0..N-1`)
+fn extract_task_timings(
+    raw: &[PcBwRawSample],
+    total_tasks: usize,
+    timer_hz: u32,
+    hw_us: f64,
+) -> (u32, Vec<f64>, Vec<f64>) {
+    let hz = timer_hz as f64;
+    if total_tasks == 0 || raw.is_empty() {
+        return (0, vec![0.0; total_tasks], vec![hw_us; total_tasks]);
+    }
+
+    // Locate the active window where `(lo > 0 || hi > 0)`.
+    let start_idx = raw
+        .iter()
+        .position(|s| (s.pc_status & 0x0fff_0fff) != 0)
+        .unwrap_or(0);
+    let end_active_idx = raw
+        .iter()
+        .rposition(|s| (s.pc_status & 0x0fff_0fff) != 0)
+        .unwrap_or(raw.len() - 1);
+
+    let t0_ticks = raw[start_idx].t_ticks;
+    let t_end_ticks = if end_active_idx + 1 < raw.len() {
+        raw[end_active_idx + 1].t_ticks
+    } else {
+        raw[end_active_idx].t_ticks
+    };
+    let observed_end_us = (t_end_ticks.wrapping_sub(t0_ticks) as f64) * 1e6 / hz;
+    let total_end_us = if observed_end_us > 0.5 {
+        observed_end_us
+    } else {
+        hw_us
+    };
+
+    let mut task_start: Vec<Option<f64>> = vec![None; total_tasks];
+    task_start[0] = Some(0.0);
+
+    let mut max_seen_hi: usize = 0;
+    for s in &raw[start_idx..=end_active_idx] {
+        let lo = (s.pc_status & 0xfff) as usize;
+        let hi = ((s.pc_status >> 16) & 0xfff) as usize;
+        if lo == 0 && hi == 0 {
+            continue;
+        }
+        if hi < total_tasks && hi > max_seen_hi {
+            let t_us = (s.t_ticks.wrapping_sub(t0_ticks) as f64) * 1e6 / hz;
+            task_start[hi] = Some(t_us);
+            max_seen_hi = hi;
+        }
+    }
+
+    // Fill any ultra-short (<1.2 us) tasks skipped between consecutive polls via linear interpolation.
+    let mut start_us = vec![0.0f64; total_tasks];
+    let mut last_known_idx = 0usize;
+    let mut last_known_t = 0.0f64;
+    for i in 1..total_tasks {
+        if let Some(t) = task_start[i] {
+            let gap = i - last_known_idx;
+            if gap > 1 {
+                for k in 1..gap {
+                    start_us[last_known_idx + k] =
+                        last_known_t + (t - last_known_t) * (k as f64 / gap as f64);
+                }
+            }
+            start_us[i] = t;
+            last_known_idx = i;
+            last_known_t = t;
+        }
+    }
+    if last_known_idx + 1 < total_tasks {
+        let gap = total_tasks - last_known_idx;
+        for k in 1..gap {
+            start_us[last_known_idx + k] =
+                last_known_t + (total_end_us - last_known_t) * (k as f64 / gap as f64);
+        }
+    }
+
+    let mut end_us = vec![total_end_us; total_tasks];
+    for i in 0..total_tasks.saturating_sub(1) {
+        end_us[i] = start_us[i + 1].max(start_us[i]);
+    }
+    if let Some(last) = end_us.last_mut() {
+        *last = total_end_us.max(*start_us.last().unwrap_or(&0.0));
+    }
+
+    (t0_ticks, start_us, end_us)
 }
 
 pub fn capture_run(
     loaded: &mut LoadedModel,
-    meta: &ProfileMetaJson,
-    feeder: &ClockFeeder,
-    bw_sampler: Option<&BwSampler>,
+    total_tasks: usize,
+    sampler: &PcBwSampler,
     iter: usize,
 ) -> Result<RunSample> {
-    prepare_marker_dst(loaded, meta);
-    let t0 = ticks_up(loaded.model_read_u32_volatile(meta.slot_src_offset as usize));
-    if let Some(bw) = bw_sampler {
-        bw.begin_capture();
-    }
+    sampler.begin_capture();
     let run_res = loaded.run();
-    let bw_raw = if let Some(bw) = bw_sampler {
-        bw.end_capture()
-    } else {
-        Vec::new()
-    };
+    let raw = sampler.end_capture();
     run_res?;
     let hw_us = loaded.last_hardware_elapsed_ns() as f64 / 1000.0;
-
-    let dst_off = meta.slot_dst_offset as usize;
-    let stride = meta.slot_dst_stride as usize;
-    let dst_len = meta.marker_count * stride;
-    let raw_dst = loaded.model_read_range(dst_off..dst_off + dst_len);
-
-    let mut marker_us = Vec::with_capacity(meta.marker_count);
-    let hz = feeder.timer_hz() as f64;
-    for k in 0..meta.marker_count {
-        let slot = &raw_dst[k * stride..(k + 1) * stride];
-        if slot[64] != 0xa5 {
-            bail!("marker {k} guard byte [64] corrupted: 0x{:02x}", slot[64]);
-        }
-        for g in 4..64 {
-            let expected = ((g * 19 + 39) & 0xff) as u8;
-            if slot[g] != expected {
-                bail!(
-                    "marker {k} payload byte [{g}] corrupted: got 0x{:02x}, expected 0x{:02x}",
-                    slot[g],
-                    expected
-                );
-            }
-        }
-        let raw = u32::from_le_bytes(slot[0..4].try_into().unwrap());
-        let dt_ticks = ticks_up(raw).wrapping_sub(t0);
-        marker_us.push(dt_ticks as f64 * 1e6 / hz);
-    }
+    let (t0_ticks, task_start_us, task_end_us) =
+        extract_task_timings(&raw, total_tasks, sampler.timer_hz(), hw_us);
 
     Ok(RunSample {
         iter,
         hw_us,
-        t0_ticks: t0,
-        marker_us,
-        bw_raw,
+        t0_ticks,
+        task_start_us,
+        task_end_us,
+        raw,
     })
 }
 
@@ -656,17 +668,47 @@ pub fn write_profile_csv(
         "iter,hw_us,npu_mhz,span_idx,task_start,task_end,start_us,end_us,dur_us"
     )?;
     for s in samples {
-        let mut prev = 0.0f64;
+        let n_tasks = s.task_start_us.len();
         for sp in &meta.spans {
-            let end_us = s.marker_us[sp.marker_idx];
-            let dur_us = end_us - prev;
+            if sp.task_start >= n_tasks || sp.task_end >= n_tasks {
+                continue;
+            }
+            let start_us = s.task_start_us[sp.task_start];
+            let end_us = s.task_end_us[sp.task_end];
+            let dur_us = (end_us - start_us).max(0.0);
             writeln!(
                 w,
                 "{},{:.2},{:.1},{},{},{},{:.2},{:.2},{:.2}",
-                s.iter, s.hw_us, npu_mhz, sp.span_idx, sp.task_start, sp.task_end, prev, end_us, dur_us
+                s.iter, s.hw_us, npu_mhz, sp.span_idx, sp.task_start, sp.task_end, start_us, end_us, dur_us
             )?;
-            prev = end_us;
         }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Preserve PC task boundaries for the same submission as the AXI samples.
+/// No additional MMIO reads. A missed transition is interpolated by extract_task_timings.
+pub fn write_task_csv(path: &Path, sample: &RunSample) -> Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    writeln!(w, "iter,task,start_us,end_us,start_source,end_source")?;
+    let n = sample.task_start_us.len();
+    let mut sources = vec!["interpolated"; n + 1];
+    sources[0] = "window";
+    sources[n] = "window";
+    let mut highest = 0;
+    for raw in &sample.raw {
+        let hi = ((raw.pc_status >> 16) & 0xfff) as usize;
+        if hi > highest && hi < n {
+            sources[hi] = "pc";
+            highest = hi;
+        }
+    }
+    for t in 0..n {
+        writeln!(
+            w, "{},{},{:.3},{:.3},{},{}",
+            sample.iter, t, sample.task_start_us[t], sample.task_end_us[t], sources[t], sources[t + 1]
+        )?;
     }
     w.flush()?;
     Ok(())
@@ -679,7 +721,7 @@ pub fn write_bw_csv(
     timer_hz: u32,
 ) -> Result<Option<BwSummary>> {
     let mut order: Vec<usize> = (0..samples.len())
-        .filter(|&i| samples[i].bw_raw.len() >= 2)
+        .filter(|&i| samples[i].raw.len() >= 2)
         .collect();
     if order.is_empty() {
         return Ok(None);
@@ -692,7 +734,7 @@ pub fn write_bw_csv(
     });
     let chosen = &samples[order[order.len() / 2]];
     let hz = timer_hz as f64;
-    let last_marker_us = chosen.marker_us.last().copied().unwrap_or(chosen.hw_us);
+    let last_end_us = chosen.task_end_us.last().copied().unwrap_or(chosen.hw_us);
 
     let f = File::create(path)
         .with_context(|| format!("failed to create bandwidth CSV {}", path.display()))?;
@@ -710,7 +752,7 @@ pub fn write_bw_csv(
     let mut sum_wr: u64 = 0;
     let mut sum_wt: u64 = 0;
 
-    for pair in chosen.bw_raw.windows(2) {
+    for pair in chosen.raw.windows(2) {
         let prev = pair[0];
         let cur = pair[1];
         let dt_ticks = cur.t_ticks.wrapping_sub(prev.t_ticks);
@@ -718,13 +760,11 @@ pub fn write_bw_csv(
         if dt_us < 0.25 {
             continue;
         }
-        // Midpoint of [prev, cur] relative to the same t0 used by operator markers.
         let t_cur_us = (cur.t_ticks.wrapping_sub(chosen.t0_ticks) as i32) as f64 * 1e6 / hz;
         let t_mid_us = t_cur_us - 0.5 * dt_us;
-        if t_mid_us < -20.0 || t_mid_us > last_marker_us + 50.0 {
+        if t_mid_us < -20.0 || t_mid_us > last_end_us + 50.0 {
             continue;
         }
-        // Guard against hardware counter reset at RKNPU_SUBMIT start.
         let dwr = if cur.wr >= prev.wr { cur.wr - prev.wr } else { cur.wr };
         let drd = if cur.rd >= prev.rd { cur.rd - prev.rd } else { cur.rd };
         let dwt = if cur.wt >= prev.wt { cur.wt - prev.wt } else { cur.wt };

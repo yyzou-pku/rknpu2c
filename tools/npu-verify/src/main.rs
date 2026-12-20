@@ -89,8 +89,9 @@ enum Command {
         #[arg(long)]
         profile_traffic: bool,
 
-        /// Enable single-submit hardware-timestamp + 1us DDR bandwidth profiling and write CSV to this path
-        /// (auto-loads `<model>.profile.json` and also writes `<stem>.bw.csv`)
+        /// Enable zero-instrumentation 1us `PC_TASK_STATUS` + DDR bandwidth profiling and write CSV
+        /// (auto-loads `<model>.profile.json` if present, otherwise synthesizes spans from the RKNN op table;
+        /// also writes `<stem>.bw.csv`)
         #[arg(long)]
         profile: Option<PathBuf>,
 
@@ -331,18 +332,23 @@ mod linux_exec {
             (None, Some(_)) => Some(PathBuf::from("profile.csv")),
             (None, None) => None,
         };
+        let mut loaded = rt.load(&bytes)?;
         let prof_meta = if prof_csv_path.is_some() {
-            let meta_path = profile_meta
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| crate::profiler::default_meta_path(model_path));
-            Some(crate::profiler::ProfileMetaJson::load(&meta_path)?)
+            if let Some(p) = profile_meta {
+                Some(crate::profiler::ProfileMetaJson::load(p)?)
+            } else {
+                let default_p = crate::profiler::default_meta_path(model_path);
+                if default_p.exists() {
+                    Some(crate::profiler::ProfileMetaJson::load(&default_p)?)
+                } else {
+                    Some(crate::profiler::ProfileMetaJson::from_model_ops(
+                        loaded.ops(),
+                        loaded.task_count() as usize,
+                    ))
+                }
+            }
         } else {
             None
-        };
-        let mut loaded = if prof_meta.is_some() {
-            rt.load_uncached(&bytes)?
-        } else {
-            rt.load(&bytes)?
         };
         let snapshot = || profile_traffic.then(|| rt.traffic()).transpose();
         let n_in = loaded.inputs().len();
@@ -417,31 +423,15 @@ mod linux_exec {
         };
 
         let hw_freqs = crate::profiler::HardwareFreqs::read();
-        let (feeder, bw_sampler) = if let Some(ref pm) = prof_meta {
-            crate::profiler::init_marker_guard(&mut loaded, pm);
-            let slot_addr =
-                unsafe { loaded.model_cpu_mut_ptr().add(pm.slot_src_offset as usize) } as usize;
-            let f = crate::profiler::ClockFeeder::start(
-                loaded.model_dmabuf_raw_fd(),
-                slot_addr,
-                pm.slot_src_offset,
-            )?;
-            let bw = match crate::profiler::BwSampler::start(f.is_hw_dma(), f.timer_hz(), 1) {
-                Ok(s) => Some(s),
-                Err(err) => {
-                    eprintln!("  PROFILE BW: disabled ({err})");
-                    None
-                }
-            };
+        let pc_bw_sampler = if let Some(ref pm) = prof_meta {
+            let sampler = crate::profiler::PcBwSampler::start(1)?;
             let mem = loaded.memory_profile();
             let to_mib = |b: usize| b as f64 / (1024.0 * 1024.0);
             println!(
-                "  PROFILE: mode={} markers={} feeder={} hz={} bw={}",
-                pm.mode,
-                pm.marker_count,
-                f.backend_name(),
-                f.timer_hz(),
-                bw.as_ref().map(|b| b.clock_name()).unwrap_or("disabled")
+                "  PROFILE: mode=pc_status(0x0048+axi_bw) spans={} tasks={} clock=cntvct-el0 hz={}",
+                pm.spans.len(),
+                loaded.task_count(),
+                sampler.timer_hz(),
             );
             println!(
                 "  FREQ   : {} (fix_freq={})",
@@ -456,16 +446,13 @@ mod linux_exec {
                 to_mib(mem.other_bytes),
                 to_mib(mem.file_bytes),
             );
-            (Some(f), bw)
+            Some(sampler)
         } else {
-            (None, None)
+            None
         };
 
         for _ in 0..warmup {
             restore(&mut loaded)?;
-            if let Some(ref pm) = prof_meta {
-                crate::profiler::prepare_marker_dst(&mut loaded, pm);
-            }
             loaded.run()?;
         }
 
@@ -473,16 +460,16 @@ mod linux_exec {
         let mut hw_us = Vec::with_capacity(iters);
         let mut prof_samples = Vec::with_capacity(iters);
         let mut graph_traffic = traffic::Samples::default();
+        let total_tasks = loaded.task_count() as usize;
         for iteration in 0..iters.max(1) {
             restore(&mut loaded)?;
             let before = snapshot()?;
-            let elapsed = if let (Some(ref pm), Some(ref f)) = (&prof_meta, &feeder) {
+            let elapsed = if let Some(ref sampler) = pc_bw_sampler {
                 let t0 = Instant::now();
                 let sample = crate::profiler::capture_run(
                     &mut loaded,
-                    pm,
-                    f,
-                    bw_sampler.as_ref(),
+                    total_tasks,
+                    sampler,
                     iteration,
                 )?;
                 let dt = t0.elapsed();
@@ -499,9 +486,8 @@ mod linux_exec {
                 graph_traffic.record(start, rt.traffic()?);
             }
         }
-        let timer_hz = feeder.as_ref().map(|f| f.timer_hz()).unwrap_or(24_000_000);
-        drop(bw_sampler);
-        drop(feeder);
+        let timer_hz = pc_bw_sampler.as_ref().map(|s| s.timer_hz()).unwrap_or(24_000_000);
+        drop(pc_bw_sampler);
         if let (Some(ref pm), Some(ref csv_path)) = (&prof_meta, &prof_csv_path) {
             let npu_mhz = crate::profiler::HardwareFreqs::read().npu_mhz();
             crate::profiler::write_profile_csv(csv_path, pm, &prof_samples, npu_mhz)?;
@@ -515,6 +501,11 @@ mod linux_exec {
             if let Some(bw_sum) =
                 crate::profiler::write_bw_csv(&bw_path, &prof_samples, timer_hz)?
             {
+                let tasks_path = csv_path.with_extension("tasks.csv");
+                let chosen = prof_samples.iter().find(|s| s.iter == bw_sum.iter)
+                    .context("bandwidth iteration missing from task samples")?;
+                crate::profiler::write_task_csv(&tasks_path, chosen)?;
+                println!("  PROFILE TASKS: {}", tasks_path.display());
                 println!(
                     "  PROFILE BW : {} (iter={}, {} samples, peak={:.2} GB/s, total={:.2} MB [rd={:.2} wr={:.2} wt={:.2}])",
                     bw_path.display(),

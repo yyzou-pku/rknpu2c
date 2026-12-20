@@ -7,7 +7,6 @@ use crate::backend::compress::DcompMeta;
 use crate::backend::task_split::{SplitTask, FEATURE_ATOMIC_SIZE};
 use crate::ir::engine::{DpuOp, EngineGraph, EngineNode, EwBroadcast, EwOpKind, LutId, SurfaceLayout};
 use crate::ir::graph::{ActKind, DType, Graph, QuantParam};
-use crate::transformation::passes::profile_instrument::ProfilePlan;
 use anyhow::{bail, Context, Result};
 use std::fmt::Write;
 
@@ -303,7 +302,6 @@ pub struct ScheduledProgram<'a> {
     pub weight_size: u32,
     pub scratch_offset: u32,
     pub internal_size: u32,
-    pub profile_plan: Option<ProfilePlan>,
 }
 
 impl<'a> ScheduledProgram<'a> {
@@ -329,7 +327,6 @@ impl<'a> ScheduledProgram<'a> {
             weight_size: 0,
             scratch_offset: 0,
             internal_size: 0,
-            profile_plan: None,
         })
     }
 

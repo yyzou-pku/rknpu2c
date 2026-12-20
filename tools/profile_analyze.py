@@ -42,6 +42,8 @@ def load_bw_csv(bw_path: Path):
         for row in csv.DictReader(f):
             if bw_iter is None:
                 bw_iter = int(row["iter"])
+            elif int(row["iter"]) != bw_iter:
+                raise ValueError("AXI samples must come from one iteration")
             samples.append(
                 {
                     "t_us": float(row["t_us"]),
@@ -68,12 +70,13 @@ def main():
         default=None,
         help="Optional bandwidth CSV path (auto-detected `<stem>.bw.csv` by default)",
     )
+    ap.add_argument("--tasks-csv",type=Path,help="PC task boundaries (default <stem>.tasks.csv)")
     ap.add_argument("--top", type=int, default=20, help="Number of slowest spans to display")
     ap.add_argument(
         "--chrome-trace",
         type=Path,
         default=None,
-        help="Optional path to write Chrome Trace / Perfetto JSON",
+        help="Export board-only PC and AXI samples to Perfetto JSON",
     )
     ap.add_argument(
         "--llm-summary",
@@ -107,8 +110,8 @@ def main():
     ap.add_argument(
         "--macs-per-cycle",
         type=float,
-        default=1536.0,
-        help="Peak INT8 MACs/cycle for MacUsage(%%) (RV1126B default: 1536)",
+        default=1024.0,
+        help="Peak INT8 MACs/cycle for MacUsage(%%) (RV1126B F3: 1024 INT8 MAC/cycle = 2048 OPs/cycle, 512 FP16 MAC/cycle)",
     )
     ap.add_argument(
         "--ddr-peak-gbs",
@@ -142,10 +145,17 @@ def main():
             iter_spans[it][si] = (st, en, du)
 
     npu_mhz = args.npu_mhz if args.npu_mhz is not None else (csv_npu_mhz or 800.0)
-    peak_gmacs_s = args.macs_per_cycle * npu_mhz / 1e3  # GMAC/s (1536 * 800 / 1e3 = 1228.8)
+    # Note: `macs` in profile.json is 2*OH*OW*OC*IC*KH*KW (OPs = 2 * MACs).
+    # RV1126B F3 peak: INT8 = 1024 MAC/cycle (2048 OPs/cycle = 1638.4 GOPS @ 800 MHz),
+    # FP16 = 512 MAC/cycle (1024 OPs/cycle), DWConv = 64 ch/cycle (128 OPs/cycle), pipe floor = 4 cycles/pixel.
+    peak_gops_int8 = (args.macs_per_cycle * 2.0) * npu_mhz / 1e3
+    peak_gmacs_s = peak_gops_int8
 
     hw_vals = list(hw_by_iter.values())
     hw_med = quantile(hw_vals, 0.5)
+    trace_iter = bw_iter if bw_iter is not None else min(hw_by_iter,key=lambda it: abs(hw_by_iter[it]-hw_med),default=None)
+    if args.chrome_trace and (trace_iter is None or set(iter_spans.get(trace_iter,{})) != {sp["span_idx"] for sp in meta["spans"]}):
+        raise ValueError("Incomplete or mismatched kernel timings for the trace iteration")
     hw_min = min(hw_vals) if hw_vals else 0.0
     hw_p95 = quantile(hw_vals, 0.95)
 
@@ -240,7 +250,10 @@ def main():
             tr_st, tr_en, tr_dur = iter_spans[bw_iter][si]
             meas_bw = span_bw_stats(tr_st, tr_en)
         else:
-            tr_st, tr_dur = st_us, med_us
+            if args.chrome_trace:
+                tr_st, _, tr_dur = iter_spans[trace_iter][si]
+            else:
+                tr_st, tr_dur = st_us, med_us
             meas_bw = None
 
         ops = sp.get("ops", [])
@@ -267,8 +280,20 @@ def main():
 
         amp = (meas_bw["tot_bytes"] / tot_b) if (meas_bw and tot_b > 0) else None
         tag = classify_span(gops, tot_b, meas_bw)
-        mac_usage_pct = (gops / peak_gmacs_s * 100.0) if peak_gmacs_s > 0 else 0.0
-        npu_cycles = int(round(macs / args.macs_per_cycle)) if args.macs_per_cycle > 0 else 0
+        span_dtype = sp.get("dtype", "int8")
+        span_is_dw = bool(sp.get("is_depthwise", False))
+        span_out_px = int(sp.get("out_pixels", 0))
+        if span_is_dw:
+            span_ops_per_cycle = 128.0
+        elif span_dtype == "fp16":
+            span_ops_per_cycle = args.macs_per_cycle  # 512 MAC/cycle = 1024 OPs/cycle
+        else:
+            span_ops_per_cycle = args.macs_per_cycle * 2.0  # 1024 MAC/cycle = 2048 OPs/cycle
+        span_peak_gops = span_ops_per_cycle * npu_mhz / 1e3
+        mac_usage_pct = (gops / span_peak_gops * 100.0) if span_peak_gops > 0 else 0.0
+        compute_cycles = int(round(macs / span_ops_per_cycle)) if span_ops_per_cycle > 0 else 0
+        pipe_floor_cycles = span_out_px * 4
+        npu_cycles = max(compute_cycles, pipe_floor_cycles) if macs > 0 else pipe_floor_cycles
         eff_bytes = meas_bw["tot_bytes"] if meas_bw else tot_b
         ddr_cycles = (
             int(round((eff_bytes / (args.ddr_peak_gbs * 1e3)) * npu_mhz))
@@ -299,6 +324,15 @@ def main():
                 "op_name": op_name,
             }
         )
+
+    if args.chrome_trace:
+        from rv1126b_trace import export_board, read_tasks
+
+        path = args.tasks_csv or args.csv.with_suffix(".tasks.csv")
+        tasks = read_tasks(path, trace_iter) if args.tasks_csv or path.exists() else {}
+        export_board(args.chrome_trace, meta["model"], meta["spans"], iter_spans[trace_iter],
+                     tasks, bw_samples, trace_iter)
+        print(f"Wrote Perfetto JSON -> {args.chrome_trace}")
 
     # Single-span waveform drilldown mode (for progressive LLM/human inspection).
     if args.span is not None:
@@ -492,12 +526,17 @@ def main():
 
     eff_tops = (total_macs / (hw_med * 1e6)) if hw_med > 0 else 0.0
     eff_mac_pct = ((total_macs / (hw_med * 1e3)) / peak_gmacs_s * 100.0) if (hw_med > 0 and peak_gmacs_s > 0) else 0.0
-    print(f"Model      : {meta['model']} (mode={meta['mode']}, NPU={npu_mhz:.0f} MHz)")
-    print(
-        f"Tasks      : {meta['total_orig_tasks']} orig -> {meta['total_emitted_tasks']} emitted "
-        f"({meta['marker_count']} markers, skipped: reuse={meta.get('skipped_reuse', 0)}, "
-        f"dpu_noraw={meta.get('skipped_dpu_noraw', 0)})"
-    )
+    print(f"Model      : {meta['model']} (mode={meta.get('mode', 'pc_status')}, NPU={npu_mhz:.0f} MHz)")
+    if "total_tasks" in meta:
+        print(
+            f"Tasks      : {meta['total_tasks']} tasks, {len(meta['spans'])} operator spans (zero instrumentation)"
+        )
+    else:
+        print(
+            f"Tasks      : {meta['total_orig_tasks']} orig -> {meta['total_emitted_tasks']} emitted "
+            f"({meta['marker_count']} markers, skipped: reuse={meta.get('skipped_reuse', 0)}, "
+            f"dpu_noraw={meta.get('skipped_dpu_noraw', 0)})"
+        )
     print(
         f"HW Latency : med={hw_med:.2f} us  min={hw_min:.2f} us  p95={hw_p95:.2f} us  "
         f"({len(hw_vals)} iters) | sum(spans)={total_span_us:.2f} us"
@@ -558,50 +597,6 @@ def main():
                 f"{share:>5.1f}% {r['mac_usage_pct']:>4.1f}% {r['gbs']:>6.2f}  {r['op_type']:<18} {r['op_name']}"
             )
 
-    if args.chrome_trace:
-        events = [
-            {"name": "process_name", "ph": "M", "pid": 1, "args": {"name": "RV1126B NPU"}},
-            {"name": "thread_name", "ph": "M", "pid": 1, "tid": 1, "args": {"name": "Operators"}},
-        ]
-        for r in rows:
-            ev_args = {
-                "task_start": r["task_start"],
-                "task_end": r["task_end"],
-                "task_count": r["task_count"],
-                "macs": r["macs"],
-                "theo_bytes": r["bytes"],
-                "gops": round(r["gops"], 2),
-                "mac_usage_pct": round(r["mac_usage_pct"], 1),
-                "npu_cycles": r["npu_cycles"],
-                "ddr_cycles": r["ddr_cycles"],
-                "theo_gb_s": round(r["gbs"], 2),
-            }
-            if r["meas_bw"]:
-                ev_args["meas_gb_s"] = round(r["meas_bw"]["gbs"], 2)
-                ev_args["meas_rd_gb_s"] = round(r["meas_bw"]["rd_gbs"], 2)
-                ev_args["meas_wr_gb_s"] = round(r["meas_bw"]["wr_gbs"], 2)
-                ev_args["meas_wt_gb_s"] = round(r["meas_bw"]["wt_gbs"], 2)
-                ev_args["meas_kb"] = round(r["meas_bw"]["tot_bytes"] / 1024.0, 2)
-            events.append(
-                {
-                    "name": f"[{r['span_idx']}] {r['op_type']} {r['op_name']}",
-                    "cat": r["op_type"],
-                    "ph": "X",
-                    "ts": round(r["start_us"], 2),
-                    "dur": round(max(r["trace_dur_us"], 0.01), 2),
-                    "pid": 1,
-                    "tid": 1,
-                    "args": ev_args,
-                }
-            )
-        for s in bw_samples:
-            ts = round(s["t_us"], 2)
-            events.append({"name": "DDR Total (GB/s)", "ph": "C", "ts": ts, "pid": 1, "args": {"GB/s": round(s["tot_gbs"], 3)}})
-            events.append({"name": "DDR FeatRd (GB/s)", "ph": "C", "ts": ts, "pid": 1, "args": {"GB/s": round(s["rd_gbs"], 3)}})
-            events.append({"name": "DDR FeatWr (GB/s)", "ph": "C", "ts": ts, "pid": 1, "args": {"GB/s": round(s["wr_gbs"], 3)}})
-            events.append({"name": "DDR WtRd (GB/s)", "ph": "C", "ts": ts, "pid": 1, "args": {"GB/s": round(s["wt_gbs"], 3)}})
-        args.chrome_trace.write_text(json.dumps({"traceEvents": events}))
-        print(f"\nWrote Chrome Trace / Perfetto JSON -> {args.chrome_trace}")
 
 
 if __name__ == "__main__":

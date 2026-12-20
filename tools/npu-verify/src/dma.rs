@@ -268,10 +268,6 @@ impl DmaBuffer {
         Self::from_fd(fd, size)
     }
 
-    pub fn as_mut_ptr(&self) -> *mut u8 {
-        self.mapping.ptr.as_ptr().cast::<u8>()
-    }
-
     pub(crate) fn from_fd(fd: OwnedFd, size: usize) -> Result<Self, nix::Error> {
         let mapping =
             MappedDmaBuffer::map_owned(fd, size, ProtFlags::PROT_READ | ProtFlags::PROT_WRITE)?;
