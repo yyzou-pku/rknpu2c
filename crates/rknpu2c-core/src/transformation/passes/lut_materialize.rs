@@ -112,3 +112,24 @@ impl EnginePass for LutMaterializePass {
         Ok(changed)
     }
 }
+
+/// Extract all materialized `(LutCacheKey, LutSpec)` entries from an [`EngineGraph`]
+/// so downstream dynamic specializers can populate [`LutMaterializePass::with_cache`]
+/// without inspecting individual `DpuOp` variants.
+pub fn collect_lut_cache(eng: &EngineGraph) -> Vec<(LutCacheKey, LutSpec)> {
+    let mut map: HashMap<LutCacheKey, LutSpec> = HashMap::new();
+    for node in &eng.nodes {
+        if let Some(DpuOp::ConvPost {
+            act,
+            lut_id: Some(lid),
+            lut_x_range,
+            lut_y_range,
+            ..
+        }) = &node.dpu
+        {
+            let key = LutCacheKey::new(*act, *lut_x_range, *lut_y_range);
+            map.entry(key).or_insert_with(|| eng.lut(*lid).clone());
+        }
+    }
+    map.into_iter().collect()
+}

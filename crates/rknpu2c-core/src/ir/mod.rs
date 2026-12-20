@@ -7,3 +7,4 @@
 pub mod engine;
 pub mod graph;
 pub mod schedule;
+pub mod shape_prop;

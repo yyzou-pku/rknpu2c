@@ -16,7 +16,106 @@ use crate::transformation::passes::{ScheduleAnalysisManager, SchedulePass};
 use crate::target::TargetSpec;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Extract all static, shape-invariant packed weights (and their bias/BN tables) from
+/// a reference [`ScheduledProgram`] into a 64-byte-aligned resident bank, optionally
+/// appending a shared uniform `[127, 127, 0, 0]` depthwise pool.
+///
+/// Returns `(prepacked, resident_bank, strippable_const_names)`:
+/// - `strippable_const_names`: constant tensor names whose raw `const_data` can safely be
+///   dropped from a frozen template graph (excludes large depthwise kernels that may be
+///   width-split on other shapes).
+pub fn extract_resident_bank(
+    prog: &ScheduledProgram<'_>,
+    template_consts: &HashSet<String>,
+    uniform_pool_bytes: usize,
+) -> Result<(PrepackedCoefs, Vec<u8>, HashSet<String>)> {
+    let mut resident_bank = Vec::new();
+    let mut prepacked_weights: HashMap<String, PrepackedWeight> = HashMap::new();
+    let mut preserve_source: HashSet<String> = HashSet::new();
+
+    for (op_idx, op) in prog.ops.iter().enumerate() {
+        let ScheduledOpKind::Conv(c) = &op.kind else {
+            continue;
+        };
+        if c.dynamic_weight.is_some() {
+            continue;
+        }
+        let Some(core) = prog.eng.nodes[op_idx].cna_core.as_ref() else {
+            continue;
+        };
+        let wt_name = &prog.eng.surface(core.weight_surface).name;
+        if !template_consts.contains(wt_name) {
+            continue;
+        }
+        let Some(bytes) = op.packed.weights.as_ref().and_then(|b| b.as_owned()) else {
+            continue;
+        };
+
+        // Large depthwise kernels may be width-split on some shapes; keep raw bytes as fallback.
+        if c.depthwise && c.weights_height >= 5 && op.io.output_channels >= 96 {
+            preserve_source.insert(wt_name.clone());
+        }
+
+        if prepacked_weights.contains_key(wt_name) {
+            continue;
+        }
+        let off = resident_bank.len() as u32;
+        resident_bank.extend_from_slice(bytes);
+        let aligned = align_up(resident_bank.len(), crate::ir::schedule::ALIGN_ARENA);
+        resident_bank.resize(aligned, 0);
+
+        let bias_offset = if let Some(ref b_bytes) = op.packed.biases {
+            let boff = resident_bank.len() as u32;
+            resident_bank.extend_from_slice(b_bytes);
+            let b_aligned = align_up(resident_bank.len(), crate::ir::schedule::ALIGN_ARENA);
+            resident_bank.resize(b_aligned, 0);
+            Some(boff)
+        } else {
+            None
+        };
+
+        prepacked_weights.insert(
+            wt_name.clone(),
+            PrepackedWeight {
+                offset: off,
+                len: bytes.len(),
+                dcomp: op.packed.dcomp,
+                bias_offset,
+                bn_offset: c.bn_offset,
+            },
+        );
+    }
+
+    let strippable: HashSet<String> = prepacked_weights
+        .keys()
+        .filter(|name| !preserve_source.contains(*name))
+        .cloned()
+        .collect();
+
+    let uniform_pool = if uniform_pool_bytes > 0 {
+        let cap = align_up(uniform_pool_bytes, crate::ir::schedule::ALIGN_ARENA);
+        let pool_off = resident_bank.len() as u32;
+        let start = resident_bank.len();
+        resident_bank.resize(start + cap, 0);
+        for chunk in resident_bank[start..start + cap].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&crate::backend::uniform::TAPS);
+        }
+        Some((pool_off, cap))
+    } else {
+        None
+    };
+
+    Ok((
+        PrepackedCoefs {
+            weights: prepacked_weights,
+            uniform_pool,
+        },
+        resident_bank,
+        strippable,
+    ))
+}
 
 /// Pre-packed resident weight (and optional bias/BN table) already placed in `[0 .. resident_size)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
