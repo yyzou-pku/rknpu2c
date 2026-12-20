@@ -171,6 +171,7 @@ impl RewritePattern for LowerSoftmaxPattern {
         let old_nodes = std::mem::take(&mut graph.nodes);
         let mut new_nodes = Vec::with_capacity(old_nodes.len() + 32);
         let mut changed = false;
+        let mut emitted_channel_sm = false;
 
         // Group contiguous independent `Softmax { axis: 1 }` heads by stage
         // (all ReduceMax+Sub -> all Exp -> all Recip -> all Mul) so `LutCanonicalizePass`
@@ -548,6 +549,7 @@ impl RewritePattern for LowerSoftmaxPattern {
                                 });
                             }
                             changed = true;
+                            emitted_channel_sm = true;
                             continue;
                         }
 
@@ -624,6 +626,53 @@ impl RewritePattern for LowerSoftmaxPattern {
                         let s_tot = h_dim * w_dim;
                         let fh = factor_dim(h_dim);
                         let fw = factor_dim(w_dim);
+                        // RV1126B PPU pooling kernel config fields (`kh_m1`, `kw_m1`) are 3-bit
+                        // unsigned (max kernel 8; `factor_dim` factors up to 7). When spatial
+                        // length has a prime factor > 7 (e.g. 11, 13, 17, 31, 37), transpose
+                        // spatial <-> channel and delegate to channel-axis Softmax (exact, no
+                        // kernel-size limit).
+                        if fh.iter().any(|&f| f > 7) || fw.iter().any(|&f| f > 7) {
+                            let y_dtype = graph.tensors[final_out.0].dtype;
+                            let y_quant = graph.tensors[final_out.0].quant.clone();
+                            let x_tr = graph.add_intermediate_like(
+                                format!("{}_sm_tr_in", n.name),
+                                x_tid,
+                                vec![1, s_tot, c_dim],
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_sm_tr_in", n.name),
+                                op: GraphOp::Transpose { perm: vec![0, 2, 1] },
+                                inputs: vec![x_tid],
+                                outputs: vec![x_tr],
+                                dead: false,
+                            });
+                            let y_tr = graph.add_intermediate(
+                                format!("{}_sm_tr_ch", n.name),
+                                vec![1, s_tot, c_dim],
+                                y_dtype,
+                                y_quant,
+                            );
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_sm_ch", n.name),
+                                op: GraphOp::Softmax { axis: 1 },
+                                inputs: vec![x_tr],
+                                outputs: vec![y_tr],
+                                dead: false,
+                            });
+                            new_nodes.push(GraphNode {
+                                id: NodeId(new_nodes.len()),
+                                name: format!("{}_sm_tr_out", n.name),
+                                op: GraphOp::Transpose { perm: vec![0, 2, 1] },
+                                inputs: vec![y_tr],
+                                outputs: vec![final_out],
+                                dead: false,
+                            });
+                            changed = true;
+                            emitted_channel_sm = true;
+                            continue;
+                        }
                         let steps = fh.len().max(fw.len());
 
                         // 1. m = MaxPool pyramid -> [1, C, 1, 1]
@@ -742,6 +791,9 @@ impl RewritePattern for LowerSoftmaxPattern {
         }
         flush_sm(&mut new_nodes, &mut sm_pre, &mut sm_exp, &mut sm_inv, &mut sm_mul, &mut sm_outs);
         graph.nodes = new_nodes;
+        if emitted_channel_sm {
+            self.rewrite_graph(graph, target)?;
+        }
         Ok(changed)
     }
 }
@@ -839,6 +891,42 @@ mod tests {
                 .any(|n| !n.dead && matches!(n.op, GraphOp::Softmax { .. })),
             "4D [1,C,H,1] Softmax axis=2 must be fully lowered"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prime_spatial_softmax_compiles_without_pooling_kernel_overflow() -> Result<()> {
+        let target = TargetSpec::rv1126b();
+        let tmp = std::env::temp_dir().join("rknpu2c_test_prime_spatial_sm");
+        std::fs::create_dir_all(&tmp)?;
+        for &l in &[13usize, 17, 31, 37] {
+            let mut graph = Graph::default();
+            let x = graph.add_tensor(
+                "x".into(),
+                vec![1, 16, l],
+                DType::Int8,
+                QuantParam::PerTensor { scale: 0.05, zp: 0 },
+                TensorRole::Input,
+                None,
+            );
+            let y = graph.add_tensor(
+                "y".into(),
+                vec![1, 16, l],
+                DType::Int8,
+                QuantParam::PerTensor { scale: 1.0 / 255.0, zp: -128 },
+                TensorRole::Output,
+                None,
+            );
+            graph.inputs.push(x);
+            graph.outputs.push(y);
+            graph.add_node("sm_sp".into(), GraphOp::Softmax { axis: 2 }, vec![x], vec![y]);
+            graph.rebuild_use_def();
+
+            let out_rknn = tmp.join(format!("sm_l{l}.rknn"));
+            crate::compile_graph(&mut graph, &target, &out_rknn, &crate::CompileOptions::default())?;
+            assert!(out_rknn.exists(), "expected compiled rknn for prime L={l}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
 }

@@ -150,7 +150,13 @@ impl MixedPrecisionPass {
                 scale_mul,
                 ..
             } => {
-                if inputs.len() < 2 || *scale_mul <= 0.0 || *oc < 2 || *oc % 2 != 0 {
+                // RV1126B F3 FP16 Conv bypasses DPU OUT_CVT scaling, so only unit-scale
+                // (`scale_mul == 1.0`) dynamic MatMuls can run in FP16 without dropping `1/sqrt(d)`.
+                if inputs.len() < 2
+                    || (*scale_mul - 1.0).abs() > 1e-5
+                    || *oc < 2
+                    || *oc % 2 != 0
+                {
                     return false;
                 }
                 let x_t = &graph.tensors[inputs[0].0];
@@ -1121,5 +1127,39 @@ mod tests {
         let pass = MixedPrecisionPass::new(["*".to_string()], false, 0.25, true);
         let _ = pass.run(&mut g, &target).unwrap();
         assert_eq!(g.tensors[y.0].dtype, DType::Int8, "oversized 3x3x1024 FP16 Conv must stay INT8");
+    }
+
+    #[test]
+    fn dynamic_conv1x1_non_unit_scale_mul_stays_int8_while_unit_promotes_fp16() {
+        let target = TargetSpec::rv1126b();
+        let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+        for (scale_mul, expect_fp16) in [(0.25f32, false), (1.0f32, true)] {
+            let mut g = Graph::default();
+            let x = g.add_tensor("x".into(), vec![1, 16, 16], DType::Int8, q.clone(), TensorRole::Input, None);
+            let w = g.add_tensor("w".into(), vec![1, 16, 16], DType::Int8, q.clone(), TensorRole::Input, None);
+            let y = g.add_tensor("y".into(), vec![1, 16, 16], DType::Int8, q.clone(), TensorRole::Output, None);
+            g.inputs.extend([x, w]);
+            g.outputs.push(y);
+            g.add_node(
+                "dmm".into(),
+                GraphOp::DynamicConv1x1 {
+                    in_ch_offset: 0,
+                    wt_ch_offset: 0,
+                    oc: 16,
+                    scale_mul,
+                },
+                vec![x, w],
+                vec![y],
+            );
+            g.rebuild_use_def();
+
+            let pass = MixedPrecisionPass::new(["*".to_string()], false, 0.25, true);
+            let _ = pass.run(&mut g, &target).unwrap();
+            let actual_fp16 = g.tensors[y.0].dtype == DType::Fp16;
+            assert_eq!(
+                actual_fp16, expect_fp16,
+                "scale_mul={scale_mul}: expected fp16={expect_fp16}, got {actual_fp16}"
+            );
+        }
     }
 }

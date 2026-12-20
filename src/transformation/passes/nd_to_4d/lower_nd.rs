@@ -674,9 +674,11 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                     &mut out_nodes,
                     &mut views,
                     &mut emitted_producer,
+                    &use_cnt,
                     &n.name,
                     in_view,
                     &orig_shapes[in_tid.0],
+                    &orig_shapes[out_tid.0],
                     out_tid,
                     *axis,
                     indices,
@@ -2039,19 +2041,48 @@ fn lower_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn lower_gather(
     graph: &mut Graph,
     out_nodes: &mut Vec<GraphNode>,
     views: &mut HashMap<TensorId, NdView>,
     emitted_producer: &mut HashMap<TensorId, NodeId>,
+    use_cnt: &HashMap<TensorId, usize>,
     node_name: &str,
     in_view: NdView,
     in_orig_sh: &[usize],
+    out_orig_sh: &[usize],
     out_tid: TensorId,
     raw_axis: i32,
     indices: &[i64],
     idx_shape: &[usize],
 ) -> Result<()> {
+    // 5D packed QKV `[qkv, 1, H, L, D]` scalar Gather(axis=0, idx=0/1/2) -> MultiHead `[1, H, L, D]`.
+    if let NdView::Qkv5d { qkv, .. } = in_view {
+        let ax = if raw_axis < 0 { raw_axis + 5 } else { raw_axis };
+        if ax == 0 && indices.len() == 1 {
+            let idx = indices[0];
+            let norm_idx = if idx < 0 { idx + qkv as i64 } else { idx };
+            if norm_idx >= 0 && (norm_idx as usize) < qkv {
+                return lower_slice(
+                    graph,
+                    out_nodes,
+                    views,
+                    emitted_producer,
+                    use_cnt,
+                    node_name,
+                    in_view,
+                    in_orig_sh,
+                    out_orig_sh,
+                    out_tid,
+                    &[norm_idx],
+                    &[norm_idx + 1],
+                    &[0],
+                    &[1],
+                );
+            }
+        }
+    }
     let NdView::Nlc { tid: x, .. } = in_view else {
         bail!("Unsupported Gather node {node_name} (axis={raw_axis})");
     };
@@ -3106,5 +3137,44 @@ fn lower_softmax_nd(
             views.insert(out_tid, NdView::Direct(out_tid));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qkv5d_scalar_gather_axis0_lowers_to_multihead() -> Result<()> {
+        let mut g = Graph::default();
+        let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+        // NLC input physically stored as [1, 3*2*16=96, 17]
+        let x = g.add_tensor("x".into(), vec![1, 96, 17], DType::Int8, q.clone(), TensorRole::Input, None);
+        g.tensors[x.0].logical_layout = LogicalLayout::Nlc;
+        let r5 = g.add_tensor("r5".into(), vec![1, 17, 3, 2, 16], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let t5 = g.add_tensor("t5".into(), vec![3, 1, 2, 17, 16], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let q_out = g.add_tensor("q".into(), vec![1, 2, 17, 16], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let k_out = g.add_tensor("k".into(), vec![1, 2, 17, 16], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let kt = g.add_tensor("kt".into(), vec![1, 2, 16, 17], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+        let scores = g.add_tensor("scores".into(), vec![1, 2, 17, 17], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(scores);
+        g.add_node("r5".into(), GraphOp::Reshape { target_shape: vec![1, 17, 3, 2, 16] }, vec![x], vec![r5]);
+        g.add_node("t5".into(), GraphOp::Transpose { perm: vec![2, 0, 3, 1, 4] }, vec![r5], vec![t5]);
+        g.add_node("gq".into(), GraphOp::Gather { axis: 0, indices: vec![0], idx_shape: vec![] }, vec![t5], vec![q_out]);
+        g.add_node("gk".into(), GraphOp::Gather { axis: 0, indices: vec![1], idx_shape: vec![] }, vec![t5], vec![k_out]);
+        g.add_node("kt".into(), GraphOp::Transpose { perm: vec![0, 1, 3, 2] }, vec![k_out], vec![kt]);
+        g.add_node("mm".into(), GraphOp::MatMul { trans_a: false, trans_b: false, scale_mul: 0.25 }, vec![q_out, kt], vec![scores]);
+        g.rebuild_use_def();
+
+        let changed = lower_nd_views(&mut g)?;
+        assert!(changed);
+        assert!(
+            !g.live_nodes().any(|n| matches!(n.op, GraphOp::Gather { .. })),
+            "Qkv5d scalar Gather(axis=0) must be lowered"
+        );
+        let mm_cnt = g.live_nodes().filter(|n| matches!(n.op, GraphOp::MatMul { .. })).count();
+        assert_eq!(mm_cnt, 2, "expected 2 per-head MatMuls after Qkv5d Gather lowering");
+        Ok(())
     }
 }

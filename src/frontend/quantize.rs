@@ -1694,6 +1694,7 @@ fn optimize_quant_params_with_meta(
                                 | "Reshape"
                                 | "Split"
                                 | "Slice"
+                                | "Gather"
                                 | "Flatten"
                                 | "Squeeze"
                                 | "Unsqueeze"
@@ -1701,6 +1702,17 @@ fn optimize_quant_params_with_meta(
                         ) {
                             cur = pn.input.first().map(|s| s.as_str()).unwrap_or("");
                             continue;
+                        }
+                        // Also walk through constant-scalar Mul (e.g. Q * 1/sqrt(d) folded into
+                        // MatMul.scale_mul) so the underlying activation feeding DynamicConv1x1
+                        // gets symmetric zp = 0.
+                        if pn.op_type() == "Mul" && pn.input.len() >= 2 {
+                            let a_const = init_map.contains_key(&pn.input[0]);
+                            let b_const = init_map.contains_key(&pn.input[1]);
+                            if a_const ^ b_const {
+                                cur = if a_const { pn.input[1].as_str() } else { pn.input[0].as_str() };
+                                continue;
+                            }
                         }
                     }
                     break;
@@ -4057,5 +4069,74 @@ mod tests {
             "zero-range Relu scale collapsed to {y_scale}; expected well-conditioned scale"
         );
         assert_eq!(y_zp, -128, "Relu output zero point should represent exact 0.0 at -128");
+    }
+
+    #[test]
+    fn quant_optimizer_enforces_symmetric_zp_through_gather_and_scalar_mul_into_matmul() {
+        let mut g = proto::GraphProto::default();
+        g.input.push(make_value_info("qkv".into(), &[1, 7, 192], 1));
+        g.output.push(make_value_info("scores".into(), &[1, 4, 7, 7], 1));
+        let sc_t = make_f32_tensor("inv_sqrt_d".into(), vec![], &[0.25]);
+        let idx0 = proto::TensorProto {
+            name: Some("idx0".into()),
+            dims: vec![],
+            data_type: Some(7),
+            int64_data: vec![0],
+            ..Default::default()
+        };
+        let idx1 = proto::TensorProto {
+            name: Some("idx1".into()),
+            dims: vec![],
+            data_type: Some(7),
+            int64_data: vec![1],
+            ..Default::default()
+        };
+        let init_map = HashMap::from([
+            ("inv_sqrt_d".to_string(), sc_t.clone()),
+            ("idx0".to_string(), idx0.clone()),
+            ("idx1".to_string(), idx1.clone()),
+        ]);
+        g.initializer.extend([sc_t, idx0, idx1]);
+        g.node.push(proto::NodeProto {
+            op_type: Some("Gather".into()),
+            name: Some("g_q".into()),
+            input: vec!["qkv".into(), "idx0".into()],
+            output: vec!["q".into()],
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            op_type: Some("Gather".into()),
+            name: Some("g_k".into()),
+            input: vec!["qkv".into(), "idx1".into()],
+            output: vec!["k".into()],
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            op_type: Some("Mul".into()),
+            name: Some("q_scale".into()),
+            input: vec!["q".into(), "inv_sqrt_d".into()],
+            output: vec!["q_sc".into()],
+            ..Default::default()
+        });
+        g.node.push(proto::NodeProto {
+            op_type: Some("MatMul".into()),
+            name: Some("mm_qk".into()),
+            input: vec!["q_sc".into(), "k".into()],
+            output: vec!["scores".into()],
+            ..Default::default()
+        });
+        // Asymmetric activation range on qkv so asymmetric zp would be non-zero (-43).
+        let ranges = HashMap::from([
+            ("qkv".into(), (-1.0f32, 2.0f32)),
+            ("q".into(), (-1.0f32, 2.0f32)),
+            ("k".into(), (-1.0f32, 2.0f32)),
+            ("q_sc".into(), (-0.25f32, 0.5f32)),
+            ("scores".into(), (-1.0f32, 1.0f32)),
+        ]);
+        let (qparams, sym_set, _) = optimize_quant_params_with_meta(&g, &init_map, &ranges);
+        assert_eq!(qparams["qkv"].1, 0, "qkv feeding Gather->MatMul must have symmetric zp=0");
+        assert_eq!(qparams["q"].1, 0, "q feeding Mul->MatMul must have symmetric zp=0");
+        assert_eq!(qparams["k"].1, 0, "k feeding MatMul must have symmetric zp=0");
+        assert!(sym_set.contains("qkv"));
     }
 }

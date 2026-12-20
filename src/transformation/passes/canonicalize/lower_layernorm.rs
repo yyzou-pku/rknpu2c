@@ -185,14 +185,33 @@ impl RewritePattern for LowerLayerNormPattern {
                 };
                 from_qmeta.max(from_quant)
             };
-            let (xc_use, s_in) = if x_abs_max > 128.0 && c_dim % 16 == 0 {
+            let (xc_use, s_in) = if x_abs_max > 128.0 {
                 let s = 128.0f32 / x_abs_max;
-                let sw = add_const_f32(
-                    rewriter,
-                    format!("{}_ln_xcs_w", n.name),
-                    vec![c_dim, 1, 1, 1],
-                    &vec![s; c_dim],
-                );
+                let (scale_grp, sw) = if c_dim % 16 == 0 {
+                    (
+                        c_dim as u32,
+                        add_const_f32(
+                            rewriter,
+                            format!("{}_ln_xcs_w", n.name),
+                            vec![c_dim, 1, 1, 1],
+                            &vec![s; c_dim],
+                        ),
+                    )
+                } else {
+                    let mut diag = vec![0.0f32; c_dim * c_dim];
+                    for c in 0..c_dim {
+                        diag[c * c_dim + c] = s;
+                    }
+                    (
+                        1u32,
+                        add_const_f32(
+                            rewriter,
+                            format!("{}_ln_xcs_w", n.name),
+                            vec![c_dim, c_dim, 1, 1],
+                            &diag,
+                        ),
+                    )
+                };
                 let sb = add_const_f32(
                     rewriter,
                     format!("{}_ln_xcs_b", n.name),
@@ -207,7 +226,7 @@ impl RewritePattern for LowerLayerNormPattern {
                 );
                 rewriter.emit(
                     format!("{}_ln_xc_s", n.name),
-                    conv1x1(c_dim as u32, ActKind::None),
+                    conv1x1(scale_grp, ActKind::None),
                     vec![xc, sw, sb],
                     vec![xc_s],
                 );
@@ -236,7 +255,8 @@ impl RewritePattern for LowerLayerNormPattern {
             // outlier-dominated `var_max` (e.g. Whisper blocks.4/attn_ln var_max=386 -> bin1=1.89)
             // cannot set bin-0 to 256.0 and cause 100x linear-interpolation overshoot on normal tokens.
             let vm_raw = if x_abs_max > 0.0 {
-                var_max.unwrap_or(16.0).min(x_abs_max * x_abs_max)
+                let fallback_vm = (x_abs_max * x_abs_max * 0.5).max(1e-4);
+                var_max.unwrap_or(fallback_vm).min(x_abs_max * x_abs_max)
             } else {
                 var_max.unwrap_or(16.0)
             };
@@ -602,5 +622,84 @@ impl RewritePattern for LowerLayerNormPattern {
         );
         rewriter.emit(format!("{}_ln_affine", n.name), conv1x1(c_dim as u32, ActKind::None), vec![norm_tid, dw_w, dw_b], vec![final_out]);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::graph::Graph;
+    use crate::transformation::passes::pattern::PatternRewritePass;
+    use crate::transformation::passes::GraphPass;
+
+    #[test]
+    fn hdr_fp16_layernorm_prescales_unaligned_channels_and_estimates_var_max() -> Result<()> {
+        let target = TargetSpec::rv1126b();
+        for &c_dim in &[24usize, 32, 40] {
+            let mut graph = Graph::default();
+            // High-dynamic-range input (~800.0 -> |xc|^2 > f16::MAX) with var_max = None.
+            let x = graph.add_tensor(
+                "x".into(),
+                vec![1, c_dim, 1, 16],
+                DType::Int8,
+                QuantParam::PerTensor { scale: 800.0 / 255.0, zp: -128 },
+                TensorRole::Input,
+                None,
+            );
+            let g = graph.add_tensor(
+                "g".into(),
+                vec![c_dim],
+                DType::Fp32,
+                QuantParam::None,
+                TensorRole::Constant,
+                Some(f32_bytes(&vec![1.0f32; c_dim])),
+            );
+            let b = graph.add_tensor(
+                "b".into(),
+                vec![c_dim],
+                DType::Fp32,
+                QuantParam::None,
+                TensorRole::Constant,
+                Some(f32_bytes(&vec![0.0f32; c_dim])),
+            );
+            let y = graph.add_tensor(
+                "y".into(),
+                vec![1, c_dim, 1, 16],
+                DType::Int8,
+                QuantParam::PerTensor { scale: 0.05, zp: 0 },
+                TensorRole::Output,
+                None,
+            );
+            graph.inputs.push(x);
+            graph.outputs.push(y);
+            graph.add_node(
+                "ln".into(),
+                GraphOp::LayerNorm { eps: 1e-5, var_max: None },
+                vec![x, g, b],
+                vec![y],
+            );
+            graph.rebuild_use_def();
+
+            let changed = PatternRewritePass::single(LowerLayerNormPattern).run(&mut graph, &target)?;
+            assert!(changed);
+
+            // Must emit xc pre-scaling node for both 16-aligned and unaligned C.
+            assert!(
+                graph.live_nodes().any(|n| n.name == "ln_ln_xc_s"),
+                "c_dim={c_dim}: expected pre-scaling node ln_ln_xc_s for HDR input"
+            );
+            // Rsqrt pre_act_range must scale with x_abs_max^2 (not hardcoded 16.0 -> 1.25).
+            let inv_t = graph
+                .tensors
+                .iter()
+                .find(|t| t.name == "ln_ln_inv")
+                .expect("missing ln_ln_inv");
+            let rsqrt_max = inv_t.qmeta.pre_act_range.expect("missing pre_act_range").max;
+            assert!(
+                rsqrt_max > 1000.0,
+                "c_dim={c_dim}: expected rsqrt_x_max > 1000 for HDR input without var_max, got {rsqrt_max}"
+            );
+        }
+        Ok(())
     }
 }
