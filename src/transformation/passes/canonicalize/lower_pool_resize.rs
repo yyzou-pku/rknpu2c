@@ -126,11 +126,16 @@ impl RewritePattern for FactorLargePoolPyramidPattern {
                     vec![sh[0], sh[1], cur_h, cur_w],
                 )
             };
+            // When an axis reduces to a single output element (`cur_h == 1` or `cur_w == 1`),
+            // stride along that axis is mathematically irrelevant; clamp to 1 so prime factors
+            // > 7 (e.g. 13 for 1440x832, 17 for 1920x1088) stay within CNA's 3-bit stride field.
+            let sh_step = if cur_h == 1 { 1 } else { kh as u32 };
+            let sw_step = if cur_w == 1 { 1 } else { kw as u32 };
             rewriter.emit(
                 format!("{}_gap_s{step}", n.name),
                 GraphOp::AvgPool {
                     kernel: [kh as u32, kw as u32],
-                    stride: [kh as u32, kw as u32],
+                    stride: [sh_step, sw_step],
                     pads: [0, 0, 0, 0],
                 },
                 vec![cur_in],
