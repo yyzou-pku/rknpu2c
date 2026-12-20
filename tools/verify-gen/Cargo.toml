@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "verify-gen"
 version = "0.1.0"
@@ -6,7 +8,8 @@ license = "AGPL-3.0-only"
 description = "Host-side test suite generator for RV1126B NPU on-board correctness and performance verification"
 
 [dependencies]
-rknpu2c = { path = "../.." }
+rknpu2c-core = { path = "../../crates/rknpu2c-core" }
+rknpu2c-quant = { path = "../../crates/rknpu2c-quant", features = ["clap"] }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 prost = "0.13"

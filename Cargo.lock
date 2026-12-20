@@ -1048,11 +1048,31 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rknpu2c-core",
+ "rknpu2c-quant",
+]
+
+[[package]]
+name = "rknpu2c-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "half",
+ "rknpu-pac",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rknpu2c-quant"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
  "image",
  "prost 0.13.5",
  "prost-build",
- "rknpu-pac",
+ "rknpu2c-core",
  "serde",
  "serde_json",
  "tract-onnx",

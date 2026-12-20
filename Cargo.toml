@@ -1,20 +1,22 @@
+[workspace]
+members = [
+    ".",
+    "crates/rknpu-pac",
+    "crates/rknpu2c-core",
+    "crates/rknpu2c-quant",
+]
+exclude = ["tools/verify-gen", "tools/npu-verify", "tools/fuzz"]
+resolver = "2"
+
 [package]
 name = "rknpu2c"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Open-source ONNX-to-RKNN compiler for Rockchip NPU"
+description = "Open-source ONNX-to-RKNN compiler CLI for Rockchip NPU"
 
 [dependencies]
+rknpu2c-core = { path = "crates/rknpu2c-core" }
+rknpu2c-quant = { path = "crates/rknpu2c-quant", features = ["clap"] }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-half = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
-prost = "0.13"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-rknpu-pac = { path = "crates/rknpu-pac" }
-tract-onnx = "0.23"
-
-[build-dependencies]
-prost-build = "0.13"

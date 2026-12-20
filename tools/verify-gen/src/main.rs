@@ -22,12 +22,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tract_onnx::prelude::*;
 
-use rknpu2c::compile_graph_to_rknn;
-use rknpu2c::frontend::onnx::{load_qdq_proto_to_graph, proto};
-use rknpu2c::frontend::quantize::{
+use rknpu2c_core::pipeline::{compile_graph, CompileOptions};
+use rknpu2c_core::target::TargetSpec;
+use rknpu2c_quant::onnx::{load_qdq_proto_to_graph, proto};
+use rknpu2c_quant::quantize::{
     make_f32_tensor, make_value_info, prepare_static_onnx, quantize_float_onnx, CalibMethod,
 };
-use rknpu2c::target::TargetSpec;
 
 #[derive(Parser, Debug)]
 #[command(name = "verify-gen", about = "Generate RV1126B on-board NPU verification suite")]
@@ -327,8 +327,13 @@ fn emit_case(
     let mut graph = load_qdq_proto_to_graph(&qdq_model)
         .with_context(|| format!("[{name}] QDQ -> Graph failed"))?;
     let rknn_path = out_dir.join(format!("{name}.rknn"));
-    compile_graph_to_rknn(&mut graph, target, &rknn_path, fp16_io, false)
-        .with_context(|| format!("[{name}] RKNN compile failed"))?;
+    compile_graph(
+        &mut graph,
+        target,
+        &rknn_path,
+        &CompileOptions { fp16_io, ..Default::default() },
+    )
+    .with_context(|| format!("[{name}] RKNN compile failed"))?;
 
     write_f32_bin(&out_dir.join(format!("{name}.in.f32")), &test_in)?;
     write_f32_bin(&out_dir.join(format!("{name}.fp32.f32")), &fp32_out)?;
