@@ -493,6 +493,17 @@ fn compute_percentile_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) ->
 /// using OpenPPL PPQ `TorchMSEObserver` (`ppq_observer_range.py:422-494`) 2D `(start, step)`
 /// search over the 2048-bin histogram (with coarse-to-fine refinement).
 fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, f32) {
+    compute_mse_range_inner(min_v, max_v, hist, total, &[], &[])
+}
+
+fn compute_mse_range_inner(
+    min_v: f32,
+    max_v: f32,
+    hist: &[u64],
+    total: u64,
+    left_tails: &[(f64, f64)],
+    right_tails: &[(f64, f64)],
+) -> (f32, f32) {
     if total == 0 || (max_v - min_v).abs() < 1e-12 {
         return (min_v, max_v);
     }
@@ -508,8 +519,28 @@ fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, 
             nz.push((idx, cnt as f64));
         }
     }
-    if nz.len() <= 1 {
+    if nz.len() <= 1 && left_tails.is_empty() && right_tails.is_empty() {
         return (min_v, max_v);
+    }
+
+    // Precompute exact O(1) L2 tail moments in `bin_w` units:
+    // - Left tails have `v < min_v`, so `pos = (v - min_v) / bin_w < 0 <= start`.
+    //   Distance to `start` is `start - pos = start + (-pos)` (both >= 0, zero cancellation).
+    // - Right tails have `v > max_v`, so `d = (v - max_v) / bin_w > 0`.
+    //   Distance to `end.min(n)` is `d + (n - end.min(n))` (both >= 0, zero cancellation).
+    let (mut lt_c, mut lt_s, mut lt_q) = (0.0f64, 0.0f64, 0.0f64);
+    for &(v, cnt) in left_tails {
+        let neg_pos = ((min_v as f64) - v).max(0.0) / bin_w;
+        lt_c += cnt;
+        lt_s += cnt * neg_pos;
+        lt_q += cnt * neg_pos * neg_pos;
+    }
+    let (mut rt_c, mut rt_s, mut rt_q) = (0.0f64, 0.0f64, 0.0f64);
+    for &(v, cnt) in right_tails {
+        let d = (v - (max_v as f64)).max(0.0) / bin_w;
+        rt_c += cnt;
+        rt_s += cnt * d;
+        rt_q += cnt * d * d;
     }
 
     const Q_LEVELS: usize = 255;
@@ -517,7 +548,8 @@ fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, 
 
     // Exact PPQ `TorchMSEObserver.compute_mse_loss` (`ppq_observer_range.py:422-454`):
     // assumes uniform density within each histogram bin and evaluates exact L2 error
-    // in bin-width units for `[start, end = start + Q_LEVELS * step]`.
+    // in bin-width units for `[start, end = start + Q_LEVELS * step]`, plus exact L2
+    // clipping error for any out-of-window tail bins.
     let ppq_mse_loss = |start: usize, step: usize| -> f64 {
         let end = start + Q_LEVELS * step;
         let mut loss = 0.0f64;
@@ -538,6 +570,14 @@ fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, 
                 }
             };
             loss += cnt * err * err;
+        }
+        if lt_c > 0.0 {
+            let s = start as f64;
+            loss += lt_c * s * s + 2.0 * lt_s * s + lt_q;
+        }
+        if rt_c > 0.0 {
+            let e_rem = (n.saturating_sub(end)) as f64;
+            loss += rt_c * e_rem * e_rem + 2.0 * rt_s * e_rem + rt_q;
         }
         loss
     };
@@ -602,6 +642,87 @@ fn compute_mse_range(min_v: f32, max_v: f32, hist: &[u64], total: u64) -> (f32, 
     let rmin = ((min_v as f64) + (best_start as f64) * bin_w) as f32;
     let rmax = ((min_v as f64) + (best_end as f64) * bin_w) as f32;
     (rmin.max(min_v).min(0.0), rmax.min(max_v).max(0.0))
+}
+
+/// Two-stage zoom-in PPQ MSE calibration with exact tail L2 accounting:
+/// 1. Reconstructs exact coarse tail bins outside `[zlo, zhi]` capped to observed `(lt, rt)` counts.
+/// 2. Searches the fine `[zlo, zhi]` histogram with exact O(1) L2 clipping penalty for all tail bins,
+///    preventing over-clipping toward sparse high-energy tails while keeping extreme >4x outliers
+///    (e.g. Whisper attention sinks at `-434` on a `[-5, +5]` body) bounded to `[zlo, zhi]`.
+#[allow(clippy::too_many_arguments)]
+fn compute_mse_range_with_tails(
+    min_v: f32,
+    max_v: f32,
+    coarse_hist: &[u64],
+    zlo: f32,
+    zhi: f32,
+    zoom_hist: &[u64],
+    lt: u64,
+    rt: u64,
+) -> (f32, f32) {
+    let in_cnt: u64 = zoom_hist.iter().sum();
+    if lt == 0 && rt == 0 {
+        return compute_mse_range(zlo, zhi, zoom_hist, in_cnt);
+    }
+    let coarse_n = coarse_hist.len();
+    let coarse_w = ((max_v - min_v) as f64) / (coarse_n as f64);
+    if !coarse_w.is_finite() || coarse_w <= 0.0 {
+        return compute_mse_range(zlo, zhi, zoom_hist, in_cnt);
+    }
+
+    // Extract left tail bins (< zlo) walking outside-in so counts sum exactly to `lt`.
+    let mut left_tails: Vec<(f64, f64)> = Vec::new();
+    if lt > 0 {
+        let mut rem = lt;
+        for (b, &cnt) in coarse_hist.iter().enumerate() {
+            if rem == 0 {
+                break;
+            }
+            let lo_b = (min_v as f64) + (b as f64) * coarse_w;
+            if lo_b >= zlo as f64 {
+                break;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let hi_b = lo_b + coarse_w;
+            let take = cnt.min(rem);
+            let eff_hi = hi_b.min(zlo as f64);
+            left_tails.push((0.5 * (lo_b + eff_hi), take as f64));
+            rem -= take;
+        }
+        if rem > 0 {
+            left_tails.push((zlo as f64, rem as f64));
+        }
+    }
+
+    // Extract right tail bins (> zhi) walking outside-in so counts sum exactly to `rt`.
+    let mut right_tails: Vec<(f64, f64)> = Vec::new();
+    if rt > 0 {
+        let mut rem = rt;
+        for (b, &cnt) in coarse_hist.iter().enumerate().rev() {
+            if rem == 0 {
+                break;
+            }
+            let lo_b = (min_v as f64) + (b as f64) * coarse_w;
+            let hi_b = lo_b + coarse_w;
+            if hi_b <= zhi as f64 {
+                break;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let take = cnt.min(rem);
+            let eff_lo = lo_b.max(zhi as f64);
+            right_tails.push((0.5 * (eff_lo + hi_b), take as f64));
+            rem -= take;
+        }
+        if rem > 0 {
+            right_tails.push((zhi as f64, rem as f64));
+        }
+    }
+
+    compute_mse_range_inner(zlo, zhi, zoom_hist, in_cnt, &left_tails, &right_tails)
 }
 
 /// Compute optimal `[rmin, rmax]` minimizing KL-divergence $D_{KL}(P \| Q)$
@@ -1121,9 +1242,10 @@ fn calibrate_with_tract(
                     }
                 }
                 CalibMethod::Mse => {
-                    if let Some((zlo, zhi, zh, _, _)) = zoom_hists.get(&i) {
-                        let in_cnt: u64 = zh.iter().sum();
-                        compute_mse_range(*zlo, *zhi, zh, in_cnt)
+                    if let Some((zlo, zhi, zh, lt, rt)) = zoom_hists.get(&i) {
+                        compute_mse_range_with_tails(
+                            mins[i], maxs[i], &hists[i], *zlo, *zhi, zh, *lt, *rt,
+                        )
                     } else {
                         compute_mse_range(mins[i], maxs[i], &hists[i], counts[i])
                     }
@@ -3873,6 +3995,90 @@ mod tests {
         let (_, kl_hi) = compute_kl_range(min_v, max_v, &hist, total);
         assert!(p_hi < 5.0, "Percentile failed to clip outlier: p_hi={p_hi}");
         assert!(kl_hi < 15.0, "KL failed to clip outlier: kl_hi={kl_hi}");
+    }
+
+    #[test]
+    fn mse_with_tails_preserves_sparse_high_energy_peaks_and_clips_low_energy_outliers() {
+        let build_hists = |min_v: f32, max_v: f32, zlo: f32, zhi: f32, samples: &[(f32, u64)]| {
+            let mut coarse = vec![0u64; HIST_BINS];
+            let mut zoom = vec![0u64; HIST_BINS];
+            let mut total = 0u64;
+            let mut lt = 0u64;
+            let mut rt = 0u64;
+            let c_inv = (HIST_BINS as f32) / (max_v - min_v);
+            let z_inv = (HIST_BINS as f32) / (zhi - zlo);
+            for &(v, cnt) in samples {
+                let cb = (((v - min_v) * c_inv) as usize).min(HIST_BINS - 1);
+                coarse[cb] += cnt;
+                total += cnt;
+                if v < zlo {
+                    lt += cnt;
+                } else if v > zhi {
+                    rt += cnt;
+                } else {
+                    let zb = (((v - zlo) * z_inv) as usize).min(HIST_BINS - 1);
+                    zoom[zb] += cnt;
+                }
+            }
+            (coarse, total, zoom, lt, rt)
+        };
+
+        // Case 1: Sparse high-energy right tail (100k body in [-2, 0] + 20 peaks at +10.0,
+        // zoomed onto [-2.3, +0.3]). Dropping tails clips rmax to ~0.0; exact tail L2 accounting
+        // must push rmax out to the zoom boundary (+0.3) instead of over-clipping the body.
+        let mut peak_samples = Vec::new();
+        for k in 0..200 {
+            let v = -2.0 + (k as f32) * (2.0 / 200.0);
+            peak_samples.push((v, 500));
+        }
+        peak_samples.push((10.0, 20));
+        let (c_hist, _total, z_hist, lt, rt) = build_hists(-2.0, 10.0, -2.3, 0.3, &peak_samples);
+        assert_eq!(lt, 0);
+        assert_eq!(rt, 20);
+        let in_cnt: u64 = z_hist.iter().sum();
+        let (_, rmax_no_tail) = compute_mse_range(-2.3, 0.3, &z_hist, in_cnt);
+        let (rmin_p, rmax_p) =
+            compute_mse_range_with_tails(-2.0, 10.0, &c_hist, -2.3, 0.3, &z_hist, lt, rt);
+        assert!(
+            rmax_no_tail < 0.10 && rmax_p > 0.25 && rmax_p > rmax_no_tail + 0.15 && rmin_p <= -1.9,
+            "MSE with tails must widen toward high-energy tail (no_tail={rmax_no_tail}, with_tails=[{rmin_p}, {rmax_p}])"
+        );
+
+        // Case 2: Extreme Whisper-like attention-sink outlier (500k body in [-5, 5] + 1 outlier at -434.0,
+        // zoomed onto [-6.5, +6.5]). Exact tail L2 stays bounded inside the zoom window instead of
+        // stretching the scale 40x to -434.0, preserving body resolution.
+        let mut whisper_samples = Vec::new();
+        for k in 0..200 {
+            let v = -5.0 + (k as f32) * (10.0 / 200.0);
+            whisper_samples.push((v, 2_500));
+        }
+        whisper_samples.push((-434.0, 1));
+        let (c_hist2, _total2, z_hist2, lt2, rt2) =
+            build_hists(-434.0, 5.0, -6.5, 6.5, &whisper_samples);
+        assert_eq!(lt2, 1);
+        assert_eq!(rt2, 0);
+        let (rmin_w, rmax_w) =
+            compute_mse_range_with_tails(-434.0, 5.0, &c_hist2, -6.5, 6.5, &z_hist2, lt2, rt2);
+        assert!(
+            rmin_w >= -6.6 && rmin_w <= -6.0 && rmax_w <= 6.6,
+            "MSE with tails must keep extreme sink outlier bounded to zoom window, got [{rmin_w}, {rmax_w}]"
+        );
+
+        // Case 3: Low-energy outlier (10M body in [-1, 1] + 1 outlier at +20.0) clips tightly.
+        let mut outlier_samples = Vec::new();
+        for k in 0..200 {
+            let v = -1.0 + (k as f32) * (2.0 / 200.0);
+            outlier_samples.push((v, 50_000));
+        }
+        outlier_samples.push((20.0, 1));
+        let (c_hist3, _total3, z_hist3, lt3, rt3) =
+            build_hists(-1.0, 20.0, -1.3, 1.3, &outlier_samples);
+        let (rmin_o, rmax_o) =
+            compute_mse_range_with_tails(-1.0, 20.0, &c_hist3, -1.3, 1.3, &z_hist3, lt3, rt3);
+        assert!(
+            rmin_o >= -1.4 && rmax_o < 2.0,
+            "MSE with tails must clip extreme low-energy outlier tightly, got [{rmin_o}, {rmax_o}]"
+        );
     }
 
     #[test]
