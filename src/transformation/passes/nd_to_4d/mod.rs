@@ -1190,4 +1190,80 @@ mod tests {
         let dw_split = PatternRewritePass::single(SplitDepthwisePattern);
         dw_split.run(&mut g, &target).unwrap();
     }
+
+    #[test]
+    fn multihead_output_non_pow2_d_dim_and_5d_slice_materialize_cleanly() {
+        use crate::compile_graph_to_rknn;
+        use crate::ir::graph::{DType, QuantParam};
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let tmp = std::env::temp_dir().join("rknpu2c_test_mh_outputs");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Case 1: 5D QKV Slice output [1, 1, 4, 20, 15] (d_dim = 15 = 3*5, 5D leading singleton)
+        {
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+            // 3 * 4 * 15 = 180 channels in NCHW -> NLC [1, 20, 180] -> 5D QKV Slice
+            let x4 = g.add_tensor("x4".into(), vec![1, 180, 1, 20], DType::Int8, q.clone(), TensorRole::Input, None);
+            let x3 = g.add_tensor("x3".into(), vec![1, 180, 20], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let x = g.add_tensor("x".into(), vec![1, 20, 180], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let r5 = g.add_tensor("r5".into(), vec![1, 20, 3, 4, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let t5 = g.add_tensor("t5".into(), vec![3, 1, 4, 20, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let s5 = g.add_tensor("s5".into(), vec![1, 1, 4, 20, 15], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.push(x4);
+            g.outputs.push(s5);
+            g.add_node("r3".into(), GraphOp::Reshape { target_shape: vec![1, 180, 20] }, vec![x4], vec![x3]);
+            g.add_node("t3".into(), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![x3], vec![x]);
+            g.add_node("r5".into(), GraphOp::Reshape { target_shape: vec![1, 20, 3, 4, 15] }, vec![x], vec![r5]);
+            g.add_node("t5".into(), GraphOp::Transpose { perm: vec![2, 0, 3, 1, 4] }, vec![r5], vec![t5]);
+            g.add_node(
+                "s5".into(),
+                GraphOp::Slice { starts: vec![0], ends: vec![1], axes: vec![0], steps: vec![1] },
+                vec![t5],
+                vec![s5],
+            );
+            let out_path = tmp.join("mh_5d_slice_d15.rknn");
+            compile_graph_to_rknn(&mut g, &target, &out_path, false, false)
+                .expect("5D MultiHead Slice (d_dim=15) must materialize output and compile cleanly");
+            assert!(out_path.exists());
+        }
+
+        // Case 2: 4D MultiHead Softmax output [1, 4, 20, 20] (d_dim = 20 = 4*5)
+        {
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+            let x4 = g.add_tensor("x4".into(), vec![1, 180, 1, 20], DType::Int8, q.clone(), TensorRole::Input, None);
+            let x3 = g.add_tensor("x3".into(), vec![1, 180, 20], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let x = g.add_tensor("x".into(), vec![1, 20, 180], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let r5 = g.add_tensor("r5".into(), vec![1, 20, 3, 4, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let t5 = g.add_tensor("t5".into(), vec![3, 1, 4, 20, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let q5 = g.add_tensor("q5".into(), vec![1, 1, 4, 20, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let k5 = g.add_tensor("k5".into(), vec![1, 1, 4, 20, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let q4 = g.add_tensor("q4".into(), vec![1, 4, 20, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let k4 = g.add_tensor("k4".into(), vec![1, 4, 20, 15], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let kt = g.add_tensor("kt".into(), vec![1, 4, 15, 20], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let mm = g.add_tensor("mm".into(), vec![1, 4, 20, 20], DType::Int8, q.clone(), TensorRole::Intermediate, None);
+            let sm = g.add_tensor("sm".into(), vec![1, 4, 20, 20], DType::Int8, q, TensorRole::Output, None);
+            g.inputs.push(x4);
+            g.outputs.push(sm);
+            g.add_node("r3".into(), GraphOp::Reshape { target_shape: vec![1, 180, 20] }, vec![x4], vec![x3]);
+            g.add_node("t3".into(), GraphOp::Transpose { perm: vec![0, 2, 1] }, vec![x3], vec![x]);
+            g.add_node("r5".into(), GraphOp::Reshape { target_shape: vec![1, 20, 3, 4, 15] }, vec![x], vec![r5]);
+            g.add_node("t5".into(), GraphOp::Transpose { perm: vec![2, 0, 3, 1, 4] }, vec![r5], vec![t5]);
+            g.add_node("q5".into(), GraphOp::Slice { starts: vec![0], ends: vec![1], axes: vec![0], steps: vec![1] }, vec![t5], vec![q5]);
+            g.add_node("k5".into(), GraphOp::Slice { starts: vec![1], ends: vec![2], axes: vec![0], steps: vec![1] }, vec![t5], vec![k5]);
+            g.add_node("q4".into(), GraphOp::Reshape { target_shape: vec![1, 4, 20, 15] }, vec![q5], vec![q4]);
+            g.add_node("k4".into(), GraphOp::Reshape { target_shape: vec![1, 4, 20, 15] }, vec![k5], vec![k4]);
+            g.add_node("kt".into(), GraphOp::Transpose { perm: vec![0, 1, 3, 2] }, vec![k4], vec![kt]);
+            g.add_node("mm".into(), GraphOp::MatMul { trans_a: false, trans_b: false, scale_mul: 1.0 }, vec![q4, kt], vec![mm]);
+            g.add_node("sm".into(), GraphOp::Softmax { axis: 3 }, vec![mm], vec![sm]);
+            let out_path = tmp.join("mh_4d_softmax_d20.rknn");
+            compile_graph_to_rknn(&mut g, &target, &out_path, false, false)
+                .expect("4D MultiHead Softmax (d_dim=20) must materialize output and compile cleanly");
+            assert!(out_path.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

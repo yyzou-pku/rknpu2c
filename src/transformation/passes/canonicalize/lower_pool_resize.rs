@@ -501,6 +501,15 @@ impl RewritePattern for LowerResizeBilinearPattern {
                 (ResizeCoordMode::HalfPixel, 4) => {
                     (&[1, 2, 2, 2, 1], 64.0, 31, [2, 2, 2, 2], (64.0 / 25.0) / 127.0)
                 }
+                // 8x half_pixel: k = [1, 2, 2, 2, 2, 2, 2, 2, 1]/16 separable -> [31, 62, 124] exact INT8;
+                // border mask max = (16/9)^2 = 256/81 ≈ 3.1605.
+                (ResizeCoordMode::HalfPixel, 8) => (
+                    &[1, 2, 2, 2, 2, 2, 2, 2, 1],
+                    256.0,
+                    31,
+                    [4, 4, 4, 4],
+                    (256.0 / 81.0) / 127.0,
+                ),
                 // 2x asymmetric: k = [1, 1]/2 separable -> [124] exact INT8;
                 // border mask in {1, 2, 4} -> [31, 62, 124] at scale=1/31 exact INT8.
                 (ResizeCoordMode::Asymmetric, 2) => {
@@ -595,6 +604,19 @@ impl RewritePattern for LowerResizeBilinearPattern {
                         1.0
                     }
                 }
+                (ResizeCoordMode::HalfPixel, 8) => {
+                    if idx == 0 || idx + 1 == len {
+                        16.0 / 9.0
+                    } else if idx == 1 || idx + 2 == len {
+                        16.0 / 11.0
+                    } else if idx == 2 || idx + 3 == len {
+                        16.0 / 13.0
+                    } else if idx == 3 || idx + 4 == len {
+                        16.0 / 15.0
+                    } else {
+                        1.0
+                    }
+                }
                 (ResizeCoordMode::Asymmetric, 2) => {
                     if idx + 1 == len {
                         2.0
@@ -635,7 +657,28 @@ impl RewritePattern for LowerResizeBilinearPattern {
     }
 }
 
-/// Expand `ResizeNearest(scale > 2, power of 2)` into chained 2x `ResizeNearest` nodes.
+/// Factor a resize scale axis `s >= 1` into `ConvTranspose`-compatible steps in `2..=8`.
+/// Returns `Some(vec![])` for `s == 1`, or `None` if `s` has a prime factor `> 7`.
+fn factor_resize_axis_le8(mut s: u32) -> Option<Vec<u32>> {
+    if s == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for f in [8u32, 7, 6, 5, 4, 3, 2] {
+        while s % f == 0 {
+            out.push(f);
+            s /= f;
+        }
+    }
+    if s == 1 { Some(out) } else { None }
+}
+
+/// Lower non-native `ResizeNearest` (anisotropic `scale_h != scale_w`, non-power-of-two,
+/// or isotropic power-of-two `> 8`) into:
+/// 1. Minimal-resolution `ConvTranspose(kh x kw, stride=[kh, kw])` pixel-replication steps
+///    for the anisotropic / non-power-of-two remainder, followed by
+/// 2. Native isotropic `8x` / `4x` / `2x` `ResizeNearest` steps for the maximal common
+///    power-of-two factor.
 pub struct ExpandResizeNearestPattern;
 
 impl RewritePattern for ExpandResizeNearestPattern {
@@ -657,33 +700,125 @@ impl RewritePattern for ExpandResizeNearestPattern {
         let GraphOp::ResizeNearest { scale_h, scale_w } = n.op else {
             return Ok(false);
         };
-        // RV1126B DPU supports 2x, 4x, and 8x nearest-neighbor upsampling natively in a single pass;
-        // only decompose larger power-of-two scales (> 8) into chained 2x steps.
-        if !(scale_h == scale_w && scale_h > 8 && scale_h.is_power_of_two()) {
+        // RV1126B DPU supports 2x, 4x, and 8x isotropic nearest-neighbor upsampling natively.
+        if scale_h == scale_w && matches!(scale_h, 2 | 4 | 8) {
             return Ok(false);
         }
-        let steps = scale_h.trailing_zeros() as usize;
+        if scale_h == 0 || scale_w == 0 || (scale_h == 1 && scale_w == 1) {
+            return Ok(false);
+        }
+
+        let base_shape = rewriter.graph.tensors[n.inputs[0].0].shape.clone();
+        if base_shape.len() != 4 {
+            return Ok(false);
+        }
+
+        // Factor out the maximal common power-of-two isotropic scale for native DPU Resize.
+        let iso_pow2 = 1u32 << scale_h.trailing_zeros().min(scale_w.trailing_zeros());
+        let rem_h = scale_h / iso_pow2;
+        let rem_w = scale_w / iso_pow2;
+        let (Some(fh), Some(fw)) = (factor_resize_axis_le8(rem_h), factor_resize_axis_le8(rem_w))
+        else {
+            return Ok(false);
+        };
+
+        // Decompose `iso_pow2` into greedy native 8x / 4x / 2x steps.
+        let mut iso_steps = Vec::new();
+        let mut iso_rem = iso_pow2;
+        for f in [8u32, 4, 2] {
+            while iso_rem % f == 0 {
+                iso_steps.push(f);
+                iso_rem /= f;
+            }
+        }
+
+        let deconv_steps = fh.len().max(fw.len());
+        let total_steps = deconv_steps + iso_steps.len();
+        if total_steps == 0 {
+            return Ok(false);
+        }
+
+        let c = base_shape[1];
         let mut cur_in = n.inputs[0];
         let final_out = n.outputs[0];
-        let base_shape = rewriter.graph.tensors[cur_in.0].shape.clone();
-        for step in 0..steps {
-            let cur_out = if step + 1 == steps {
+        let (mut cur_h, mut cur_w) = (base_shape[2], base_shape[3]);
+        let mut step_idx = 0usize;
+
+        // 1. Emit ConvTranspose replication steps FIRST on the smallest spatial resolution.
+        for di in 0..deconv_steps {
+            let kh = *fh.get(di).unwrap_or(&1) as usize;
+            let kw = *fw.get(di).unwrap_or(&1) as usize;
+            cur_h *= kh;
+            cur_w *= kw;
+            let is_last = step_idx + 1 == total_steps;
+            let cur_out = if is_last {
                 final_out
             } else {
-                let factor = 1usize << (step + 1);
                 rewriter.graph.add_intermediate_like(
-                    format!("{}_x{factor}", n.name),
+                    format!("{}_deconv{di}", n.name),
                     final_out,
-                    vec![base_shape[0], base_shape[1], base_shape[2] * factor, base_shape[3] * factor],
+                    vec![base_shape[0], c, cur_h, cur_w],
+                )
+            };
+            let in_scale = rewriter.graph.tensor_scale(cur_in);
+            let ws = 1.0f32 / 127.0f32;
+            let w_scales = vec![ws; c];
+            let mut w_data = vec![0u8; c * c * kh * kw];
+            for ch in 0..c {
+                let base = (ch * c + ch) * kh * kw;
+                for k in 0..(kh * kw) {
+                    w_data[base + k] = 127i8 as u8;
+                }
+            }
+            let w_tid = rewriter.graph.add_weight_i8(
+                format!("{}_deconv{di}_w", n.name),
+                vec![c, c, kh, kw],
+                w_scales.clone(),
+                w_data,
+            );
+            let b_tid = rewriter.graph.add_zero_bias(
+                format!("{}_deconv{di}_b", n.name),
+                in_scale,
+                &w_scales,
+            );
+            rewriter.emit(
+                format!("{}_deconv{di}", n.name),
+                GraphOp::ConvTranspose {
+                    stride: [kh as u32, kw as u32],
+                    pads: [0, 0, 0, 0],
+                    group: 1,
+                    dilation: [1, 1],
+                    act: ActKind::None,
+                },
+                vec![cur_in, w_tid, b_tid],
+                vec![cur_out],
+            );
+            cur_in = cur_out;
+            step_idx += 1;
+        }
+
+        // 2. Emit native isotropic 8x / 4x / 2x ResizeNearest steps.
+        for (ii, &f) in iso_steps.iter().enumerate() {
+            cur_h *= f as usize;
+            cur_w *= f as usize;
+            let is_last = step_idx + 1 == total_steps;
+            let cur_out = if is_last {
+                final_out
+            } else {
+                rewriter.graph.add_intermediate_like(
+                    format!("{}_iso{ii}", n.name),
+                    final_out,
+                    vec![base_shape[0], c, cur_h, cur_w],
                 )
             };
             rewriter.emit(
-                format!("{}_step{step}", n.name),
-                GraphOp::ResizeNearest { scale_h: 2, scale_w: 2 },
+                format!("{}_step{step_idx}", n.name),
+                GraphOp::ResizeNearest { scale_h: f, scale_w: f },
                 vec![cur_in],
                 vec![cur_out],
             );
             cur_in = cur_out;
+            step_idx += 1;
         }
         Ok(true)
     }
@@ -1047,6 +1182,74 @@ mod tests {
             assert!(matches!(live[1].op, GraphOp::Mul));
             assert_eq!(g.tensors[live[1].inputs[1].0].shape, vec![1, 16, 4, 4]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn expand_anisotropic_resize_nearest_compiles_cleanly() -> Result<()> {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let tmp = std::env::temp_dir().join("rknpu2c_test_aniso_resize");
+        std::fs::create_dir_all(&tmp)?;
+        for &(c, ih, iw, sh, sw) in &[
+            (16usize, 1usize, 1usize, 16u32, 32u32),
+            (16, 4, 8, 2, 4),
+            (16, 4, 4, 3, 1),
+        ] {
+            let mut g = Graph::default();
+            let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+            let x = g.add_tensor(
+                "x".into(),
+                vec![1, c, ih, iw],
+                DType::Int8,
+                q.clone(),
+                TensorRole::Input,
+                None,
+            );
+            let y = g.add_tensor(
+                "y".into(),
+                vec![1, c, ih * sh as usize, iw * sw as usize],
+                DType::Int8,
+                q,
+                TensorRole::Output,
+                None,
+            );
+            g.inputs.push(x);
+            g.outputs.push(y);
+            g.add_node(
+                "rsz".into(),
+                GraphOp::ResizeNearest { scale_h: sh, scale_w: sw },
+                vec![x],
+                vec![y],
+            );
+            let out_path = tmp.join(format!("aniso_{ih}x{iw}_s{sh}x{sw}.rknn"));
+            compile_graph_to_rknn(&mut g, &target, &out_path, false, false)?;
+            assert!(out_path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn lower_resize_bilinear_8x_half_pixel_compiles_cleanly() -> Result<()> {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let tmp = std::env::temp_dir().join("rknpu2c_test_bilinear_8x");
+        std::fs::create_dir_all(&tmp)?;
+        let q = QuantParam::PerTensor { scale: 0.05, zp: 0 };
+        let mut g = Graph::default();
+        let x = g.add_tensor("x".into(), vec![1, 16, 2, 4], DType::Int8, q.clone(), TensorRole::Input, None);
+        let y = g.add_tensor("y".into(), vec![1, 16, 16, 32], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+        g.add_node(
+            "rsz_lin8".into(),
+            GraphOp::ResizeBilinear { scale_h: 8, scale_w: 8, coord_mode: ResizeCoordMode::HalfPixel },
+            vec![x],
+            vec![y],
+        );
+        let out_path = tmp.join("bilinear_8x.rknn");
+        compile_graph_to_rknn(&mut g, &target, &out_path, false, false)?;
+        assert!(out_path.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
 }

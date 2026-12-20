@@ -133,15 +133,21 @@ fn const_f32_vals(graph: &Graph, tid: TensorId) -> Option<(Vec<f32>, Vec<usize>)
     Some((vals, t.shape.clone()))
 }
 
-fn factor_le4(mut v: usize) -> Option<Vec<usize>> {
+fn factor_le7(mut v: usize) -> Option<Vec<usize>> {
+    if v == 0 {
+        return None;
+    }
+    if v == 1 {
+        return Some(Vec::new());
+    }
     let mut factors = Vec::new();
-    for f in [4usize, 3, 2] {
+    for f in [7usize, 5, 4, 3, 2] {
         while v % f == 0 {
             factors.push(f);
             v /= f;
         }
     }
-    if v == 1 && !factors.is_empty() {
+    if v == 1 {
         Some(factors)
     } else {
         None
@@ -1024,14 +1030,35 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
         let orig_sh = orig_shapes[out_tid.0].clone();
         let oname = graph.tensors[out_tid.0].name.clone();
         match views.get(&out_tid).cloned() {
-            Some(NdView::MultiHead { heads, is_t: true, .. })
-                if orig_sh.len() == 4 && orig_sh[0] == 1 && orig_sh[1] == heads.len() =>
+            Some(NdView::MultiHead { heads, is_t, .. })
+                if orig_sh.len() >= 4
+                    && orig_sh[..orig_sh.len() - 3].iter().all(|&d| d == 1)
+                    && orig_sh[orig_sh.len() - 3] == heads.len() =>
             {
-                let (h_cnt, t_len, d_dim) = (orig_sh[1], orig_sh[2], orig_sh[3]);
-                if let Some(factors) = factor_le4(d_dim) {
+                let nd = orig_sh.len();
+                let (h_cnt, t_len, d_dim) = (orig_sh[nd - 3], orig_sh[nd - 2], orig_sh[nd - 1]);
+                if let Some(factors) = factor_le7(d_dim) {
                     let out_q = graph.tensors[out_tid.0].quant.clone();
                     let mut exp_heads = Vec::with_capacity(h_cnt);
-                    for (hi, htid) in heads.into_iter().enumerate() {
+                    for (hi, mut htid) in heads.into_iter().enumerate() {
+                        if !is_t {
+                            let h_dtype = graph.tensors[htid.0].dtype;
+                            let h_q = graph.tensors[htid.0].quant.clone();
+                            let tr = graph.add_intermediate(
+                                format!("{oname}_mh_h{hi}_tr"),
+                                vec![1, d_dim, t_len],
+                                h_dtype,
+                                h_q,
+                            );
+                            push_node(
+                                &mut out_nodes,
+                                format!("{oname}_mh_h{hi}_tr"),
+                                GraphOp::Transpose { perm: vec![0, 2, 1] },
+                                vec![htid],
+                                vec![tr],
+                            );
+                            htid = tr;
+                        }
                         let exp = emit_width_unfold(
                             graph,
                             &mut out_nodes,
@@ -1044,15 +1071,21 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                         );
                         exp_heads.push(exp);
                     }
-                    graph.tensors[out_tid.0].shape = vec![1, h_cnt, t_len, d_dim];
-                    graph.tensors[out_tid.0].role = TensorRole::Output;
-                    push_node(
-                        &mut out_nodes,
-                        format!("{oname}_kv_cat"),
-                        GraphOp::Concat { axis: 1 },
-                        exp_heads,
-                        vec![out_tid],
-                    );
+                    if h_cnt == 1 {
+                        let single = exp_heads[0];
+                        graph.tensors[single.0].role = TensorRole::Output;
+                        graph.outputs[i] = single;
+                    } else {
+                        graph.tensors[out_tid.0].shape = vec![1, h_cnt, t_len, d_dim];
+                        graph.tensors[out_tid.0].role = TensorRole::Output;
+                        push_node(
+                            &mut out_nodes,
+                            format!("{oname}_kv_cat"),
+                            GraphOp::Concat { axis: 1 },
+                            exp_heads,
+                            vec![out_tid],
+                        );
+                    }
                     any_changed = true;
                 }
             }
@@ -1371,7 +1404,7 @@ fn lower_reshape(
                 && out_sh[2] == in_sh[3]
             {
                 let (h_cnt, t_len, d_dim) = (in_sh[1], in_sh[2], in_sh[3]);
-                if let Some(factors) = factor_le4(d_dim) {
+                if let Some(factors) = factor_le7(d_dim) {
                     let x_dtype = graph.tensors[x.0].dtype;
                     let x_quant = graph.tensors[x.0].quant.clone();
                     let in_sc = graph.tensor_scale(x);
@@ -2037,7 +2070,7 @@ fn lower_gather(
             let x_sh = graph.tensors[x.0].shape.clone();
             let t_len = if x_sh.len() == 4 { x_sh[2] * x_sh[3] } else { x_sh[2] };
             if x_sh[1] == c_dim && t_len == g_cnt * chunk_h {
-                if let Some(factors) = factor_le4(c_dim) {
+                if let Some(factors) = factor_le7(c_dim) {
                     let x_dtype = graph.tensors[x.0].dtype;
                     let x_quant = graph.tensors[x.0].quant.clone();
                     let cur = emit_width_unfold(

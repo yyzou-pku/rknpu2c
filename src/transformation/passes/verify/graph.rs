@@ -106,6 +106,20 @@ impl GraphPass for VerifyLowerableGraphPass {
                 );
             }
         }
+        for &out_tid in &graph.outputs {
+            let t = graph.tensor(out_tid);
+            let is_boundary_or_const = graph.inputs.contains(&out_tid)
+                || t.role == crate::ir::graph::TensorRole::Constant;
+            let has_live_producer = graph
+                .live_nodes()
+                .any(|n| n.outputs.contains(&out_tid));
+            ensure!(
+                is_boundary_or_const || has_live_producer,
+                "graph output %{} ({}) has no live producer node",
+                out_tid.0,
+                t.name
+            );
+        }
         Ok(false)
     }
 }

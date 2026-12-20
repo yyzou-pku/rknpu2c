@@ -216,23 +216,39 @@ impl<'a> ImportCtx<'a> {
                 let coord_mode = attr_str(n, "coordinate_transformation_mode").unwrap_or("half_pixel");
                 let nearest_mode = attr_str(n, "nearest_mode").unwrap_or("round_prefer_floor");
 
+                let is_factorable_scale = |mut s: u32| -> bool {
+                    if s == 0 {
+                        return false;
+                    }
+                    for f in [8u32, 7, 6, 5, 4, 3, 2] {
+                        while s % f == 0 {
+                            s /= f;
+                        }
+                    }
+                    s == 1
+                };
+                let is_1x1_broadcast = xsh[2] == 1 && xsh[3] == 1;
                 let op = match mode {
                     "nearest" => {
-                        let scale_ok = sh == sw && sh >= 2 && sh.is_power_of_two();
+                        let scale_ok = (sh > 1 || sw > 1)
+                            && is_factorable_scale(sh)
+                            && is_factorable_scale(sw);
                         // Pixel duplication `y[i] = x[floor(i / s)]` matches:
-                        // - `asymmetric` + `floor` for any integer scale `s >= 2`
-                        // - `asymmetric` + `round_prefer_floor` for `s == 2` (`round_prefer_floor(0.5) == 0`)
+                        // - any mode when input spatial shape is 1x1 (constant spatial broadcast)
+                        // - `asymmetric` + `floor` for any integer scale `s >= 1`
+                        // - `asymmetric` + `round_prefer_floor` for `s in {1, 2}` (`round_prefer_floor(0.5) == 0`)
                         // - `half_pixel` / `pytorch_half_pixel` + `round_prefer_floor` / `round_prefer_ceil`
-                        //   for any integer scale `s >= 2` (since `|(2r + 1 - s) / (2s)| < 0.5` strictly)
-                        let mode_ok = match (coord_mode, nearest_mode) {
-                            ("asymmetric", "floor") => true,
-                            ("asymmetric", "round_prefer_floor") => sh == 2 && sw == 2,
-                            (
-                                "half_pixel" | "pytorch_half_pixel",
-                                "round_prefer_floor" | "round_prefer_ceil",
-                            ) => true,
-                            _ => false,
-                        };
+                        //   for any integer scale `s >= 1` (since `|(2r + 1 - s) / (2s)| < 0.5` strictly)
+                        let mode_ok = is_1x1_broadcast
+                            || match (coord_mode, nearest_mode) {
+                                ("asymmetric", "floor") => true,
+                                ("asymmetric", "round_prefer_floor") => sh <= 2 && sw <= 2,
+                                (
+                                    "half_pixel" | "pytorch_half_pixel",
+                                    "round_prefer_floor" | "round_prefer_ceil",
+                                ) => true,
+                                _ => false,
+                            };
                         if !scale_ok || !mode_ok {
                             bail!(
                                 "Unsupported Resize nearest configuration in {node_name}: scale=[{sh},{sw}], coord_mode={coord_mode}, nearest_mode={nearest_mode}"
@@ -241,20 +257,30 @@ impl<'a> ImportCtx<'a> {
                         GraphOp::ResizeNearest { scale_h: sh, scale_w: sw }
                     }
                     "linear" => {
-                        let bilinear_coord = match (coord_mode, sh, sw) {
-                            ("half_pixel" | "pytorch_half_pixel", 2, 2)
-                            | ("half_pixel" | "pytorch_half_pixel", 4, 4) => {
-                                Some(ResizeCoordMode::HalfPixel)
-                            }
-                            ("asymmetric", 2, 2) => Some(ResizeCoordMode::Asymmetric),
-                            _ => None,
-                        };
-                        let Some(cm) = bilinear_coord else {
-                            bail!(
-                                "Unsupported Resize linear configuration in {node_name}: scale=[{sh},{sw}], coord_mode={coord_mode}"
-                            );
-                        };
-                        GraphOp::ResizeBilinear { scale_h: sh, scale_w: sw, coord_mode: cm }
+                        // Bilinear interpolation of a 1x1 spatial map is exact constant replication.
+                        if is_1x1_broadcast
+                            && (sh > 1 || sw > 1)
+                            && is_factorable_scale(sh)
+                            && is_factorable_scale(sw)
+                        {
+                            GraphOp::ResizeNearest { scale_h: sh, scale_w: sw }
+                        } else {
+                            let bilinear_coord = match (coord_mode, sh, sw) {
+                                ("half_pixel" | "pytorch_half_pixel", 2, 2)
+                                | ("half_pixel" | "pytorch_half_pixel", 4, 4)
+                                | ("half_pixel" | "pytorch_half_pixel", 8, 8) => {
+                                    Some(ResizeCoordMode::HalfPixel)
+                                }
+                                ("asymmetric", 2, 2) => Some(ResizeCoordMode::Asymmetric),
+                                _ => None,
+                            };
+                            let Some(cm) = bilinear_coord else {
+                                bail!(
+                                    "Unsupported Resize linear configuration in {node_name}: scale=[{sh},{sw}], coord_mode={coord_mode}"
+                                );
+                            };
+                            GraphOp::ResizeBilinear { scale_h: sh, scale_w: sw, coord_mode: cm }
+                        }
                     }
                     other => {
                         bail!("Unsupported Resize mode '{other}' in {node_name}");
@@ -405,12 +431,25 @@ mod tests {
             GraphOp::ResizeBilinear { scale_h: 2, scale_w: 2, coord_mode: ResizeCoordMode::Asymmetric }
         ));
 
+        // Anisotropic nearest & 1x1 linear broadcast & 8x half_pixel linear
+        let g = import_resize(&[1, 8, 4, 4], &[1, 8, 8, 16], "nearest", Some("asymmetric"), Some("floor")).unwrap();
+        assert!(matches!(g.node(g.live_node_ids()[0]).op, GraphOp::ResizeNearest { scale_h: 2, scale_w: 4 }));
+
+        let g = import_resize(&[1, 16, 1, 1], &[1, 16, 16, 32], "linear", Some("half_pixel"), None).unwrap();
+        assert!(matches!(g.node(g.live_node_ids()[0]).op, GraphOp::ResizeNearest { scale_h: 16, scale_w: 32 }));
+
+        let g = import_resize(&[1, 8, 2, 4], &[1, 8, 16, 32], "linear", Some("half_pixel"), None).unwrap();
+        assert!(matches!(
+            g.node(g.live_node_ids()[0]).op,
+            GraphOp::ResizeBilinear { scale_h: 8, scale_w: 8, coord_mode: ResizeCoordMode::HalfPixel }
+        ));
+
         // Unsupported nearest / linear / cubic modes must error loudly
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 8, 8], "nearest", Some("half_pixel"), Some("floor")).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 8, 8], "nearest", Some("asymmetric"), Some("ceil")).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 16, 16], "nearest", Some("asymmetric"), Some("round_prefer_floor")).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 8, 8], "nearest", Some("align_corners"), Some("round_prefer_floor")).is_err());
-        assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 8, 16], "nearest", Some("asymmetric"), Some("floor")).is_err());
+        assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 44, 44], "nearest", Some("asymmetric"), Some("floor")).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 8, 8], "linear", Some("align_corners"), None).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 12, 12], "linear", Some("half_pixel"), None).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 16, 16], "linear", Some("asymmetric"), None).is_err());

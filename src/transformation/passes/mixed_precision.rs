@@ -189,9 +189,40 @@ impl MixedPrecisionPass {
                     .get(1)
                     .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
                     .unwrap_or(false);
+                let in_h = in_t.and_then(|t| t.shape.get(2).copied()).unwrap_or(1) as u32;
                 let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
-                let eps_fp16 = crate::transformation::analysis::cbuf::entries_per_slice(in_w, (in_c as u32) * 2);
-                let fits_cbuf = eps_fp16 <= 6 * 512;
+                let out_c = outputs
+                    .first()
+                    .and_then(|t| graph.tensors[t.0].shape.get(1).copied())
+                    .unwrap_or(0) as u64;
+                let w_sh = inputs.get(1).map(|t| graph.tensors[t.0].shape.as_slice()).unwrap_or(&[]);
+                let kh = w_sh.get(2).copied().unwrap_or(1) as u32;
+                let kw = w_sh.get(3).copied().unwrap_or(1) as u32;
+                let is_dw = *group > 1 && *group as usize == in_c;
+                let min_rows = kh.min(in_h).max(1);
+                let eps_fp16 = crate::transformation::analysis::cbuf::cna_entries_per_slice(
+                    in_w,
+                    (in_c as u32) * 2,
+                );
+                let ic_pad = (in_c as u64).next_multiple_of(16);
+                let oc_pad = out_c.next_multiple_of(16);
+                let kernel_elems = ic_pad.saturating_mul(u64::from(kh)).saturating_mul(u64::from(kw));
+                let wt_bytes = if is_dw {
+                    kernel_elems.saturating_mul(2)
+                } else {
+                    kernel_elems.saturating_mul(oc_pad).saturating_mul(2)
+                };
+                let grp_bytes = if is_dw {
+                    wt_bytes
+                } else {
+                    wt_bytes.min(kernel_elems.saturating_mul(32))
+                };
+                let fits_cbuf = (4u32..=6u32).any(|d| {
+                    let wb = 8 - d;
+                    crate::transformation::analysis::cbuf::partition_fits(
+                        eps_fp16, min_rows, grp_bytes, is_dw, d, wb,
+                    ) && (wb != 2 || is_dw || wt_bytes <= 64 * 1024)
+                });
                 ok_grp && even_fp16_in_surf && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             GraphOp::ConvTranspose { stride, pads, .. } => {
@@ -203,13 +234,28 @@ impl MixedPrecisionPass {
                     .get(1)
                     .map(|t| graph.tensors[t.0].role == TensorRole::Constant)
                     .unwrap_or(false);
-                let is_2x2_s2 = *stride == [2, 2]
-                    && *pads == [0, 0, 0, 0]
-                    && w_shape.is_some_and(|s| s.len() == 4 && s[2] == 2 && s[3] == 2);
+                // Native FP16 ConvTranspose supports unpadded stride-matched kernels (kh == sy, kw == sx,
+                // e.g. 2x2 s=2, 1x2 s=[1,2], 2x1 s=[2,1], 1x4 s=[1,4]) within 3-bit hardware stride 1..=8.
+                let valid_deconv = *pads == [0, 0, 0, 0]
+                    && stride[0] >= 1
+                    && stride[0] <= 8
+                    && stride[1] >= 1
+                    && stride[1] <= 8
+                    && w_shape.is_some_and(|s| {
+                        s.len() == 4
+                            && s[2] == stride[0] as usize
+                            && s[3] == stride[1] as usize
+                    });
+                let in_h = in_t.and_then(|t| t.shape.get(2).copied()).unwrap_or(1) as u32;
                 let in_w = in_t.and_then(|t| t.shape.get(3).copied()).unwrap_or(1) as u32;
+                let kh = inputs
+                    .get(1)
+                    .and_then(|t| graph.tensors[t.0].shape.get(2).copied())
+                    .unwrap_or(1) as u32;
+                let min_rows = kh.min(in_h).max(1);
                 let eps_fp16 = crate::transformation::analysis::cbuf::entries_per_slice(in_w, (in_c as u32) * 2);
-                let fits_cbuf = eps_fp16 <= 6 * 512;
-                is_2x2_s2 && even_fp16_in_surf && static_wt && inputs.len() >= 3 && fits_cbuf
+                let fits_cbuf = min_rows.saturating_mul(eps_fp16) <= 6 * 512;
+                valid_deconv && even_fp16_in_surf && static_wt && inputs.len() >= 3 && fits_cbuf
             }
             _ => false,
         }
@@ -1030,5 +1076,50 @@ mod tests {
                 ic.div_ceil(8)
             );
         }
+    }
+
+    #[test]
+    fn fp16_conv_rejects_oversized_weight_group_ring() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        let q = QuantParam::PerTensor { scale: 0.02, zp: 0 };
+        let mut g = Graph::default();
+        // 3x3 Conv with ic=1024, oc=16 -> FP16 weight group = 3*3*1024*16*2 = 288 KiB > 192 KiB ring limit.
+        let x = g.add_tensor("x".into(), vec![1, 1024, 16, 32], DType::Int8, q.clone(), TensorRole::Input, None);
+        let w = g.add_tensor(
+            "w".into(),
+            vec![16, 1024, 3, 3],
+            DType::Int8,
+            q.clone(),
+            TensorRole::Constant,
+            Some(vec![1u8; 16 * 1024 * 9]),
+        );
+        let b = g.add_tensor(
+            "b".into(),
+            vec![16],
+            DType::Int32,
+            QuantParam::None,
+            TensorRole::Constant,
+            Some(vec![0u8; 16 * 4]),
+        );
+        let y = g.add_tensor("y".into(), vec![1, 16, 16, 32], DType::Int8, q, TensorRole::Output, None);
+        g.inputs.push(x);
+        g.outputs.push(y);
+        g.add_node(
+            "conv_big_wt".into(),
+            GraphOp::Conv {
+                stride: [1, 1],
+                pads: [1, 1, 1, 1],
+                group: 1,
+                dilation: [1, 1],
+                act: crate::ir::graph::ActKind::Relu,
+            },
+            vec![x, w, b],
+            vec![y],
+        );
+        g.rebuild_use_def();
+
+        let pass = MixedPrecisionPass::new(["*".to_string()], false, 0.25, true);
+        let _ = pass.run(&mut g, &target).unwrap();
+        assert_eq!(g.tensors[y.0].dtype, DType::Int8, "oversized 3x3x1024 FP16 Conv must stay INT8");
     }
 }
