@@ -2589,6 +2589,64 @@ fn build_qdq_model(
             op.version = Some(13);
         }
     }
+    // Keep any local FunctionProto bodies synced with the upgraded opset (>= 13).
+    let default_opset = model
+        .opset_import
+        .iter()
+        .find(|op| op.domain().is_empty() || op.domain() == "ai.onnx")
+        .map(|op| op.version())
+        .filter(|&v| v >= 13)
+        .unwrap_or(13);
+    for func in &mut model.functions {
+        let mut has_default = false;
+        for op in &mut func.opset_import {
+            let dom = op.domain();
+            if dom.is_empty() || dom == "ai.onnx" {
+                has_default = true;
+                if op.version() < default_opset {
+                    op.version = Some(default_opset);
+                }
+            }
+        }
+        if !has_default {
+            func.opset_import.push(proto::OperatorSetIdProto {
+                domain: Some(String::new()),
+                version: Some(default_opset),
+            });
+        }
+        let mut const_nodes: Vec<proto::NodeProto> = Vec::new();
+        let mut fn_axes_idx = 0usize;
+        for node in &mut func.node {
+            if matches!(node.op_type(), "Unsqueeze" | "Squeeze") && node.input.len() == 1 {
+                if let Some(pos) = node.attribute.iter().position(|a| a.name() == "axes") {
+                    let axes = node.attribute.remove(pos).ints;
+                    let ax_name = format!("__fn_opset13_axes_{fn_axes_idx}");
+                    fn_axes_idx += 1;
+                    const_nodes.push(proto::NodeProto {
+                        op_type: Some("Constant".to_string()),
+                        output: vec![ax_name.clone()],
+                        attribute: vec![proto::AttributeProto {
+                            name: Some("value".to_string()),
+                            t: Some(proto::TensorProto {
+                                dims: vec![axes.len() as i64],
+                                data_type: Some(7), // INT64
+                                int64_data: axes,
+                                ..Default::default()
+                            }),
+                            r#type: Some(4), // TENSOR
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    node.input.push(ax_name);
+                }
+            }
+        }
+        if !const_nodes.is_empty() {
+            const_nodes.append(&mut func.node);
+            func.node = const_nodes;
+        }
+    }
 
     Ok(model)
 }
@@ -3585,11 +3643,82 @@ pub fn quantize_float_onnx_with_diag(
     }
 
     if let Some(p) = save_qdq {
-        let encoded = qdq_model.encode_to_vec();
+        let export_model = prepare_qdq_export_model(&qdq_model);
+        let encoded = export_model.encode_to_vec();
         std::fs::write(p, encoded)
             .with_context(|| format!("Failed to save QDQ ONNX to {}", p.display()))?;
     }
     Ok((qdq_model, calib))
+}
+
+/// Bind compiler-fused macro-op nodes to their local `FunctionProto` definitions under
+/// `LOCAL_FUNC_DOMAIN` (`"rknpu2c"`) for external `--save-qdq` ONNX export, keeping the
+/// internal `qdq_model` untouched (`domain = ""`) for `tract-onnx` / compiler passes.
+fn prepare_qdq_export_model(qdq_model: &proto::ModelProto) -> proto::ModelProto {
+    let local_dom = crate::ir::onnx::LOCAL_FUNC_DOMAIN;
+    let has_local_funcs = qdq_model
+        .functions
+        .iter()
+        .any(|f| f.domain() == local_dom);
+    if !has_local_funcs {
+        return qdq_model.clone();
+    }
+
+    let mut export = qdq_model.clone();
+    let func_sigs: Vec<(String, usize, usize)> = export
+        .functions
+        .iter()
+        .filter(|f| f.domain() == local_dom)
+        .map(|f| (f.name().to_string(), f.input.len(), f.output.len()))
+        .collect();
+
+    let mut used_funcs: HashSet<String> = HashSet::new();
+    if let Some(g) = export.graph.as_mut() {
+        for node in &mut g.node {
+            if !node.domain().is_empty() {
+                continue;
+            }
+            let ot = node.op_type().to_string();
+            let n_in = node.input.len();
+            let n_out = node.output.len();
+            let alt = format!("{ot}_{n_in}");
+            let matched = func_sigs
+                .iter()
+                .find(|(name, fi, fo)| *name == ot && *fi == n_in && *fo == n_out)
+                .or_else(|| {
+                    func_sigs
+                        .iter()
+                        .find(|(name, fi, fo)| *name == alt && *fi == n_in && *fo == n_out)
+                });
+            if let Some((fname, _, _)) = matched {
+                node.domain = Some(local_dom.to_string());
+                node.op_type = Some(fname.clone());
+                used_funcs.insert(fname.clone());
+            }
+        }
+    }
+
+    export
+        .functions
+        .retain(|f| f.domain() != local_dom || used_funcs.contains(f.name()));
+
+    if !used_funcs.is_empty() {
+        if !export
+            .opset_import
+            .iter()
+            .any(|op| op.domain() == local_dom)
+        {
+            export.opset_import.push(proto::OperatorSetIdProto {
+                domain: Some(local_dom.to_string()),
+                version: Some(1),
+            });
+        }
+        if export.ir_version.unwrap_or(0) < 8 {
+            export.ir_version = Some(8);
+        }
+    }
+
+    export
 }
 
 #[cfg(test)]

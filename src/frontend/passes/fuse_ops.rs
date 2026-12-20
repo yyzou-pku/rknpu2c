@@ -72,11 +72,7 @@ impl OnnxPass for MacroOpFusePass {
                 }
             }
             if let Some((x_vid, hs_id)) = matched_x {
-                let op = g.op_mut(oid);
-                op.op_type = "HardSwish".to_string();
-                op.inputs = vec![x_vid];
-                op.attrs.clear();
-                g.erase_op(hs_id);
+                g.fuse_to_function(oid, &[hs_id, oid], "HardSwish", vec![x_vid], vec![], &[]);
                 changed = true;
             }
         }
@@ -147,13 +143,14 @@ impl OnnxPass for MacroOpFusePass {
                     let is_half_x = (h_ins[0] == x_vid && is_scalar_near(g, h_ins[1], 0.5, 1e-4))
                         || (h_ins[1] == x_vid && is_scalar_near(g, h_ins[0], 0.5, 1e-4));
                     if is_half_x {
-                        let op = g.op_mut(m1_id);
-                        op.op_type = "Gelu".to_string();
-                        op.inputs = vec![x_vid];
-                        op.attrs.clear();
-                        for dead_id in [div_id, oid, add_id, half_id] {
-                            g.erase_op(dead_id);
-                        }
+                        g.fuse_to_function(
+                            m1_id,
+                            &[div_id, oid, add_id, half_id, m1_id],
+                            "Gelu",
+                            vec![x_vid],
+                            vec![],
+                            &[],
+                        );
                         changed = true;
                         continue;
                     }
@@ -168,13 +165,14 @@ impl OnnxPass for MacroOpFusePass {
                         if (m2_ins[0] == x_vid && m2_ins[1] == m1_out)
                             || (m2_ins[1] == x_vid && m2_ins[0] == m1_out)
                         {
-                            let op = g.op_mut(m2_id);
-                            op.op_type = "Gelu".to_string();
-                            op.inputs = vec![x_vid];
-                            op.attrs.clear();
-                            for dead_id in [div_id, oid, add_id, m1_id] {
-                                g.erase_op(dead_id);
-                            }
+                            g.fuse_to_function(
+                                m2_id,
+                                &[div_id, oid, add_id, m1_id, m2_id],
+                                "Gelu",
+                                vec![x_vid],
+                                vec![],
+                                &[],
+                            );
                             changed = true;
                             continue;
                         }
@@ -193,13 +191,14 @@ impl OnnxPass for MacroOpFusePass {
                     if m2_type == "Mul" && m2_ins.len() == 2 {
                         let m2_other = if m2_ins[0] == m1_out { m2_ins[1] } else { m2_ins[0] };
                         if is_scalar_near(g, m2_other, 0.5, 1e-4) {
-                            let op = g.op_mut(m2_id);
-                            op.op_type = "Gelu".to_string();
-                            op.inputs = vec![x_vid];
-                            op.attrs.clear();
-                            for dead_id in [div_id, oid, add_id, m1_id] {
-                                g.erase_op(dead_id);
-                            }
+                            g.fuse_to_function(
+                                m2_id,
+                                &[div_id, oid, add_id, m1_id, m2_id],
+                                "Gelu",
+                                vec![x_vid],
+                                vec![],
+                                &[],
+                            );
                             changed = true;
                             continue;
                         }
@@ -214,32 +213,50 @@ impl OnnxPass for MacroOpFusePass {
                             let w_prefix = format!("{}_gelu2x", g.val(m2_ins[1]).name);
                             let new_w = g.add_const_f32(&w_prefix, w_dims, &w_vals);
                             g.op_mut(m2_id).inputs[1] = new_w;
+                            // `m1_id` computes `2 * GELU(x)` before weight rescaling; append `* 0.5`
+                            // to the recorded `FunctionProto` body so `Gelu(x)` computes `1 * GELU(x)`.
+                            let m1_outs = g.op(m1_id).outputs.clone();
+                            let mut func = g.build_function_proto(
+                                "Gelu",
+                                &[div_id, oid, add_id, m1_id],
+                                &[x_vid],
+                                &m1_outs,
+                                &[],
+                                &[],
+                            );
+                            if let Some(last) = func.node.last_mut() {
+                                if let Some(o0) = last.output.first_mut() {
+                                    *o0 = "v_pre_half".to_string();
+                                }
+                            }
+                            func.node.push(proto::NodeProto {
+                                op_type: Some("Constant".to_string()),
+                                output: vec!["c_half".to_string()],
+                                attribute: vec![proto::AttributeProto {
+                                    name: Some("value".to_string()),
+                                    t: Some(proto::TensorProto {
+                                        data_type: Some(1), // FLOAT
+                                        float_data: vec![0.5],
+                                        ..Default::default()
+                                    }),
+                                    r#type: Some(4), // TENSOR
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            });
+                            func.node.push(proto::NodeProto {
+                                op_type: Some("Mul".to_string()),
+                                input: vec!["v_pre_half".to_string(), "c_half".to_string()],
+                                output: vec!["out_0".to_string()],
+                                ..Default::default()
+                            });
+                            g.register_function(func);
                             let op = g.op_mut(m1_id);
                             op.op_type = "Gelu".to_string();
+                            op.domain.clear();
                             op.inputs = vec![x_vid];
                             op.attrs.clear();
                             for dead_id in [div_id, oid, add_id] {
-                                g.erase_op(dead_id);
-                            }
-                            changed = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Case (c): m1_other is x, followed by Mul(m1_out, 0.5)
-            if m1_other == x_vid {
-                let m1_out = g.op(m1_id).outputs[0];
-                if let Some(m2_id) = g.single_user(m1_out) {
-                    if g.op(m2_id).op_type == "Mul" && g.op(m2_id).inputs.len() == 2 {
-                        let m2_ins = &g.op(m2_id).inputs;
-                        let m2_other = if m2_ins[0] == m1_out { m2_ins[1] } else { m2_ins[0] };
-                        if is_scalar_near(g, m2_other, 0.5, 1e-4) {
-                            let op = g.op_mut(m2_id);
-                            op.op_type = "Gelu".to_string();
-                            op.inputs = vec![x_vid];
-                            op.attrs.clear();
-                            for dead_id in [div_id, oid, add_id, m1_id] {
                                 g.erase_op(dead_id);
                             }
                             changed = true;
@@ -282,13 +299,14 @@ impl OnnxPass for MacroOpFusePass {
             if (m2_ins[0] == x_vid && m2_ins[1] == sig_out)
                 || (m2_ins[1] == x_vid && m2_ins[0] == sig_out)
             {
-                let op = g.op_mut(m2_id);
-                op.op_type = "QuickGelu".to_string();
-                op.inputs = vec![x_vid];
-                op.attrs.clear();
-                for dead_id in [m1_id, oid] {
-                    g.erase_op(dead_id);
-                }
+                g.fuse_to_function(
+                    m2_id,
+                    &[m1_id, oid, m2_id],
+                    "QuickGelu",
+                    vec![x_vid],
+                    vec![],
+                    &[],
+                );
                 changed = true;
             }
         }
@@ -420,14 +438,16 @@ impl OnnxPass for MacroOpFusePass {
                 }
             }
 
-            let op = g.op_mut(target_id);
-            op.op_type = "LayerNormalization".to_string();
-            op.inputs = if let Some(b_vid) = beta_vid_opt {
+            let mut body_ops = vec![oid, sub_id, sq_id, var_id, ve_id, sqrt_id, div_id, mul_id];
+            if target_id != mul_id {
+                body_ops.push(target_id);
+            }
+            let ln_inputs = if let Some(b_vid) = beta_vid_opt {
                 vec![x_vid, gamma_vid, b_vid]
             } else {
                 vec![x_vid, gamma_vid]
             };
-            op.attrs = vec![
+            let ln_attrs = vec![
                 proto::AttributeProto {
                     name: Some("axis".to_string()),
                     i: Some(axis),
@@ -441,12 +461,15 @@ impl OnnxPass for MacroOpFusePass {
                     ..Default::default()
                 },
             ];
-            for dead_id in [oid, sub_id, sq_id, var_id, ve_id, sqrt_id, div_id] {
-                g.erase_op(dead_id);
-            }
-            if let Some(ed) = extra_dead {
-                g.erase_op(ed);
-            }
+            g.fuse_to_function(
+                target_id,
+                &body_ops,
+                "LayerNormalization",
+                ln_inputs,
+                ln_attrs,
+                &[(eps_vid, "epsilon")],
+            );
+            let _ = extra_dead;
             changed = true;
         }
 

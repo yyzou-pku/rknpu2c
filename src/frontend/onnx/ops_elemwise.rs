@@ -22,7 +22,15 @@ impl<'a> ImportCtx<'a> {
     }
 
     pub(super) fn emit_elemwise_op(&mut self, n: &proto::NodeProto, node_name: String) -> Result<bool> {
-        let ot = n.op_type();
+        let raw_ot = n.op_type();
+        let ot = if n.domain() == crate::ir::onnx::LOCAL_FUNC_DOMAIN {
+            raw_ot
+                .rsplit_once('_')
+                .filter(|(_, s)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(raw_ot, |(base, _)| base)
+        } else {
+            raw_ot
+        };
         match ot {
             "ReduceMean" => {
                 let (x, y) = self.unary_io(n)?;

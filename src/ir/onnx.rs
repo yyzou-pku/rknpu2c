@@ -12,6 +12,9 @@
 use crate::frontend::onnx::proto;
 use std::collections::{HashMap, HashSet};
 
+/// Local ONNX domain for compiler-fused macro-op `FunctionProto` definitions exported in `--save-qdq`.
+pub const LOCAL_FUNC_DOMAIN: &str = "rknpu2c";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ValueId(pub usize);
 
@@ -57,6 +60,8 @@ pub struct OnnxGraph {
     pub ops: Vec<OnnxOp>,
     pub inputs: Vec<ValueId>,
     pub outputs: Vec<ValueId>,
+    /// Local ONNX `FunctionProto` definitions recorded when passes fuse subgraphs into macro-ops.
+    pub functions: Vec<proto::FunctionProto>,
     name_to_val: HashMap<String, ValueId>,
     next_unique: usize,
 }
@@ -75,6 +80,7 @@ impl OnnxGraph {
             ops: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            functions: Vec::new(),
             name_to_val: HashMap::new(),
             next_unique: 0,
         };
@@ -564,6 +570,239 @@ impl OnnxGraph {
 
     pub fn erase_op(&mut self, id: OpId) {
         self.ops[id.0].dead = true;
+    }
+
+    /// Build a self-contained ONNX `FunctionProto` (under `LOCAL_FUNC_DOMAIN`) from a subgraph
+    /// `body_ops` with explicit external `inputs`, `outputs`, `attrs`, and optional scalar-constant
+    /// `attr_bindings` (`(const_value_id, float_attr_name)` -> `Constant(value_float, ref_attr_name)`).
+    pub fn build_function_proto(
+        &self,
+        func_name: &str,
+        body_ops: &[OpId],
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+        attrs: &[proto::AttributeProto],
+        attr_bindings: &[(ValueId, &str)],
+    ) -> proto::FunctionProto {
+        let mut val_map: HashMap<ValueId, String> = HashMap::new();
+        let mut func_inputs = Vec::with_capacity(inputs.len());
+        for (i, &iv) in inputs.iter().enumerate() {
+            let name = format!("in_{i}");
+            if !iv.is_none() {
+                val_map.insert(iv, name.clone());
+            }
+            func_inputs.push(name);
+        }
+        let mut func_outputs = Vec::with_capacity(outputs.len());
+        for (i, &ov) in outputs.iter().enumerate() {
+            let name = format!("out_{i}");
+            if !ov.is_none() {
+                val_map.insert(ov, name.clone());
+            }
+            func_outputs.push(name);
+        }
+
+        // Deduplicate and topologically sort `body_ops` (breaking ties by OpId order).
+        let mut unique_body: Vec<OpId> = Vec::new();
+        let mut body_set: HashSet<OpId> = HashSet::new();
+        for &oid in body_ops {
+            if body_set.insert(oid) {
+                unique_body.push(oid);
+            }
+        }
+        unique_body.sort_by_key(|o| o.0);
+
+        let mut sorted_body: Vec<OpId> = Vec::with_capacity(unique_body.len());
+        let mut visited: HashSet<OpId> = HashSet::new();
+        fn topo_visit(
+            g: &OnnxGraph,
+            oid: OpId,
+            body_set: &HashSet<OpId>,
+            visited: &mut HashSet<OpId>,
+            out: &mut Vec<OpId>,
+        ) {
+            if !visited.insert(oid) {
+                return;
+            }
+            let mut preds: Vec<OpId> = g.ops[oid.0]
+                .inputs
+                .iter()
+                .filter_map(|&iv| if iv.is_none() { None } else { g.values[iv.0].producer })
+                .filter(|p| body_set.contains(p))
+                .collect();
+            preds.sort_by_key(|p| p.0);
+            for p in preds {
+                topo_visit(g, p, body_set, visited, out);
+            }
+            out.push(oid);
+        }
+        for &oid in &unique_body {
+            topo_visit(self, oid, &body_set, &mut visited, &mut sorted_body);
+        }
+
+        // Assign local names to internal values produced inside the function body.
+        let mut next_val = 0usize;
+        for &oid in &sorted_body {
+            for &ov in &self.ops[oid.0].outputs {
+                if !ov.is_none() && !val_map.contains_key(&ov) {
+                    val_map.insert(ov, format!("v_{next_val}"));
+                    next_val += 1;
+                }
+            }
+        }
+
+        // Lift any referenced constant values not passed as inputs into inline `Constant` nodes.
+        let mut const_nodes: Vec<proto::NodeProto> = Vec::new();
+        let mut next_const = 0usize;
+        for &oid in &sorted_body {
+            for &iv in &self.ops[oid.0].inputs {
+                if iv.is_none() || val_map.contains_key(&iv) {
+                    continue;
+                }
+                if let Some(&(_, attr_name)) = attr_bindings.iter().find(|&&(v, _)| v == iv) {
+                    let cname = format!("c_{next_const}");
+                    next_const += 1;
+                    const_nodes.push(proto::NodeProto {
+                        op_type: Some("Constant".to_string()),
+                        output: vec![cname.clone()],
+                        attribute: vec![proto::AttributeProto {
+                            name: Some("value_float".to_string()),
+                            ref_attr_name: Some(attr_name.to_string()),
+                            r#type: Some(1), // FLOAT
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    val_map.insert(iv, cname);
+                } else if let Some(mut tp) = self.values[iv.0].constant.clone() {
+                    let cname = format!("c_{next_const}");
+                    next_const += 1;
+                    tp.name = None;
+                    const_nodes.push(proto::NodeProto {
+                        op_type: Some("Constant".to_string()),
+                        output: vec![cname.clone()],
+                        attribute: vec![proto::AttributeProto {
+                            name: Some("value".to_string()),
+                            t: Some(tp),
+                            r#type: Some(4), // TENSOR
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    val_map.insert(iv, cname);
+                }
+            }
+        }
+
+        let mut nodes = const_nodes;
+        for &oid in &sorted_body {
+            let op = &self.ops[oid.0];
+            nodes.push(proto::NodeProto {
+                input: op
+                    .inputs
+                    .iter()
+                    .map(|&v| {
+                        if v.is_none() {
+                            String::new()
+                        } else {
+                            val_map
+                                .get(&v)
+                                .cloned()
+                                .unwrap_or_else(|| self.values[v.0].name.clone())
+                        }
+                    })
+                    .collect(),
+                output: op
+                    .outputs
+                    .iter()
+                    .map(|&v| {
+                        if v.is_none() {
+                            String::new()
+                        } else {
+                            val_map
+                                .get(&v)
+                                .cloned()
+                                .unwrap_or_else(|| self.values[v.0].name.clone())
+                        }
+                    })
+                    .collect(),
+                op_type: Some(op.op_type.clone()),
+                domain: if op.domain.is_empty() {
+                    None
+                } else {
+                    Some(op.domain.clone())
+                },
+                attribute: op.attrs.clone(),
+                ..Default::default()
+            });
+        }
+
+        proto::FunctionProto {
+            name: Some(func_name.to_string()),
+            domain: Some(LOCAL_FUNC_DOMAIN.to_string()),
+            input: func_inputs,
+            output: func_outputs,
+            attribute: attrs.iter().map(|a| a.name().to_string()).collect(),
+            node: nodes,
+            ..Default::default()
+        }
+    }
+
+    /// Register a local `FunctionProto`, deduplicating by signature `(name, inputs, outputs, attrs)`
+    /// and disambiguating by input arity (`{name}_{n}`) if another variant with the same name exists.
+    pub fn register_function(&mut self, mut func: proto::FunctionProto) {
+        let base_name = func.name().to_string();
+        let n_in = func.input.len();
+        let n_out = func.output.len();
+        let same_sig = |f: &proto::FunctionProto| {
+            f.input.len() == n_in && f.output.len() == n_out && f.attribute == func.attribute
+        };
+
+        if let Some(existing) = self.functions.iter().find(|f| f.name() == base_name) {
+            if same_sig(existing) {
+                return;
+            }
+            let alt_name = format!("{base_name}_{n_in}");
+            if self
+                .functions
+                .iter()
+                .any(|f| f.name() == alt_name && same_sig(f))
+            {
+                return;
+            }
+            func.name = Some(alt_name);
+        }
+        self.functions.push(func);
+    }
+
+    /// Fuse `body_ops` (which must include `target_op`) into a single macro-op at `target_op`,
+    /// recording the original subgraph as a local ONNX `FunctionProto` under `LOCAL_FUNC_DOMAIN`.
+    /// The rewritten node keeps `domain = ""` internally so calibration (`tract-onnx`) and compiler
+    /// passes see the standard op type; `--save-qdq` binds it to `LOCAL_FUNC_DOMAIN` on export.
+    pub fn fuse_to_function(
+        &mut self,
+        target_op: OpId,
+        body_ops: &[OpId],
+        op_type: &str,
+        inputs: Vec<ValueId>,
+        attrs: Vec<proto::AttributeProto>,
+        attr_bindings: &[(ValueId, &str)],
+    ) {
+        let outputs = self.ops[target_op.0].outputs.clone();
+        let func =
+            self.build_function_proto(op_type, body_ops, &inputs, &outputs, &attrs, attr_bindings);
+        self.register_function(func);
+
+        let op = &mut self.ops[target_op.0];
+        op.op_type = op_type.to_string();
+        op.domain.clear();
+        op.inputs = inputs;
+        op.attrs = attrs;
+        for &oid in body_ops {
+            if oid != target_op {
+                self.ops[oid.0].dead = true;
+            }
+        }
     }
 
     /// Insert a new op immediately before `before_id` in topological order,

@@ -135,6 +135,30 @@ pub fn optimize_float_model(
     }
 
     *gp = og.to_graph_proto();
+    if !og.functions.is_empty() {
+        let default_opset = model
+            .opset_import
+            .iter()
+            .find(|op| op.domain().is_empty() || op.domain() == "ai.onnx")
+            .map(|op| op.version())
+            .filter(|&v| v > 0)
+            .unwrap_or(13);
+        for mut func in og.functions {
+            if func.opset_import.is_empty() {
+                func.opset_import.push(proto::OperatorSetIdProto {
+                    domain: Some(String::new()),
+                    version: Some(default_opset),
+                });
+            }
+            let dup = model
+                .functions
+                .iter()
+                .any(|f| f.domain() == func.domain() && f.name() == func.name());
+            if !dup {
+                model.functions.push(func);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -578,6 +602,19 @@ mod tests {
         let g = model.graph.unwrap();
         let ops: Vec<&str> = g.node.iter().map(|n| n.op_type()).collect();
         assert_eq!(ops, vec!["HardSwish", "Gelu", "LayerNormalization"]);
+        let fnames: Vec<&str> = model.functions.iter().map(|f| f.name()).collect();
+        assert_eq!(fnames, vec!["HardSwish", "Gelu", "LayerNormalization"]);
+        assert!(model
+            .functions
+            .iter()
+            .all(|f| f.domain() == crate::ir::onnx::LOCAL_FUNC_DOMAIN));
+        let ln_fn = &model.functions[2];
+        assert!(ln_fn.node.iter().any(|n| {
+            n.op_type() == "Constant"
+                && n.attribute
+                    .iter()
+                    .any(|a| a.name() == "value_float" && a.ref_attr_name() == "epsilon")
+        }));
     }
 
     #[test]
