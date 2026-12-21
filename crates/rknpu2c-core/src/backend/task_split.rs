@@ -642,16 +642,19 @@ pub(crate) fn split_with_data_banks(
 
     if is_fc_3x3_rgb(io, conv) {
         // Tight 3-channel RGB 3x3 stride-2 first-conv CBUF budget:
-        // fc_blocks = in_w / 16 + 1, max 5120 entries per window.
+        // fc_blocks = in_w / 16 + 1 (64B entries/row), 8 total CBUF banks (1024 entries/bank).
+        // First-conv weights are tiny (3 * oc_pad * 16 bytes), so 3 weight banks (128 KiB ring)
+        // easily hold the weights and give 5 data banks (5120 entries) to both single-task and
+        // multi-task tiles. Fall back to 4/4 only if weights exceed a 3-bank ring.
         let fc_blocks = io.input_width / FEATURE_ATOMIC_SIZE + 1;
-        // An unsplit first convolution is encoded with four data banks.
-        // Force tiling if it would otherwise fit only the five-bank split mode.
-        let full_entries = u64::from(io.input_height) * u64::from(fc_blocks);
-        let budget = if (4097..=5120).contains(&full_entries) {
-            4096u32
+        let oc_pad = align_up(io.output_channels as usize, 32) as u32;
+        let fc_wt_bytes = 3 * oc_pad * 16;
+        let (fc_data_banks, fc_wt_banks) = if fc_wt_bytes <= 2 * 64 * 1024 {
+            (5u32, 3u32)
         } else {
-            5120u32
+            (4u32, 4u32)
         };
+        let budget = fc_data_banks * 1024;
         let max_iwin = (budget / fc_blocks.max(1)).max(4);
         let full_oh = io.output_height;
         let in_h = io.input_height;
@@ -688,8 +691,8 @@ pub(crate) fn split_with_data_banks(
                 output_offset: out_start * line_out,
                 cbuf_input_row_start: 0,
                 cbuf_reuse_row: 0,
-                input_banks: avail_in_banks,
-                weights_banks: avail_wt_banks,
+                input_banks: fc_data_banks,
+                weights_banks: fc_wt_banks,
                 pad_top: if out_start == 0 { pad_top } else { 0 },
                 pad_bottom: if last { pad_bottom } else { 0 },
                 pad_left,
@@ -860,22 +863,25 @@ mod tests {
     }
 
     #[test]
-    fn fc_3x3_rgb_respects_smaller_unsplit_partition() {
+    fn fc_3x3_rgb_uses_schedule_data_banks_across_full_grid() {
         let target = TargetSpec::from_name("rv1126b").unwrap();
+        // Shapes in [4097..=5120] entries (e.g. 96x672, 256x256, 64x1248) fit in a single
+        // task using 5 data banks + 3 weight banks; shapes above 5120 split cleanly.
         for (h, w, split) in [
             (96, 640, false),
-            (96, 672, true),
-            (256, 256, true),
-            (64, 1248, true),
+            (96, 672, false),
+            (256, 256, false),
+            (64, 1248, false),
             (64, 1280, true),
+            (640, 640, true),
         ] {
             let (io, kind) = make_rgb_3x3_s2(h, w, 24);
             let tasks = split_tasks_f3(&io, &kind, &target);
             assert_eq!(tasks.len() > 1, split, "{w}x{h}");
             assert_eq!(tasks.iter().map(|t| t.output_height).sum::<u32>(), h / 2);
             for t in tasks {
-                let banks = if t.output_height == h / 2 { 4 } else { 5 };
-                assert!(t.input_height * (w / 16 + 1) <= banks * 1024);
+                assert_eq!(t.input_banks + t.weights_banks, 8, "{w}x{h}");
+                assert!(t.input_height * (w / 16 + 1) <= t.input_banks * 1024);
             }
         }
         // Full DET grid (W=32..=1920, H=32..=1088, step 32 -> 2,040 shapes).
@@ -886,10 +892,11 @@ mod tests {
                 assert!(!tasks.is_empty(), "{w}x{h} produced no tasks");
                 assert_eq!(tasks.iter().map(|t| t.output_height).sum::<u32>(), h / 2);
                 for t in tasks {
-                    let banks = if t.output_height == h / 2 { 4 } else { 5 };
+                    assert_eq!(t.input_banks + t.weights_banks, 8, "{w}x{h}");
                     assert!(
-                        t.input_height * (w / 16 + 1) <= banks * 1024,
-                        "{w}x{h} tile exceeded {banks} banks"
+                        t.input_height * (w / 16 + 1) <= t.input_banks * 1024,
+                        "{w}x{h} tile exceeded {} banks",
+                        t.input_banks
                     );
                 }
             }

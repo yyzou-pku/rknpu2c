@@ -1691,7 +1691,6 @@ fn emit_conv_normal(
     anyhow::ensure!(![inw, ow, win_orows, win_irows, oc, ic].contains(&0), "empty CNA tile");
     let staged_atoms = inw.checked_mul(stg_irows).and_then(|n| n.checked_next_multiple_of(4))
         .ok_or_else(|| anyhow::anyhow!("CNA staged surface {inw}x{stg_irows} overflows u32"))?;
-    let capped = win_orows < full_oh;
     let wnum = task.num;
     let surf = cna_entries_per_slice(inw, ic);
     let kernel_elements = kh.checked_mul(kw).and_then(|n| n.checked_mul(ic))
@@ -2208,7 +2207,8 @@ fn emit_conv_normal(
             let fc_wt_bytes = 3 * oc_pad * 16;
             let fc_wt_entries = 3 * 16; // 48 entries per 32-ch OC kernel group
             let fc_wbpk = 3 * 32; // 96 words per 32-ch OC kernel group
-            let fc_wt_banks = if capped { 3u32 } else { 4u32 };
+            let fc_data_banks = task.input_banks;
+            let fc_wt_banks = task.weights_banks;
             let can_reuse_wt = wnum > 0 && fc_wt_bytes <= (fc_wt_banks - 1) * 64 * 1024;
             // The quantized zero point belongs to the tensor dtype. RGB transport
             // can flip the sign bit independently when normalization is enabled.
@@ -2223,7 +2223,7 @@ fn emit_conv_normal(
             cmd.cna().conv_con1(|w| w.conv_mode(pac::cna::conv_con1::ConvMode::FirstConvRgbF3).argb_in(2).conv_en(true).cbuf_enh_en(true));
             cmd.cna().conv_con2(|w| w.feature_grains(0x3fff));     // 0x0000_3fff
             cmd.cna().conv_con3(|w| w.bits5_3(2).bits2_0(2));
-            cmd.cna().cbuf_bank_cfg(|w| { let b = if capped { 5 } else { 4 }; w.bits30_28(4).bits15_8(b).bits7_0(b) });
+            cmd.cna().cbuf_bank_cfg(|w| w.bits30_28(4).bits15_8(fc_data_banks).bits7_0(fc_data_banks));
             cmd.cna().weight_size0_raw(fc_wt_bytes);
             cmd.cna().weight_size1(|w| w.weight_bytes_per_kernel(fc_wt_entries));
             cmd.cna().weight_size2(|w| w.weight_width(kw - 1).weight_height(kh - 1).weight_kernels(oc_pad - 1));
@@ -2233,7 +2233,7 @@ fn emit_conv_normal(
             cmd.cna().data_size3(|w| w.dataout_atomics(ow * win_orows - 1));
             cmd.cna().cbuf_con0(|w| w.data_bank(7).weight_reuse(can_reuse_wt));
             cmd.cna().cbuf_con1(|w| w.data_entries(fc_blocks));
-            cmd.cna().cbuf_wt_addr(|w| w.wt_start_bank(if capped { 5 } else { 4 }));
+            cmd.cna().cbuf_wt_addr(|w| w.wt_start_bank(fc_data_banks));
             cmd.cna().cbuf_con_ext(|w| w.bits29_16(inw).bits13_0(fc_blocks));
             if let Some((mean, std)) = conv.input_norm {
                 let (r1048, r104c, r1050, off, r1070) =

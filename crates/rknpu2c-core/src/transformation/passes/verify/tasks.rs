@@ -25,14 +25,19 @@ fn conv_window(io: &TensorIoMeta, c: &ConvDesc, t: &SplitTask) -> Result<()> {
         return Ok(());
     }
     if is_fc_3x3_rgb(io, c) {
-        let banks = if t.output_height < io.output_height {
-            5
-        } else {
-            4
-        };
         ensure!(
-            rows * u64::from(t.input_width / 16 + 1) <= banks * 1024,
-            "RGB input window exceeds {banks} banks"
+            t.input_banks.checked_add(t.weights_banks) == Some(8)
+                && t.input_banks >= 4
+                && t.weights_banks >= 2,
+            "invalid RGB FirstConv CBUF split {}/{}",
+            t.input_banks,
+            t.weights_banks
+        );
+        verify_weight_ring(io, c, t.weights_banks)?;
+        ensure!(
+            rows * u64::from(t.input_width / 16 + 1) <= u64::from(t.input_banks) * 1024,
+            "RGB input window exceeds {} banks",
+            t.input_banks
         );
         return Ok(());
     }

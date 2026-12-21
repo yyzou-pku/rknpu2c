@@ -101,9 +101,12 @@ impl CommandPass for VerifyCommandBindingsPass {
             "CNA mode or precision differs from scheduled weight layout"
         );
         verify_weight_ring(io, c, wb)?;
-        // FirstConv selects a dedicated partition at emission. Only ordinary
-        // and WRB tiles carry a binding for the partition in the schedule.
-        if matches!(kind, ConvMode::Direct | ConvMode::DepthwiseF3) {
+        // FirstConvF3 (4x4 RGB / 1ch FP16 stem) selects a dedicated partition at emission.
+        // Direct, DepthwiseF3, and FirstConvRgbF3 tiles bind their exact CBUF split in the schedule.
+        if matches!(
+            kind,
+            ConvMode::Direct | ConvMode::DepthwiseF3 | ConvMode::FirstConvRgbF3
+        ) {
             let data = c.wrb_in.map_or(t.input_banks, |wi| wi.bank_num);
             let weight_matches = if let Some(wi) = c.wrb_in {
                 weight_start == wi.wt_start_bank
