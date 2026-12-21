@@ -644,7 +644,15 @@ pub(crate) fn split_with_data_banks(
         // Tight 3-channel RGB 3x3 stride-2 first-conv CBUF budget:
         // fc_blocks = in_w / 16 + 1, max 5120 entries per window.
         let fc_blocks = io.input_width / FEATURE_ATOMIC_SIZE + 1;
-        let max_iwin = (5120u32 / fc_blocks.max(1)).max(4);
+        // An unsplit first convolution is encoded with four data banks.
+        // Force tiling if it would otherwise fit only the five-bank split mode.
+        let full_entries = u64::from(io.input_height) * u64::from(fc_blocks);
+        let budget = if (4097..=5120).contains(&full_entries) {
+            4096u32
+        } else {
+            5120u32
+        };
+        let max_iwin = (budget / fc_blocks.max(1)).max(4);
         let full_oh = io.output_height;
         let in_h = io.input_height;
         let line_in = io.input_width * 3;
@@ -849,6 +857,43 @@ mod tests {
             input_norm: None,
         });
         (io, kind)
+    }
+
+    #[test]
+    fn fc_3x3_rgb_respects_smaller_unsplit_partition() {
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        for (h, w, split) in [
+            (96, 640, false),
+            (96, 672, true),
+            (256, 256, true),
+            (64, 1248, true),
+            (64, 1280, true),
+        ] {
+            let (io, kind) = make_rgb_3x3_s2(h, w, 24);
+            let tasks = split_tasks_f3(&io, &kind, &target);
+            assert_eq!(tasks.len() > 1, split, "{w}x{h}");
+            assert_eq!(tasks.iter().map(|t| t.output_height).sum::<u32>(), h / 2);
+            for t in tasks {
+                let banks = if t.output_height == h / 2 { 4 } else { 5 };
+                assert!(t.input_height * (w / 16 + 1) <= banks * 1024);
+            }
+        }
+        // Full DET grid (W=32..=1920, H=32..=1088, step 32 -> 2,040 shapes).
+        for w in (32..=1920).step_by(32) {
+            for h in (32..=1088).step_by(32) {
+                let (io, kind) = make_rgb_3x3_s2(h, w, 24);
+                let tasks = split_tasks_f3(&io, &kind, &target);
+                assert!(!tasks.is_empty(), "{w}x{h} produced no tasks");
+                assert_eq!(tasks.iter().map(|t| t.output_height).sum::<u32>(), h / 2);
+                for t in tasks {
+                    let banks = if t.output_height == h / 2 { 4 } else { 5 };
+                    assert!(
+                        t.input_height * (w / 16 + 1) <= banks * 1024,
+                        "{w}x{h} tile exceeded {banks} banks"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

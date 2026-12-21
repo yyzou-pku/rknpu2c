@@ -5,8 +5,8 @@ use crate::backend::coefs::{
     align_up, coef_table_bytes, pack_biases_f3, pack_biases_f3_fp16, pack_weights_f3,
     pack_weights_f3_fp16, scale_table_bytes, ConvCoefParams,
 };
-use crate::ir::engine::{EwOpKind, LutSpec};
-use crate::ir::graph::QuantParam;
+use crate::ir::engine::{CnaCoreDesc, EngineGraph, EwOpKind, LutSpec};
+use crate::ir::graph::{DType, Graph, QuantParam};
 use crate::backend::compress::DcompMeta;
 use crate::ir::schedule::{
     tensor_scale_zp, ConvDesc, ParamBuf, ScheduledOpKind, ScheduledProgram, TensorIoMeta,
@@ -58,7 +58,14 @@ pub fn extract_resident_bank(
             preserve_source.insert(wt_name.clone());
         }
 
-        if prepacked_weights.contains_key(wt_name) {
+        let bias_key = build_resident_bias_key(prog.graph, prog.eng, &op.io, c, core);
+
+        if let Some(existing) = prepacked_weights.get(wt_name) {
+            if existing.bias_key.as_ref() != Some(&bias_key) {
+                // Another Conv shares this weight with a different bias/BN configuration;
+                // keep raw weight bytes so PackCoefsPass can compute weight_sum() for local bias packing.
+                preserve_source.insert(wt_name.clone());
+            }
             continue;
         }
         let off = resident_bank.len() as u32;
@@ -66,14 +73,14 @@ pub fn extract_resident_bank(
         let aligned = align_up(resident_bank.len(), crate::ir::schedule::ALIGN_ARENA);
         resident_bank.resize(aligned, 0);
 
-        let bias_offset = if let Some(ref b_bytes) = op.packed.biases {
+        let (bias_offset, bias_len, stored_bias_key) = if let Some(ref b_bytes) = op.packed.biases {
             let boff = resident_bank.len() as u32;
             resident_bank.extend_from_slice(b_bytes);
             let b_aligned = align_up(resident_bank.len(), crate::ir::schedule::ALIGN_ARENA);
             resident_bank.resize(b_aligned, 0);
-            Some(boff)
+            (Some(boff), b_bytes.len(), Some(bias_key))
         } else {
-            None
+            (None, 0, None)
         };
 
         prepacked_weights.insert(
@@ -83,7 +90,9 @@ pub fn extract_resident_bank(
                 len: bytes.len(),
                 dcomp: op.packed.dcomp,
                 bias_offset,
+                bias_len,
                 bn_offset: c.bn_offset,
+                bias_key: stored_bias_key,
             },
         );
     }
@@ -117,17 +126,113 @@ pub fn extract_resident_bank(
     ))
 }
 
+/// Identity of all per-op parameters that determine a Conv's packed bias/BN/scale table.
+/// Resident bias reuse is only permitted when this key matches identically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidentBiasKey {
+    pub bias_name: String,
+    pub bias_dtype: DType,
+    pub input_dtype: DType,
+    pub output_dtype: DType,
+    pub orig_in_ch: u32,
+    pub output_channels: u32,
+    pub weights_height: u32,
+    pub weights_width: u32,
+    pub depthwise: bool,
+    pub is_deconv: bool,
+    pub tight_rgb: bool,
+    pub fp16_stem: bool,
+    pub input_scale_bits: u32,
+    pub input_zp: i32,
+    pub input_signed: bool,
+    pub output_scale_bits: u32,
+    pub weights_scale_bits: u32,
+    pub lut_x_max_bits: Option<u64>,
+}
+
+/// Minimum packed bias/BN/scale byte length required by a scheduled Conv op.
+pub fn conv_bias_table_bytes(io: &TensorIoMeta, conv: &ConvDesc) -> usize {
+    let oc = io.output_channels as usize;
+    let base = if io.input_dtype == DType::Fp16 && io.output_dtype == DType::Fp16 {
+        let bias_len = if conv.depthwise {
+            align_up(oc, 32)
+        } else {
+            align_up(oc, 16)
+        };
+        let bias_bytes = align_up(bias_len * 4, 64);
+        if conv.depthwise {
+            bias_bytes + 512
+        } else {
+            bias_bytes
+        }
+    } else if is_fp16_single_channel_stem(io, conv) {
+        align_up(oc, 16) * 4
+    } else {
+        let tb = coef_table_bytes(conv.depthwise, oc);
+        let sb = scale_table_bytes(oc);
+        let min_needed = align_up(tb + sb + 64, 64) + 64;
+        min_needed.max(align_up(tb + 64, 64))
+    };
+    if conv.bn_offset > 0 || conv.lut_id.is_some() {
+        let n_groups = oc.div_ceil(8).max(1);
+        let bn_end = (conv.bn_offset as usize).saturating_add(n_groups * 64);
+        base.max(bn_end)
+    } else {
+        base
+    }
+}
+
+fn build_resident_bias_key(
+    graph: &Graph,
+    eng: &EngineGraph,
+    io: &TensorIoMeta,
+    conv: &ConvDesc,
+    cna: &CnaCoreDesc,
+) -> ResidentBiasKey {
+    let b_t = &graph.tensors[cna.bias_surface.0];
+    let orig_in_ch = if cna.in_view_override.is_some() {
+        io.input_channels
+    } else {
+        eng.surfaces[io.input_index].dims_nhwc[3]
+    };
+    ResidentBiasKey {
+        bias_name: b_t.name.clone(),
+        bias_dtype: b_t.dtype,
+        input_dtype: io.input_dtype,
+        output_dtype: io.output_dtype,
+        orig_in_ch,
+        output_channels: io.output_channels,
+        weights_height: conv.weights_height,
+        weights_width: conv.weights_width,
+        depthwise: conv.depthwise,
+        is_deconv: conv.is_deconv,
+        tight_rgb: is_tight_rgb_conv(io, conv),
+        fp16_stem: is_fp16_single_channel_stem(io, conv),
+        input_scale_bits: io.input_scale.to_bits(),
+        input_zp: io.input_zp,
+        input_signed: io.input_signed,
+        output_scale_bits: io.output_scale.to_bits(),
+        weights_scale_bits: conv.weights_scale.to_bits(),
+        lut_x_max_bits: conv.lut_id.map(|lid| eng.lut(lid).x_max().to_bits()),
+    }
+}
+
 /// Pre-packed resident weight (and optional bias/BN table) already placed in `[0 .. resident_size)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrepackedWeight {
     pub offset: u32,
     pub len: usize,
     pub dcomp: Option<DcompMeta>,
     /// Optional pre-packed bias/BN/scale table offset in `[0 .. resident_size)`.
-    /// When `Some`, `PackCoefsPass` skips both weight and bias packing (and does not
-    /// require raw `const_data` on the weight/bias tensors).
+    /// Reused only when `bias_key` matches the scheduled Conv's bias/BN identity.
     pub bias_offset: Option<u32>,
+    /// Byte length of the pre-packed bias/BN/scale table at `bias_offset`.
+    #[serde(default)]
+    pub bias_len: usize,
     pub bn_offset: u32,
+    /// Identity of the bias/BN configuration stored at `bias_offset`.
+    #[serde(default)]
+    pub bias_key: Option<ResidentBiasKey>,
 }
 
 /// Optional read-only pre-packed weight bank and shared uniform depthwise pool.
@@ -277,23 +382,26 @@ impl SchedulePass for PackCoefsPass {
                         continue;
                     }
                     let w_t = &prog.graph.tensors[cna.weight_surface.0];
-                    if let Some(entry) = self
-                        .prepacked
-                        .as_ref()
-                        .and_then(|p| p.weights.get(&w_t.name))
-                        .copied()
-                    {
+                    let resident_entry = self.prepacked.as_ref().and_then(|p| p.weights.get(&w_t.name));
+                    if let Some(entry) = resident_entry {
                         if let Some(boff) = entry.bias_offset {
-                            op.packed.weights = Some(ParamBuf::Resident {
-                                offset: entry.offset,
-                                len: entry.len,
-                            });
-                            op.packed.weight_arena_off = entry.offset;
-                            op.packed.dcomp = entry.dcomp;
-                            op.packed.biases = None;
-                            op.packed.bias_arena_off = boff;
-                            conv.bn_offset = entry.bn_offset;
-                            continue;
+                            let bias_key =
+                                build_resident_bias_key(prog.graph, prog.eng, &op.io, conv, cna);
+                            if entry.bias_key.as_ref() == Some(&bias_key) {
+                                op.packed.weights = Some(ParamBuf::Resident {
+                                    offset: entry.offset,
+                                    len: entry.len,
+                                });
+                                op.packed.weight_arena_off = entry.offset;
+                                op.packed.dcomp = entry.dcomp;
+                                op.packed.biases = None;
+                                conv.bn_offset = entry.bn_offset;
+                                let eff_len =
+                                    entry.bias_len.max(conv_bias_table_bytes(&op.io, conv));
+                                op.packed.resident_bias = Some((boff, eff_len));
+                                op.packed.bias_arena_off = boff;
+                                continue;
+                            }
                         }
                     }
                     let b_t = &prog.graph.tensors[cna.bias_surface.0];
@@ -340,12 +448,7 @@ impl SchedulePass for PackCoefsPass {
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
-                        let resident_hit = self
-                            .prepacked
-                            .as_ref()
-                            .and_then(|p| p.weights.get(&w_t.name))
-                            .copied();
-                        if let Some(entry) = resident_hit {
+                        if let Some(entry) = resident_entry {
                             op.packed.weights = Some(ParamBuf::Resident {
                                 offset: entry.offset,
                                 len: entry.len,
@@ -450,12 +553,7 @@ impl SchedulePass for PackCoefsPass {
                         weights_oihw,
                         biases_i32: &biases_i32,
                     };
-                    let resident_hit = self
-                        .prepacked
-                        .as_ref()
-                        .and_then(|p| p.weights.get(&w_t.name))
-                        .copied();
-                    let uniform_hit = if resident_hit.is_none() {
+                    let uniform_hit = if resident_entry.is_none() {
                         self.prepacked
                             .as_ref()
                             .and_then(|p| p.uniform_pool)
@@ -467,7 +565,7 @@ impl SchedulePass for PackCoefsPass {
                     } else {
                         None
                     };
-                    if let Some(entry) = resident_hit {
+                    if let Some(entry) = resident_entry {
                         op.packed.weights = Some(ParamBuf::Resident {
                             offset: entry.offset,
                             len: entry.len,

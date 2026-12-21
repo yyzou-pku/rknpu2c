@@ -300,6 +300,8 @@ pub enum ArenaLayoutMode {
 pub struct PackedBufs {
     pub weights: Option<ParamBuf>,
     pub biases: Option<Vec<u8>>,
+    /// Resident bias/BN/scale table `(offset, len)` inside `[0 .. resident_size)` when `biases` is `None`.
+    pub resident_bias: Option<(u32, usize)>,
     pub weight_arena_off: u32,
     pub bias_arena_off: u32,
     pub dcomp: Option<DcompMeta>,
