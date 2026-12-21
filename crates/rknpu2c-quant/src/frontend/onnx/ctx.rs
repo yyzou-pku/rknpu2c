@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub(super) struct ImportCtx<'a> {
     pub og: &'a proto::GraphProto,
     pub inits: HashMap<&'a str, &'a proto::TensorProto>,
+    pub prod_by_out: HashMap<&'a str, &'a proto::NodeProto>,
     pub shapes: HashMap<&'a str, Vec<usize>>,
     pub q_by_in: HashMap<&'a str, &'a proto::NodeProto>,
     pub q_in_by_out: HashMap<&'a str, &'a str>,
@@ -46,12 +47,19 @@ impl<'a> ImportCtx<'a> {
         let mut q_by_in: HashMap<&'a str, &'a proto::NodeProto> = HashMap::new();
         let mut q_in_by_out: HashMap<&'a str, &'a str> = HashMap::new();
         let mut dq_by_out: HashMap<&'a str, &'a proto::NodeProto> = HashMap::new();
+        let mut prod_by_out: HashMap<&'a str, &'a proto::NodeProto> = HashMap::new();
         for n in &og.node {
             if n.op_type() == "QuantizeLinear" {
                 q_by_in.insert(n.input[0].as_str(), n);
                 q_in_by_out.insert(n.output[0].as_str(), n.input[0].as_str());
             } else if n.op_type() == "DequantizeLinear" {
                 dq_by_out.insert(n.output[0].as_str(), n);
+            } else {
+                for out in &n.output {
+                    if !out.is_empty() {
+                        prod_by_out.insert(out.as_str(), n);
+                    }
+                }
             }
         }
 
@@ -77,6 +85,7 @@ impl<'a> ImportCtx<'a> {
         Self {
             og,
             inits,
+            prod_by_out,
             shapes,
             q_by_in,
             q_in_by_out,

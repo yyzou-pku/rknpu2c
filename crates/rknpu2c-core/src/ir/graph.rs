@@ -660,6 +660,34 @@ pub struct GraphNode {
     pub dead: bool,
 }
 
+/// Symbolic dimension expression for dynamic `Reshape` re-specialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReshapeDim {
+    /// Fixed positive dimension size.
+    Const(usize),
+    /// Copy dimension `axis` from the `Reshape` node's input tensor.
+    InputDim(usize),
+    /// Infer this single dimension from the total input element count (ONNX `-1`).
+    Infer,
+}
+
+/// Symbolic target shape specification preserved for a `GraphOp::Reshape` node
+/// during ONNX import so dynamic shape propagation can re-specialize it cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReshapeSpec {
+    /// Standard ONNX `Reshape` target shape (`> 0` fixed, `0` copy same-index input dim,
+    /// `-1` infer single dim from total element count).
+    Target(Vec<i64>),
+    /// Symbolic output dimensions referencing input axes, constants, or a single inferred dim.
+    Dims(Vec<ReshapeDim>),
+    /// ONNX `Squeeze` removing the specified singleton axes (empty = remove all size-1 axes).
+    Squeeze { axes: Vec<i64> },
+    /// ONNX `Unsqueeze` inserting singleton dimensions at the specified axes.
+    Unsqueeze { axes: Vec<i64> },
+    /// ONNX `Flatten` collapsing dimensions before and from `axis`.
+    Flatten { axis: i32 },
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Graph {
     pub tensors: Vec<GraphTensor>,
@@ -668,6 +696,11 @@ pub struct Graph {
     pub outputs: Vec<TensorId>,
     /// Optional per-channel `(mean, std)` for 3-channel RGB/BGR `uint8` hardware `CNA_CVT` normalization.
     pub input_norm: Option<([f32; 3], [f32; 3])>,
+    /// Preserved symbolic target shape specifications for `GraphOp::Reshape` nodes (keyed by node name),
+    /// populated by ONNX import so `rewrite_input_shapes` can re-specialize dynamic reshapes without
+    /// guessing from static numeric dimensions.
+    #[serde(default)]
+    pub reshape_specs: std::collections::HashMap<String, ReshapeSpec>,
 }
 
 impl Graph {

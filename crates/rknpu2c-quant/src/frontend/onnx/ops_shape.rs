@@ -5,8 +5,15 @@
 use super::ctx::ImportCtx;
 use super::proto;
 use super::proto_util::*;
-use crate::ir::graph::{GraphOp, ResizeCoordMode, TensorId, TensorRole};
+use crate::ir::graph::{GraphOp, ReshapeDim, ReshapeSpec, ResizeCoordMode, TensorId, TensorRole};
 use anyhow::{bail, Result};
+
+#[derive(Clone, Copy, Debug)]
+enum SymDim {
+    Const(i64),
+    InputDim(usize),
+    Dynamic,
+}
 
 impl<'a> ImportCtx<'a> {
     pub(super) fn emit_shape_op(&mut self, n: &proto::NodeProto, node_name: String) -> Result<bool> {
@@ -43,6 +50,9 @@ impl<'a> ImportCtx<'a> {
                 let y = self.act_out_or(out_raw, x)?;
                 if !out_sh.is_empty() {
                     self.graph.tensors[y.0].shape = out_sh.clone();
+                }
+                if let Some(spec) = self.extract_reshape_spec(n) {
+                    self.graph.reshape_specs.insert(node_name.clone(), spec);
                 }
                 self.graph.emit_reshape(node_name, x, y, out_sh);
             }
@@ -296,6 +306,305 @@ impl<'a> ImportCtx<'a> {
         }
         Ok(true)
     }
+
+    fn extract_reshape_spec(&self, n: &proto::NodeProto) -> Option<ReshapeSpec> {
+        match n.op_type() {
+            "Squeeze" => {
+                let axes = self.extract_axes_input_or_attr(n, 1);
+                Some(ReshapeSpec::Squeeze { axes })
+            }
+            "Unsqueeze" => {
+                let axes = self.extract_axes_input_or_attr(n, 1);
+                if axes.is_empty() {
+                    None
+                } else {
+                    Some(ReshapeSpec::Unsqueeze { axes })
+                }
+            }
+            "Flatten" => {
+                let axis = attr_int(n, "axis", 1) as i32;
+                Some(ReshapeSpec::Flatten { axis })
+            }
+            "Reshape" => {
+                let x_raw = n.input.first()?.as_str();
+                let shape_in = n.input.get(1)?.as_str();
+                let allowzero = attr_int(n, "allowzero", 0) != 0;
+                let sym = self.eval_shape_expr(shape_in, x_raw, 0)?;
+                sym_dims_to_reshape_spec(&sym, allowzero)
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_axes_input_or_attr(&self, n: &proto::NodeProto, input_idx: usize) -> Vec<i64> {
+        if let Some(ax_in) = n.input.get(input_idx).filter(|s| !s.is_empty()) {
+            if let Some(vals) = self.eval_const_i64_vec(ax_in, 0) {
+                return vals;
+            }
+        }
+        attr_ints(n, "axes", &[])
+    }
+
+    fn eval_const_i64_vec(&self, name: &str, depth: usize) -> Option<Vec<i64>> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(tp) = self.inits.get(name) {
+            return Some(extract_ints(tp).into_iter().map(|v| v as i64).collect());
+        }
+        let pn = self.prod_by_out.get(name)?;
+        match pn.op_type() {
+            "Constant" => pn
+                .attribute
+                .iter()
+                .find(|a| a.name() == "value")
+                .and_then(|a| a.t.as_ref())
+                .map(|tp| extract_ints(tp).into_iter().map(|v| v as i64).collect()),
+            "Identity" | "Cast" | "Unsqueeze" | "Squeeze" => {
+                self.eval_const_i64_vec(pn.input.first()?.as_str(), depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn same_shape_as(&self, src: &str, x_raw: &str) -> bool {
+        let target = self.canonical_act(src);
+        let mut cur = self.canonical_act(x_raw);
+        for _ in 0..8 {
+            if cur == target {
+                return true;
+            }
+            let Some(&pn) = self.prod_by_out.get(cur.as_str()) else {
+                break;
+            };
+            let next_raw = match pn.op_type() {
+                "Identity" | "Cast" | "Relu" | "Sigmoid" | "Tanh" | "HardSigmoid" | "HardSwish"
+                | "Clip" | "LeakyRelu" | "Sqrt" | "Log" | "Erf" | "Softmax"
+                | "LayerNormalization" | "Dropout" => pn.input.first().map(|s| s.as_str()),
+                "Add" | "Sub" | "Mul" | "Div" if pn.input.len() == 2 => {
+                    let c0 = self.resolve_const_f32(&pn.input[0]).is_some_and(|v| v.len() == 1);
+                    let c1 = self.resolve_const_f32(&pn.input[1]).is_some_and(|v| v.len() == 1);
+                    if c1 && !c0 {
+                        Some(pn.input[0].as_str())
+                    } else if c0 && !c1 {
+                        Some(pn.input[1].as_str())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(nr) = next_raw else {
+                break;
+            };
+            cur = self.canonical_act(nr);
+        }
+        false
+    }
+
+    fn eval_shape_expr(&self, name: &str, x_raw: &str, depth: usize) -> Option<Vec<SymDim>> {
+        if depth > 16 || name.is_empty() {
+            return None;
+        }
+        if let Some(tp) = self.inits.get(name) {
+            return Some(
+                extract_ints(tp)
+                    .into_iter()
+                    .map(|v| SymDim::Const(v as i64))
+                    .collect(),
+            );
+        }
+        let pn = self.prod_by_out.get(name)?;
+        match pn.op_type() {
+            "Constant" => pn
+                .attribute
+                .iter()
+                .find(|a| a.name() == "value")
+                .and_then(|a| a.t.as_ref())
+                .map(|tp| {
+                    extract_ints(tp)
+                        .into_iter()
+                        .map(|v| SymDim::Const(v as i64))
+                        .collect()
+                }),
+            "Identity" | "Cast" | "Unsqueeze" | "Squeeze" => {
+                self.eval_shape_expr(pn.input.first()?.as_str(), x_raw, depth + 1)
+            }
+            "Shape" => {
+                let src = pn.input.first()?.as_str();
+                let src_cname = self.canonical_act(src);
+                let rank = self
+                    .shapes
+                    .get(src_cname.as_str())
+                    .or_else(|| self.shapes.get(src))?
+                    .len();
+                let r = rank as i64;
+                let mut start = attr_int(pn, "start", 0);
+                let mut end = attr_int(pn, "end", r);
+                if start < 0 {
+                    start += r;
+                }
+                if end < 0 {
+                    end += r;
+                }
+                let s = start.clamp(0, r) as usize;
+                let e = end.clamp(0, r) as usize;
+                if s > e {
+                    return None;
+                }
+                if self.same_shape_as(src, x_raw) {
+                    Some((s..e).map(SymDim::InputDim).collect())
+                } else {
+                    Some(vec![SymDim::Dynamic; e - s])
+                }
+            }
+            "Gather" => {
+                if attr_int(pn, "axis", 0) != 0 || pn.input.len() < 2 {
+                    return None;
+                }
+                let data = self.eval_shape_expr(&pn.input[0], x_raw, depth + 1)?;
+                let indices = self.eval_const_i64_vec(&pn.input[1], depth + 1)?;
+                let len = data.len() as i64;
+                let mut out = Vec::with_capacity(indices.len());
+                for idx in indices {
+                    let ii = if idx < 0 { idx + len } else { idx };
+                    if ii < 0 || ii >= len {
+                        return None;
+                    }
+                    out.push(data[ii as usize]);
+                }
+                Some(out)
+            }
+            "Slice" => {
+                let data = self.eval_shape_expr(pn.input.first()?.as_str(), x_raw, depth + 1)?;
+                let starts = pn
+                    .input
+                    .get(1)
+                    .and_then(|s| self.eval_const_i64_vec(s, depth + 1))
+                    .unwrap_or_else(|| attr_ints(pn, "starts", &[]));
+                let ends = pn
+                    .input
+                    .get(2)
+                    .and_then(|s| self.eval_const_i64_vec(s, depth + 1))
+                    .unwrap_or_else(|| attr_ints(pn, "ends", &[]));
+                let axes = pn
+                    .input
+                    .get(3)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| self.eval_const_i64_vec(s, depth + 1))
+                    .unwrap_or_else(|| attr_ints(pn, "axes", &[0]));
+                let steps = pn
+                    .input
+                    .get(4)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| self.eval_const_i64_vec(s, depth + 1))
+                    .unwrap_or_else(|| vec![1; starts.len()]);
+                if starts.len() != 1 || ends.len() != 1 || axes != [0] || steps != [1] {
+                    return None;
+                }
+                let len = data.len() as i64;
+                let mut st = starts[0];
+                let mut en = ends[0];
+                if st < 0 {
+                    st += len;
+                }
+                if en < 0 {
+                    en += len;
+                }
+                let s = st.clamp(0, len) as usize;
+                let e = en.clamp(0, len) as usize;
+                if s > e {
+                    return None;
+                }
+                Some(data[s..e].to_vec())
+            }
+            "Concat" => {
+                let axis = attr_int(pn, "axis", 0);
+                if axis != 0 && axis != -1 {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for inp in &pn.input {
+                    out.extend(self.eval_shape_expr(inp, x_raw, depth + 1)?);
+                }
+                Some(out)
+            }
+            "Add" | "Sub" | "Mul" | "Div" if pn.input.len() == 2 => {
+                let a = self.eval_shape_expr(&pn.input[0], x_raw, depth + 1)?;
+                let b = self.eval_shape_expr(&pn.input[1], x_raw, depth + 1)?;
+                let len = a.len().max(b.len());
+                if (a.len() != len && a.len() != 1) || (b.len() != len && b.len() != 1) {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let da = if a.len() == 1 { a[0] } else { a[i] };
+                    let db = if b.len() == 1 { b[0] } else { b[i] };
+                    let v = match (da, db) {
+                        (SymDim::Const(x), SymDim::Const(y)) => match pn.op_type() {
+                            "Add" => SymDim::Const(x.checked_add(y)?),
+                            "Sub" => SymDim::Const(x.checked_sub(y)?),
+                            "Mul" => SymDim::Const(x.checked_mul(y)?),
+                            "Div" if y != 0 => SymDim::Const(x.checked_div(y)?),
+                            _ => return None,
+                        },
+                        _ => SymDim::Dynamic,
+                    };
+                    out.push(v);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn sym_dims_to_reshape_spec(sym: &[SymDim], allowzero: bool) -> Option<ReshapeSpec> {
+    if sym.is_empty() {
+        return None;
+    }
+    // Purely static positive target shapes stay static so mismatch rejection is preserved.
+    if sym
+        .iter()
+        .all(|d| matches!(d, SymDim::Const(v) if *v > 0))
+    {
+        return None;
+    }
+    let dyn_count = sym
+        .iter()
+        .filter(|d| matches!(d, SymDim::Dynamic | SymDim::Const(-1)))
+        .count();
+    if dyn_count > 1 {
+        return None;
+    }
+    let all_same_index = !allowzero
+        && sym
+            .iter()
+            .enumerate()
+            .all(|(i, d)| !matches!(d, SymDim::InputDim(ax) if *ax != i));
+    if all_same_index {
+        let mut target = Vec::with_capacity(sym.len());
+        for &d in sym {
+            match d {
+                SymDim::Const(v) => target.push(v),
+                SymDim::InputDim(_) => target.push(0),
+                SymDim::Dynamic => target.push(-1),
+            }
+        }
+        Some(ReshapeSpec::Target(target))
+    } else {
+        let mut dims = Vec::with_capacity(sym.len());
+        for (i, &d) in sym.iter().enumerate() {
+            match d {
+                SymDim::Const(v) if v > 0 => dims.push(ReshapeDim::Const(v as usize)),
+                SymDim::Const(0) if !allowzero => dims.push(ReshapeDim::InputDim(i)),
+                SymDim::Const(-1) | SymDim::Dynamic => dims.push(ReshapeDim::Infer),
+                SymDim::InputDim(ax) => dims.push(ReshapeDim::InputDim(ax)),
+                _ => return None,
+            }
+        }
+        Some(ReshapeSpec::Dims(dims))
+    }
 }
 
 #[cfg(test)]
@@ -454,5 +763,272 @@ mod tests {
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 12, 12], "linear", Some("half_pixel"), None).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 16, 16], "linear", Some("asymmetric"), None).is_err());
         assert!(import_resize(&[1, 8, 4, 4], &[1, 8, 8, 8], "cubic", Some("half_pixel"), None).is_err());
+    }
+
+    fn make_i64_init(name: &str, dims: &[i64], vals: &[i64]) -> proto::TensorProto {
+        proto::TensorProto {
+            name: Some(name.into()),
+            dims: dims.to_vec(),
+            data_type: Some(7), // INT64
+            int64_data: vals.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn make_f32_scalar_init(name: &str, val: f32) -> proto::TensorProto {
+        proto::TensorProto {
+            name: Some(name.into()),
+            dims: vec![],
+            data_type: Some(1), // FLOAT
+            float_data: vec![val],
+            ..Default::default()
+        }
+    }
+
+    fn make_i8_scalar_init(name: &str, val: i32) -> proto::TensorProto {
+        proto::TensorProto {
+            name: Some(name.into()),
+            dims: vec![],
+            data_type: Some(3), // INT8
+            int32_data: vec![val],
+            ..Default::default()
+        }
+    }
+
+    fn make_int_attr(name: &str, val: i64) -> proto::AttributeProto {
+        proto::AttributeProto {
+            name: Some(name.into()),
+            r#type: Some(2), // INT
+            i: Some(val),
+            ..Default::default()
+        }
+    }
+
+    fn make_qdq_pair(prefix: &str, src: &str, dst: &str) -> Vec<proto::NodeProto> {
+        vec![
+            proto::NodeProto {
+                name: Some(format!("{prefix}_q")),
+                op_type: Some("QuantizeLinear".into()),
+                input: vec![src.into(), "q_scale".into(), "q_zp".into()],
+                output: vec![format!("{prefix}_i8")],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some(format!("{prefix}_dq")),
+                op_type: Some("DequantizeLinear".into()),
+                input: vec![format!("{prefix}_i8"), "q_scale".into(), "q_zp".into()],
+                output: vec![dst.into()],
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn onnx_dynamic_shape_gather_concat_reshape_specializes() {
+        use super::super::load_qdq_proto_to_graph;
+        use rknpu2c_core::ir::shape_prop::rewrite_input_shapes;
+
+        // Shape(x) -> Gather(0) -> Unsqueeze(0) -> Concat([dim0, dim1, -1]) -> Reshape(x, shape)
+        let mut nodes = make_qdq_pair("in", "x", "x_dq");
+        nodes.extend([
+            proto::NodeProto {
+                name: Some("shape_0".into()),
+                op_type: Some("Shape".into()),
+                input: vec!["x_dq".into()],
+                output: vec!["sh".into()],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some("gather_0".into()),
+                op_type: Some("Gather".into()),
+                input: vec!["sh".into(), "idx0".into()],
+                output: vec!["d0".into()],
+                attribute: vec![make_int_attr("axis", 0)],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some("unsq_0".into()),
+                op_type: Some("Unsqueeze".into()),
+                input: vec!["d0".into(), "ax0".into()],
+                output: vec!["d0_1d".into()],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some("gather_1".into()),
+                op_type: Some("Gather".into()),
+                input: vec!["sh".into(), "idx1".into()],
+                output: vec!["d1".into()],
+                attribute: vec![make_int_attr("axis", 0)],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some("unsq_1".into()),
+                op_type: Some("Unsqueeze".into()),
+                input: vec!["d1".into(), "ax0".into()],
+                output: vec!["d1_1d".into()],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some("concat_sh".into()),
+                op_type: Some("Concat".into()),
+                input: vec!["d0_1d".into(), "d1_1d".into(), "neg1".into()],
+                output: vec!["target_sh".into()],
+                attribute: vec![make_int_attr("axis", 0)],
+                ..Default::default()
+            },
+            proto::NodeProto {
+                name: Some("Reshape.54".into()),
+                op_type: Some("Reshape".into()),
+                input: vec!["x_dq".into(), "target_sh".into()],
+                output: vec!["y_raw".into()],
+                ..Default::default()
+            },
+        ]);
+        nodes.extend(make_qdq_pair("out", "y_raw", "y"));
+
+        let model = proto::ModelProto {
+            ir_version: Some(7),
+            opset_import: vec![proto::OperatorSetIdProto {
+                domain: Some(String::new()),
+                version: Some(13),
+            }],
+            graph: Some(proto::GraphProto {
+                name: Some("dyn_reshape_test".into()),
+                node: nodes,
+                initializer: vec![
+                    make_f32_scalar_init("q_scale", 1.0 / 64.0),
+                    make_i8_scalar_init("q_zp", 0),
+                    make_i64_init("idx0", &[], &[0]),
+                    make_i64_init("idx1", &[], &[1]),
+                    make_i64_init("ax0", &[1], &[0]),
+                    make_i64_init("neg1", &[1], &[-1]),
+                ],
+                input: vec![make_vi("x", &[1, 120, 1, 120])],
+                output: vec![make_vi("y", &[1, 120, 120])],
+                value_info: vec![
+                    make_vi("x_dq", &[1, 120, 1, 120]),
+                    make_vi("y_raw", &[1, 120, 120]),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut g = load_qdq_proto_to_graph(&model).unwrap();
+        assert_eq!(
+            g.reshape_specs.get("Reshape.54"),
+            Some(&crate::ir::graph::ReshapeSpec::Target(vec![0, 0, -1]))
+        );
+        rewrite_input_shapes(&mut g, &[vec![1, 120, 1, 80]]).unwrap();
+        assert_eq!(g.tensor(g.outputs[0]).shape, [1, 120, 80]);
+        rewrite_input_shapes(&mut g, &[vec![1, 120, 1, 40]]).unwrap();
+        assert_eq!(g.tensor(g.outputs[0]).shape, [1, 120, 40]);
+        g.verify().unwrap();
+    }
+
+    #[test]
+    fn onnx_static_reshape_stays_static_and_rejects_mismatch() {
+        use super::super::load_qdq_proto_to_graph;
+        use rknpu2c_core::ir::shape_prop::rewrite_input_shapes;
+
+        let mut nodes = make_qdq_pair("in", "x", "x_dq");
+        nodes.push(proto::NodeProto {
+            name: Some("Reshape.static".into()),
+            op_type: Some("Reshape".into()),
+            input: vec!["x_dq".into(), "static_sh".into()],
+            output: vec!["y_raw".into()],
+            ..Default::default()
+        });
+        nodes.extend(make_qdq_pair("out", "y_raw", "y"));
+
+        let model = proto::ModelProto {
+            ir_version: Some(7),
+            opset_import: vec![proto::OperatorSetIdProto {
+                domain: Some(String::new()),
+                version: Some(13),
+            }],
+            graph: Some(proto::GraphProto {
+                name: Some("static_reshape_test".into()),
+                node: nodes,
+                initializer: vec![
+                    make_f32_scalar_init("q_scale", 1.0 / 64.0),
+                    make_i8_scalar_init("q_zp", 0),
+                    make_i64_init("static_sh", &[3], &[1, 120, 120]),
+                ],
+                input: vec![make_vi("x", &[1, 120, 1, 120])],
+                output: vec![make_vi("y", &[1, 120, 120])],
+                value_info: vec![
+                    make_vi("x_dq", &[1, 120, 1, 120]),
+                    make_vi("y_raw", &[1, 120, 120]),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut g = load_qdq_proto_to_graph(&model).unwrap();
+        assert!(!g.reshape_specs.contains_key("Reshape.static"));
+        assert!(rewrite_input_shapes(&mut g, &[vec![1, 120, 1, 80]]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires local models/ppocrv6/PP-OCRv6_small_rec.onnx"]
+    fn ppocrv6_small_rec_dynamic_specialize_960_640_320() {
+        use rknpu2c_core::ir::shape_prop::{
+            rewrite_input_shapes, rewrite_input_shapes_with_bindings,
+        };
+        use rknpu2c_core::target::TargetSpec;
+        use rknpu2c_core::{compile_graph, CompileOptions};
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/ppocrv6/PP-OCRv6_small_rec.onnx");
+        assert!(model_path.exists(), "missing {}", model_path.display());
+
+        let opts = LoadOptions {
+            input_shape: Some(vec![1, 3, 48, 960]),
+            ..Default::default()
+        };
+        let template = load_onnx(&model_path, &opts).unwrap();
+        eprintln!(
+            "Loaded PP-OCRv6_small_rec: {} nodes, {} preserved reshape_specs",
+            template.nodes.len(),
+            template.reshape_specs.len()
+        );
+        for (k, v) in &template.reshape_specs {
+            eprintln!("  spec {k} => {v:?}");
+        }
+
+        let target = TargetSpec::from_name("rv1126b").unwrap();
+        for width in [960usize, 640, 320] {
+            let mut g = template.clone();
+            rewrite_input_shapes(&mut g, &[vec![1, 3, 48, width]]).unwrap_or_else(|e| {
+                panic!("rewrite_input_shapes failed for width={width}: {e:#}");
+            });
+            g.verify().unwrap();
+            let out_sh = g.tensor(g.outputs[0]).shape.clone();
+            eprintln!("width={width}: output shape = {out_sh:?}");
+            assert_eq!(out_sh[0], 1);
+            assert_eq!(out_sh[1], width / 8);
+
+            let out_rknn = std::env::temp_dir().join(format!("ppocrv6_rec_{width}.rknn"));
+            compile_graph(&mut g, &target, &out_rknn, &CompileOptions::default())
+                .unwrap_or_else(|e| panic!("compile_graph failed for width={width}: {e:#}"));
+            let _ = std::fs::remove_file(&out_rknn);
+        }
+
+        // Also verify explicit binding override works when a Reshape spec is removed.
+        let mut g_no_spec = template.clone();
+        g_no_spec.reshape_specs.remove("Reshape.54");
+        assert!(
+            rewrite_input_shapes(&mut g_no_spec.clone(), &[vec![1, 3, 48, 640]]).is_err(),
+            "removing Reshape.54 spec must reject mismatched static target"
+        );
+        let mut bindings = HashMap::new();
+        bindings.insert("Reshape.54".to_string(), vec![1, 120, -1]);
+        rewrite_input_shapes_with_bindings(&mut g_no_spec, &[vec![1, 3, 48, 640]], &bindings)
+            .unwrap();
+        assert_eq!(g_no_spec.tensor(g_no_spec.outputs[0]).shape[1], 80);
     }
 }

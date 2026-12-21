@@ -210,7 +210,8 @@ impl RewritePattern for LowerTransposePattern {
         let in_scale = rewriter.graph.tensor_scale(x_tid);
 
         let is_ch_sp_swap = ((x_sh.len() == 3 || x_sh.len() == 4) && perm.as_slice() == [0, 2, 1])
-            || (x_sh.len() == 4 && perm.as_slice() == [0, 2, 3, 1]);
+            || (x_sh.len() == 4
+                && (perm.as_slice() == [0, 2, 3, 1] || perm.as_slice() == [0, 3, 2, 1]));
         if is_ch_sp_swap {
             let c_dim = x_sh[1];
             let s_dim = if x_sh.len() == 3 { x_sh[2] } else { x_sh[2] * x_sh[3] };

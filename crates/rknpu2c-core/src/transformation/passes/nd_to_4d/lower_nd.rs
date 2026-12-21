@@ -1130,15 +1130,21 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                     && n_dim > 1
                     && (sh.len() == 3 || orig_sh == [1, n_dim, k_dim] || orig_sh == [n_dim, k_dim])
                 {
-                    if sh.len() == 4 {
-                        graph.tensors[tid.0].shape = vec![1, k_dim, n_dim];
-                    }
                     let dtype = graph.tensors[tid.0].dtype;
                     let quant = graph.tensors[tid.0].quant.clone();
                     graph.tensors[tid.0].role = TensorRole::Intermediate;
+                    let (final_shape, tr_perm) = if sh.len() == 4 {
+                        if sh[2] == 1 {
+                            (vec![1, n_dim, 1, k_dim], vec![0, 3, 2, 1])
+                        } else {
+                            (vec![1, n_dim, 1, k_dim], vec![0, 2, 3, 1])
+                        }
+                    } else {
+                        (vec![1, n_dim, k_dim], vec![0, 2, 1])
+                    };
                     let final_out = graph.add_tensor(
                         format!("{oname}_nlc_out"),
-                        vec![1, n_dim, k_dim],
+                        final_shape,
                         dtype,
                         quant,
                         TensorRole::Output,
@@ -1147,7 +1153,7 @@ pub(super) fn lower_nd_views(graph: &mut Graph) -> Result<bool> {
                     push_node(
                         &mut out_nodes,
                         format!("{oname}_out_tr"),
-                        GraphOp::Transpose { perm: vec![0, 2, 1] },
+                        GraphOp::Transpose { perm: tr_perm },
                         vec![tid],
                         vec![final_out],
                     );
@@ -3145,9 +3151,13 @@ fn lower_softmax_nd(
             bail!("Unsupported MultiHead Softmax axis={raw_axis} ({node_name})");
         }
         NdView::Nlc { tid: x, win_grid } => {
-            let rank = graph.tensors[x.0].shape.len() as i32;
-            let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis };
-            let phys_ax = if axis == 2 { 1 } else { axis };
+            let orig_rank = if !in_orig_sh.is_empty() {
+                in_orig_sh.len() as i32
+            } else {
+                3
+            };
+            let axis = if raw_axis < 0 { raw_axis + orig_rank } else { raw_axis };
+            let phys_ax = if axis == orig_rank - 1 { 1 } else { axis };
             graph.tensors[out_tid.0].shape = graph.tensors[x.0].shape.clone();
             let id = push_node(out_nodes, node_name.to_string(), GraphOp::Softmax { axis: phys_ax }, vec![x], vec![out_tid]);
             emitted_producer.insert(out_tid, id);
